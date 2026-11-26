@@ -27,7 +27,7 @@ impl Context {
     }
 
     fn name_buf(name: &str) -> RawBuffer {
-        buffer::buffer_from_vec(name.as_bytes().to_vec())
+        buffer::buffer_from_slice(name.as_bytes())
     }
 
     fn free(&self, buffer: RawBuffer) {
@@ -102,7 +102,7 @@ impl Context {
         let mut out = RawBuffer::EMPTY;
         let found = unsafe { ((*self.env).get)(self.handle, name_buf, &mut out) };
         if found {
-            let value = serde_json::from_slice(&buffer::buffer_into_vec(out)).ok();
+            let value = buffer::buffer_to_json(out);
             self.free(out);
             value
         } else {
@@ -133,7 +133,7 @@ impl Context {
         let mut out = RawBuffer::EMPTY;
         let filled = unsafe { ((*self.env).bail)(self.handle, name_buf, args_buf, &mut out) };
         if filled {
-            let value = serde_json::from_slice(&buffer::buffer_into_vec(out)).ok();
+            let value = buffer::buffer_to_json(out);
             self.free(out);
             value
         } else {

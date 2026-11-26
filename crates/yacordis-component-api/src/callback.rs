@@ -91,7 +91,7 @@ fn write_json(out: *mut RawBuffer, value: &Value) {
 fn write_error_message(out: *mut RawBuffer, message: &str) {
     // SAFETY: the host always passes a valid out-pointer.
     unsafe {
-        *out = buffer::buffer_from_vec(message.as_bytes().to_vec());
+        *out = buffer::buffer_from_slice(message.as_bytes());
     }
 }
 
@@ -330,5 +330,5 @@ where
 }
 
 fn parse_args(args: RawBuffer) -> Value {
-    serde_json::from_slice(&buffer::buffer_into_vec(args)).unwrap_or(Value::Null)
+    buffer::buffer_to_json(args).unwrap_or(Value::Null)
 }

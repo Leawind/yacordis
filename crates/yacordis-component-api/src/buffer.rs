@@ -8,6 +8,8 @@
 
 use std::os::raw::c_void;
 
+use serde_json::Value;
+
 use crate::abi::RawBuffer;
 
 unsafe extern "C" {
@@ -42,13 +44,33 @@ pub fn free_buffer(buffer: RawBuffer) {
 /// Copy `data` into a freshly allocated boundary buffer.
 #[must_use]
 pub fn buffer_from_vec(data: Vec<u8>) -> RawBuffer {
-    let len = data.len();
-    let ptr = alloc_buffer(len);
-    // SAFETY: `ptr` is valid for `len` bytes and `data` is a local Vec.
+    buffer_from_slice(&data)
+}
+
+/// Copy a slice into a freshly allocated boundary buffer.
+#[must_use]
+pub fn buffer_from_slice(data: &[u8]) -> RawBuffer {
+    let ptr = alloc_buffer(data.len());
+    // SAFETY: `ptr` is valid for `data.len()` bytes, which `data` initializes.
     unsafe {
-        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, len);
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
     }
-    RawBuffer { ptr, len }
+    RawBuffer {
+        ptr,
+        len: data.len(),
+    }
+}
+
+/// Parse a boundary buffer as JSON without copying it. Does **not** free
+/// the buffer; the consumer keeps ownership.
+#[must_use]
+pub fn buffer_to_json(buffer: RawBuffer) -> Option<Value> {
+    if buffer.ptr.is_null() || buffer.len == 0 {
+        return None;
+    }
+    // SAFETY: the producer contract guarantees `len` readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.ptr, buffer.len) };
+    serde_json::from_slice(bytes).ok()
 }
 
 /// Copy a boundary buffer into an owned `Vec`. Does **not** free the

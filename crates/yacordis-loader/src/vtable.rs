@@ -47,8 +47,7 @@ fn take_string(buffer: RawBuffer) -> String {
 }
 
 fn take_json(buffer: RawBuffer) -> Value {
-    let value = serde_json::from_slice(&yacordis_component_api::buffer_into_vec(buffer))
-        .unwrap_or(Value::Null);
+    let value = yacordis_component_api::buffer_to_json(buffer).unwrap_or(Value::Null);
     yacordis_component_api::free_buffer(buffer);
     value
 }
@@ -237,12 +236,12 @@ unsafe extern "C" fn v_component(
     apply: Callback,
     config: RawBuffer,
 ) -> u64 {
-    let manifest_text = yacordis_component_api::buffer_to_string(manifest);
-    yacordis_component_api::free_buffer(manifest);
+    let manifest = take_json(manifest);
     let config = take_json(config);
-    let Ok(doc) = serde_json::from_str::<Value>(&manifest_text) else {
+    if !manifest.is_object() {
         return 0;
-    };
+    }
+    let doc = manifest;
     let name = doc["name"].as_str().map(str::to_owned);
     let mut inject = yacordis::Inject::none();
     for entry in doc["inject"]["required"]

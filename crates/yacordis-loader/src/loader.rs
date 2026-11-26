@@ -170,10 +170,10 @@ impl ComponentLibrary {
                 .map_err(|e| LoadError::Symbol("yacordis_component_manifest", e))?
         };
         let manifest_buffer = manifest();
-        let manifest_text = yacordis_component_api::buffer_to_string(manifest_buffer);
+        let manifest = yacordis_component_api::buffer_to_json(manifest_buffer);
         yacordis_component_api::free_buffer(manifest_buffer);
         let doc: Value =
-            serde_json::from_str(&manifest_text).map_err(|e| LoadError::Manifest(e.to_string()))?;
+            manifest.ok_or_else(|| LoadError::Manifest("manifest is not JSON".to_owned()))?;
         let parsed = ComponentManifest {
             name: doc["name"].as_str().map(str::to_owned),
             required: string_list(&doc["inject"]["required"]),

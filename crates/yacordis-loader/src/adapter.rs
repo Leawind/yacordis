@@ -132,8 +132,7 @@ impl SendCallback {
         match code {
             0 => Invocation::Ok(None),
             1 => {
-                let value =
-                    serde_json::from_slice(&yacordis_component_api::buffer_into_vec(out_json)).ok();
+                let value = yacordis_component_api::buffer_to_json(out_json);
                 yacordis_component_api::free_buffer(out_json);
                 Invocation::Ok(value)
             }

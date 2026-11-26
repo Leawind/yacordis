@@ -78,7 +78,10 @@ pub use abi::log_level;
 pub use abi::{
     ABI_VERSION, CODE_PANIC, CODE_REUSED, Callback, HostVTable, RawBuffer, RawCallbacks,
 };
-pub use buffer::{alloc_buffer, buffer_from_vec, buffer_into_vec, buffer_to_string, free_buffer};
+pub use buffer::{
+    alloc_buffer, buffer_from_slice, buffer_from_vec, buffer_into_vec, buffer_to_json,
+    buffer_to_string, free_buffer,
+};
 pub use callback::Disposable;
 pub use component::{Component, ComponentError, ComponentResult, Inject};
 pub use context::{Context, EffectHandle, ListenerHandle, LogLevel, WorkOutcome, WorkToken};
@@ -169,7 +172,7 @@ extern "C" fn apply_trampoline_static(
     // SAFETY: user_data is the leaked `&'static dyn Component` storage from
     // `__apply_callback`; env is the host vtable.
     let component = unsafe { &*user_data.cast::<&'static dyn Component>() };
-    let config = serde_json::from_slice(&buffer::buffer_into_vec(args)).unwrap_or(Value::Null);
+    let config = buffer::buffer_to_json(args).unwrap_or(Value::Null);
     buffer::free_buffer(args);
     let context = Context::from_raw(env, ctx);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -180,7 +183,7 @@ extern "C" fn apply_trampoline_static(
         Ok(Err(err)) => {
             // SAFETY: valid out-pointer from the host.
             unsafe {
-                *out_json = buffer::buffer_from_vec(err.to_string().into_bytes());
+                *out_json = buffer::buffer_from_slice(err.to_string().as_bytes());
             }
             3
         }
