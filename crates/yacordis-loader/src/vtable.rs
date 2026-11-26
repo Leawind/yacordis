@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 use yacordis_component_api::{ABI_VERSION, Callback, HostVTable, RawBuffer, log_level};
 
 use crate::adapter::{Invocation, SendCallback};
+use crate::blobs::blobs;
 use crate::handles::{HandleTable, HostObject};
-use yacordis::{CancellationToken, EffectOutcome, LogLevel};
+use yacordis::{CancellationToken, Context, EffectOutcome, LogLevel};
 
 pub(crate) fn handles() -> &'static HandleTable {
     HandleTable::global()
@@ -288,11 +289,17 @@ unsafe extern "C" fn v_component(
 unsafe extern "C" fn v_fiber_dispose(handle: u64) -> i32 {
     match handles().take_lifecycle(handle) {
         Some(crate::handles::LifecycleHandle::Fiber(fiber)) => {
+            // Both audits need the id, and a disposed fiber no longer names
+            // itself: read it first. The handle table keys contexts of dead
+            // fibers under `u64::MAX`; the blob table matches the id its
+            // entries recorded.
+            let fiber_id = fiber.id();
             // false = already disposed, still a success for the caller.
             let disposed_now = !fiber.dispose();
             // I2 host half (resource ownership): dispose-time audit collects context
             // handles bound to the dead fiber.
             let collected = handles().audit_fiber(fiber.id().unwrap_or(u64::MAX));
+            blobs().audit_fiber(fiber_id.unwrap_or(u64::MAX));
             if collected > 0 {
                 component_log(
                     log_level::DEBUG,
@@ -315,20 +322,33 @@ unsafe extern "C" fn v_fiber_dispose(handle: u64) -> i32 {
 
 // The token registry hands each FFI work unit a pollable id: the component
 // side sees the token handle as its work callback's `ctx` argument.
-fn work_tokens() -> &'static Mutex<(AtomicU64, HashMap<u64, CancellationToken>)> {
-    static TOKENS: OnceLock<Mutex<(AtomicU64, HashMap<u64, CancellationToken>)>> = OnceLock::new();
+struct WorkToken {
+    cancellation: CancellationToken,
+    // The context the unit was started from: blobs the unit creates belong
+    // to its fiber.
+    ctx: Context,
+}
+
+fn work_tokens() -> &'static Mutex<(AtomicU64, HashMap<u64, WorkToken>)> {
+    static TOKENS: OnceLock<Mutex<(AtomicU64, HashMap<u64, WorkToken>)>> = OnceLock::new();
     TOKENS.get_or_init(|| Mutex::new((AtomicU64::new(1), HashMap::new())))
 }
 
-fn register_token(token: CancellationToken) -> u64 {
+fn register_token(cancellation: CancellationToken, ctx: &Context) -> u64 {
     let mut tokens = work_tokens().lock().unwrap();
     let id = tokens.0.fetch_add(1, Ordering::Relaxed);
-    tokens.1.insert(id, token);
+    tokens.1.insert(
+        id,
+        WorkToken {
+            cancellation,
+            ctx: ctx.clone(),
+        },
+    );
     id
 }
 
-fn take_token(id: u64) -> Option<CancellationToken> {
-    work_tokens().lock().unwrap().1.remove(&id)
+fn forget_token(id: u64) {
+    work_tokens().lock().unwrap().1.remove(&id);
 }
 
 unsafe extern "C" fn v_run_blocking(
@@ -343,13 +363,14 @@ unsafe extern "C" fn v_run_blocking(
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return 0;
     };
+    let work_ctx = ctx.clone();
     let result = ctx.run_blocking(
         &label,
         move |token| {
-            let token_id = register_token(token.clone());
+            let token_id = register_token(token.clone(), &work_ctx);
             // The work callback's `ctx` argument is the token handle.
             let invocation = work.invoke("work", token_id, &Value::Null);
-            take_token(token_id);
+            forget_token(token_id);
             match invocation {
                 Invocation::Ok(value) => Ok(value.unwrap_or(Value::Null)),
                 Invocation::Failed(message) => Err(yacordis::ComponentError::new(message)),
@@ -378,7 +399,7 @@ unsafe extern "C" fn v_run_blocking(
 
 unsafe extern "C" fn v_work_cancelled(token: u64) -> i32 {
     match work_tokens().lock().unwrap().1.get(&token) {
-        Some(t) => i32::from(t.is_cancelled()),
+        Some(entry) => i32::from(entry.cancellation.is_cancelled()),
         None => -1,
     }
 }
@@ -392,6 +413,74 @@ unsafe extern "C" fn v_work_cancel(handle: u64) -> i32 {
         Some(_) => -1,
         None => -2,
     }
+}
+
+unsafe extern "C" fn v_blob_alloc(ctx_handle: u64, len: usize, out: *mut RawBuffer) -> u64 {
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        return 0;
+    };
+    let Some((id, ptr, len)) = blobs().allocate(len, &ctx) else {
+        return 0;
+    };
+    blobs().watch(&ctx);
+    // SAFETY: the component side always passes a valid out-pointer.
+    unsafe { *out = RawBuffer { ptr, len } };
+    id
+}
+
+unsafe extern "C" fn v_work_blob_alloc(token: u64, len: usize, out: *mut RawBuffer) -> u64 {
+    let ctx = work_tokens()
+        .lock()
+        .unwrap()
+        .1
+        .get(&token)
+        .map(|entry| entry.ctx.clone());
+    let Some(ctx) = ctx else {
+        return 0;
+    };
+    let Some((id, ptr, len)) = blobs().allocate(len, &ctx) else {
+        return 0;
+    };
+    blobs().watch(&ctx);
+    // SAFETY: the component side always passes a valid out-pointer.
+    unsafe { *out = RawBuffer { ptr, len } };
+    id
+}
+
+unsafe extern "C" fn v_blob_open(ctx_handle: u64, handle: u64, out: *mut RawBuffer) -> u64 {
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        return 0;
+    };
+    let Some((reference, ptr, len)) = blobs().open(handle, &ctx) else {
+        return 0;
+    };
+    blobs().watch(&ctx);
+    // SAFETY: the component side always passes a valid out-pointer.
+    unsafe { *out = RawBuffer { ptr, len } };
+    reference
+}
+
+unsafe extern "C" fn v_blob_release(handle: u64) -> i32 {
+    if blobs().release(handle) { 0 } else { -1 }
+}
+
+unsafe extern "C" fn v_work_blob_open(token: u64, handle: u64, out: *mut RawBuffer) -> u64 {
+    let ctx = work_tokens()
+        .lock()
+        .unwrap()
+        .1
+        .get(&token)
+        .map(|entry| entry.ctx.clone());
+    let Some(ctx) = ctx else {
+        return 0;
+    };
+    let Some((reference, ptr, len)) = blobs().open(handle, &ctx) else {
+        return 0;
+    };
+    blobs().watch(&ctx);
+    // SAFETY: the component side always passes a valid out-pointer.
+    unsafe { *out = RawBuffer { ptr, len } };
+    reference
 }
 
 /// The vtable pointer passed to every component callback.
@@ -414,4 +503,9 @@ pub(crate) static HOST_VTABLE: HostVTable = HostVTable {
     run_blocking: v_run_blocking,
     work_cancelled: v_work_cancelled,
     work_cancel: v_work_cancel,
+    blob_alloc: v_blob_alloc,
+    work_blob_alloc: v_work_blob_alloc,
+    blob_open: v_blob_open,
+    blob_release: v_blob_release,
+    work_blob_open: v_work_blob_open,
 };

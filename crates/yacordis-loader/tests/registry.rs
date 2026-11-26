@@ -57,9 +57,12 @@ fn resolve_picks_the_highest_matching_version() {
     let index = RegistryIndex::from_json(&json!({
         "components": {
             "greeter": [
-                { "version": "1.0.0", "artifact": "a.cdylib", "sha256": "x", "abi": 4 },
-                { "version": "1.4.2", "artifact": "b.cdylib", "sha256": "y", "abi": 4 },
-                { "version": "2.0.0", "artifact": "c.cdylib", "sha256": "z", "abi": 4 }
+                { "version": "1.0.0", "artifact": "a.cdylib", "sha256": "x",
+                  "abi": yacordis_loader::abi::ABI_VERSION },
+                { "version": "1.4.2", "artifact": "b.cdylib", "sha256": "y",
+                  "abi": yacordis_loader::abi::ABI_VERSION },
+                { "version": "2.0.0", "artifact": "c.cdylib", "sha256": "z",
+                  "abi": yacordis_loader::abi::ABI_VERSION }
             ]
         }
     }))
@@ -92,7 +95,7 @@ fn install_verifies_checksum_and_abi_then_loads() {
         "components": {
             "demo-greeter": [
                 { "version": "1.0.0", "artifact": fixture_cdylib.to_str().unwrap(),
-                  "sha256": digest, "abi": 4 }
+                  "sha256": digest, "abi": yacordis_loader::abi::ABI_VERSION }
             ]
         }
     }))
@@ -113,7 +116,7 @@ fn install_verifies_checksum_and_abi_then_loads() {
         "components": {
             "demo-greeter": [
                 { "version": "1.0.0", "artifact": fixture_cdylib.to_str().unwrap(),
-                  "sha256": "0".repeat(64), "abi": 4 }
+                  "sha256": "0".repeat(64), "abi": yacordis_loader::abi::ABI_VERSION }
             ]
         }
     }))

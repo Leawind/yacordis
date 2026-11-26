@@ -41,19 +41,28 @@ impl HandleTable {
         // `fiber_dispose` only covers component-initiated disposal, not
         // host-side or cascaded one.
         self.sweep_dead_contexts();
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id();
         self.map.lock().unwrap().insert(id, object);
         id
     }
 
-    /// Drop every context handle whose fiber is gone. Safe: a dead
-    /// fiber's context resolves nothing; a handle the component still
-    /// holds (the value is `Copy`) keeps failing gracefully.
+    /// A fresh handle id. Ids are never reused, so a stale one resolves to
+    /// nothing.
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Drop every context handle whose fiber is gone, and the blob
+    /// references such fibers still own once the blob table is due for a
+    /// sweep. Safe: a dead fiber's context resolves nothing; a handle the
+    /// component still holds (the value is `Copy`) keeps failing
+    /// gracefully.
     pub(crate) fn sweep_dead_contexts(&self) {
         self.map.lock().unwrap().retain(|_, object| match object {
             HostObject::Context(ctx) => ctx.fiber_alive(),
             _ => true,
         });
+        crate::blobs::blobs().sweep_if_due();
     }
 
     /// Look up a context handle. Entries whose fiber has been torn down
@@ -92,7 +101,11 @@ impl HandleTable {
     ///
     /// This relies on fiber ids being process-global (`Core::next_fiber_id`):
     /// with per-runtime counters, a dispose in one runtime would collect
-    /// another runtime's live context handles.
+    /// another runtime's live context handles. A context whose fiber is gone
+    /// reports `u64::MAX`, so that key collects the dead ones.
+    ///
+    /// The blob table keeps its own audit, which callers run with the id the
+    /// entries recorded.
     pub(crate) fn audit_fiber(&self, fiber_id: u64) -> usize {
         let mut map = self.map.lock().unwrap();
         let stale: Vec<u64> = map
@@ -108,6 +121,7 @@ impl HandleTable {
         for id in &stale {
             map.remove(id);
         }
+        drop(map);
         stale.len()
     }
 }

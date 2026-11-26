@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use crate::abi::{Callback, HostVTable, RawBuffer, log_level};
+use crate::abi::{BLOB_KEY, Callback, HostVTable, RawBuffer, log_level};
 use crate::buffer;
 use crate::callback::Disposable;
 use crate::component::{Component, Inject};
@@ -235,6 +235,31 @@ impl Context {
             Err(format!("yacordis: work_cancel failed (code {code})"))
         }
     }
+
+    /// Allocate a blob of `len` zeroed host bytes ([`crate::Blob`]).
+    ///
+    /// The reference borrows this context and starts unpublished; write it
+    /// through [`crate::Blob::as_mut_slice`] until it is serialized.
+    ///
+    /// `None` when the host cannot allocate it or the context is gone.
+    pub fn blob(&self, len: usize) -> Option<crate::Blob<'_>> {
+        let mut out = RawBuffer::EMPTY;
+        // SAFETY: env is a valid host vtable.
+        let handle = unsafe { ((*self.env).blob_alloc)(self.handle, len, &mut out) };
+        crate::Blob::from_raw(self.env, handle, out, false)
+    }
+
+    /// Open the blob a message refers to, getting a read-only reference of
+    /// one's own.
+    ///
+    /// `None` when `value` carries no reference or when the blob is gone.
+    pub fn open(&self, value: &Value) -> Option<crate::Blob<'_>> {
+        let handle = value.get(BLOB_KEY)?.as_u64()?;
+        let mut out = RawBuffer::EMPTY;
+        // SAFETY: env is a valid host vtable.
+        let reference = unsafe { ((*self.env).blob_open)(self.handle, handle, &mut out) };
+        crate::Blob::from_raw(self.env, reference, out, true)
+    }
 }
 
 /// Cancellation token for a blocking work unit: polled from the worker
@@ -249,6 +274,32 @@ impl WorkToken {
     pub fn is_cancelled(&self) -> bool {
         // SAFETY: env is the process-static host vtable.
         unsafe { (self.env.work_cancelled)(self.raw) == 1 }
+    }
+
+    /// Allocate a blob of `len` zeroed host bytes ([`crate::Blob`]) for the
+    /// work result.
+    ///
+    /// The reference borrows this token, which places it in the work unit:
+    /// it starts unpublished and is written like [`Context::blob`]'s.
+    ///
+    /// `None` when the host cannot allocate it or the unit is gone.
+    pub fn blob(&self, len: usize) -> Option<crate::Blob<'_>> {
+        let mut out = RawBuffer::EMPTY;
+        // SAFETY: env is the process-static host vtable.
+        let handle = unsafe { ((self.env).work_blob_alloc)(self.raw, len, &mut out) };
+        crate::Blob::from_raw(std::ptr::from_ref(self.env), handle, out, false)
+    }
+
+    /// Open the blob a message refers to, getting a read-only reference of
+    /// one's own.
+    ///
+    /// `None` when `value` carries no reference or when the blob is gone.
+    pub fn open(&self, value: &Value) -> Option<crate::Blob<'_>> {
+        let handle = value.get(BLOB_KEY)?.as_u64()?;
+        let mut out = RawBuffer::EMPTY;
+        // SAFETY: env is the process-static host vtable.
+        let reference = unsafe { ((self.env).work_blob_open)(self.raw, handle, &mut out) };
+        crate::Blob::from_raw(self.env, reference, out, true)
     }
 }
 
@@ -480,6 +531,14 @@ mod tests {
         0
     }
 
+    unsafe extern "C" fn no_blob(_handle: u64, _len: usize, _out: *mut RawBuffer) -> u64 {
+        0
+    }
+
+    unsafe extern "C" fn no_open(_ctx: u64, _blob: u64, _out: *mut RawBuffer) -> u64 {
+        0
+    }
+
     /// A stand-in for the host vtable that follows the buffer rule.
     static HOST: HostVTable = HostVTable {
         abi_version: ABI_VERSION,
@@ -500,6 +559,11 @@ mod tests {
         run_blocking,
         work_cancelled: declined,
         work_cancel: declined,
+        blob_alloc: no_blob,
+        work_blob_alloc: no_blob,
+        blob_open: no_open,
+        blob_release: declined,
+        work_blob_open: no_open,
     };
 
     #[test]
@@ -523,6 +587,10 @@ mod tests {
         ctx.fiber_dispose(3).expect("dispose the child");
         ctx.log(LogLevel::Info, "message");
         let _ = ctx.run_blocking("work", |_| Ok(json!(null)), |_, _| {});
+        assert!(ctx.blob(16).is_none());
+        assert!(ctx.open(&json!({ "$blob": 1 })).is_none());
+        let token = super::WorkToken { raw: 1, env: &HOST };
+        assert!(token.open(&json!({ "$blob": 1 })).is_none());
         OUTPUTS.with_borrow(|outputs| {
             assert!(
                 outputs.is_empty(),

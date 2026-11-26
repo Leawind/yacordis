@@ -280,6 +280,9 @@ impl ComponentLibrary {
         // table, so the lifecycle `install → use → dispose → unload`
         // really returns the process to the state before the load.
         crate::vtable::handles().sweep_dead_contexts();
+        // Unload is the last step of the library's lifecycle: leave no
+        // blob reference behind, whatever the thresholds say.
+        crate::blobs::blobs().sweep();
         self.lease.close(&self.adapter)
     }
 

@@ -10,20 +10,31 @@ use std::os::raw::c_void;
 /// `run_blocking`/`work_cancelled`/`work_cancel` host functions; v3
 /// renamed the exported symbols from `cordis_plugin_*` to
 /// `cordis_component_*` (upstream cordis#307 terminology); v4 renamed
-/// them to `yacordis_component_*` when the project became yacordis.
-pub const ABI_VERSION: u32 = 4;
+/// them to `yacordis_component_*` when the project became yacordis; v5
+/// added the blob host functions: `blob_alloc`, `work_blob_alloc`,
+/// `blob_open`, `work_blob_open` and `blob_release`.
+pub const ABI_VERSION: u32 = 5;
+
+/// The JSON field that references a blob: `{"$blob": <handle>, "len": <bytes>}`.
+pub const BLOB_KEY: &str = "$blob";
 
 /// A byte buffer crossing the boundary.
 ///
-/// Allocated by one side (length `len`, at least one byte), consumed by
-/// the other, and always freed by the allocating side through its own
-/// exported free function.
+/// Allocated by one side (length `len`) and consumed by the other under the
+/// crate's buffer rule: the callee frees inputs and the caller frees outputs,
+/// through either side's free function.
+///
+/// A `RawBuffer` a blob function fills into its `out` pointer is a view of
+/// host bytes: it is released with `blob_release`, never through
+/// `free_buffer`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RawBuffer {
-    /// Pointer to the bytes. Allocated buffers never use null — an empty
-    /// buffer still allocates one byte — so null identifies
-    /// [`RawBuffer::EMPTY`], the output placeholder a callee fills in.
+    /// Pointer to the bytes. A boundary buffer carries at least one byte, so
+    /// an empty one still allocates one, and null identifies
+    /// [`RawBuffer::EMPTY`], the output placeholder a callee fills in. A
+    /// blob view is never null either: an empty blob is an aligned dangling
+    /// pointer with no bytes behind it, which must not be read or written.
     pub ptr: *mut u8,
     /// Length in bytes.
     pub len: usize,
@@ -160,6 +171,22 @@ pub struct HostVTable {
     /// Request cancellation of a work unit returned by `run_blocking`
     /// (0 = cancelled, negative = unknown handle).
     pub work_cancel: unsafe extern "C" fn(handle: u64) -> i32,
+    /// Allocate a blob of `len` zeroed host bytes for the context's fiber
+    /// and fill `out` with its bytes. Returns the blob handle (0 on failure).
+    pub blob_alloc: unsafe extern "C" fn(ctx: u64, len: usize, out: *mut RawBuffer) -> u64,
+    /// The same for a work unit: `token` is the handle the work callback
+    /// received. Returns the blob handle (0 on failure).
+    pub work_blob_alloc: unsafe extern "C" fn(token: u64, len: usize, out: *mut RawBuffer) -> u64,
+    /// Resolve the blob reference `handle` for the context's fiber and fill
+    /// `out` with its bytes. Returns the reference the caller now holds (0
+    /// on failure).
+    pub blob_open: unsafe extern "C" fn(ctx: u64, handle: u64, out: *mut RawBuffer) -> u64,
+    /// Release a blob reference (0 = released, negative = unknown handle).
+    pub blob_release: unsafe extern "C" fn(handle: u64) -> i32,
+    /// Resolve the blob reference `handle` for a work unit: `token` is the
+    /// handle the work callback received. Fills `out` with the bytes and
+    /// returns the reference the caller now holds (0 on failure).
+    pub work_blob_open: unsafe extern "C" fn(token: u64, handle: u64, out: *mut RawBuffer) -> u64,
 }
 
 /// Log levels for [`HostVTable::log`], mirroring `yacordis::LogLevel`.

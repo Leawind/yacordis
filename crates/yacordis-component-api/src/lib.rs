@@ -9,6 +9,8 @@
 //!   values, error messages (`serde_json::Value` on both sides);
 //! - **u64 handles** — references to host-side objects (contexts,
 //!   fibers, effects) owned by the host's handle table;
+//! - **[`Blob`] references** — host-owned byte regions that messages carry
+//!   by handle, for bulk data that must not be encoded or copied;
 //! - **[`Callback`] function pointers** — component code the host invokes
 //!   later (component bodies, listeners, disposers, effect setups).
 //!
@@ -69,6 +71,7 @@
 use serde_json::Value;
 
 mod abi;
+pub mod blob;
 mod buffer;
 mod callback;
 mod component;
@@ -76,8 +79,9 @@ mod context;
 
 pub use abi::log_level;
 pub use abi::{
-    ABI_VERSION, CODE_PANIC, CODE_REUSED, Callback, HostVTable, RawBuffer, RawCallbacks,
+    ABI_VERSION, BLOB_KEY, CODE_PANIC, CODE_REUSED, Callback, HostVTable, RawBuffer, RawCallbacks,
 };
+pub use blob::{Blob, visit_blobs};
 pub use buffer::{
     alloc_buffer, buffer_from_slice, buffer_from_vec, buffer_into_vec, buffer_to_json,
     buffer_to_string, free_buffer,
@@ -130,6 +134,7 @@ macro_rules! register_component {
 
 /// Ergonomic imports for component authors.
 pub mod prelude {
+    pub use crate::blob::Blob;
     pub use crate::callback::Disposable;
     pub use crate::component::{Component, ComponentError, ComponentResult, Inject};
     pub use crate::context::{

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use yacordis_component_api::{Callback, RawBuffer, RawCallbacks};
 
+use crate::frames::RootFrame;
 use crate::handles::{HandleTable, HostObject};
 use crate::lease::LibraryLease;
 use crate::vtable::{HOST_VTABLE, handles};
@@ -92,6 +93,7 @@ impl SendCallback {
         if self.callback.invoke.is_none() {
             return Invocation::Failed("callback has no entry point".into());
         }
+        let mut frame = RootFrame::enter();
         // Ownership: the trampoline frees `args_buf` (shared allocator);
         // output buffers are freed here after reading.
         let args_buf =
@@ -129,7 +131,7 @@ impl SendCallback {
                 )
             }
         };
-        match code {
+        let invocation = match code {
             0 => Invocation::Ok(None),
             1 => {
                 let value = yacordis_component_api::buffer_to_json(out_json);
@@ -150,7 +152,11 @@ impl SendCallback {
                 Invocation::Failed("component code panicked".into())
             }
             other => Invocation::Failed(format!("component callback returned code {other}")),
+        };
+        if let Invocation::Ok(value) = &invocation {
+            frame.returned(value.as_ref());
         }
+        invocation
     }
 
     /// The raw boundary call. Separate so the gate setup reads linearly.
@@ -195,7 +201,12 @@ impl Drop for SendCallback {
             },
         );
         match &self.lease {
-            None => unsafe { drop_fn(callback.user_data) },
+            None => {
+                // The drop runs component code, so blob references it
+                // mints need a frame to be settled in.
+                let _frame = RootFrame::enter();
+                unsafe { drop_fn(callback.user_data) };
+            }
             Some(lease) => {
                 // A closed gate skips the drop: the component-side state
                 // box leaks (shared-heap bytes) instead of running code in
@@ -203,6 +214,7 @@ impl Drop for SendCallback {
                 // still open here.
                 if let Some(_gate) = lease.enter("callback drop") {
                     let _current = CurrentLeaseGuard::set(self.lease.clone());
+                    let _frame = RootFrame::enter();
                     unsafe { drop_fn(callback.user_data) };
                 }
             }

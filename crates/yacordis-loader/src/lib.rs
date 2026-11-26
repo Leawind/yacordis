@@ -33,6 +33,15 @@
 //! restarting — is [`Loader::build_and_load`], which shells out to
 //! `cargo` and loads the fresh cdylib.
 //!
+//! # Blobs
+//!
+//! Bulk data crosses the boundary by reference rather than as JSON: a
+//! component writes into host-owned memory and puts the handle in a
+//! message. The host side of that contract is [`blobs`]: you get the bytes
+//! of a blob a component returned by [`blobs::take`], and hand it bytes
+//! through a [`blobs::HostBlob`]. Bytes a component produced can go back to
+//! components unchanged through [`blobs::HostBlob::from_shared`].
+//!
 //! # Unloading
 //!
 //! Components unload for real. [`ComponentLibrary::unload`] unmaps the
@@ -68,9 +77,9 @@
 //!   (`ctx.run_blocking`, `ctx.spawn_future`) is drained by dispose, so it
 //!   never blocks an unload.
 //! - **I2 (resource ownership)** — acquire everything through the
-//!   `Context` (services, effects, listeners, child components) and free
-//!   what you allocate through the buffer protocol; nothing escapes the
-//!   component body scope. On dispose the host audits its own half (all
+//!   `Context` (services, effects, listeners, child components, blobs) and
+//!   free what you allocate through the buffer protocol; nothing escapes
+//!   the component body scope. On dispose the host audits its own half (all
 //!   context handles reclaimed); your half is what makes the effect
 //!   rollback actually clean.
 //! - **I3 (no cross-install state)** — no mutable state that survives
@@ -82,12 +91,17 @@
 //! Prebuilt distribution cannot re-run the source lints (`Loader::build`
 //! with `lint: true` enforces them at build time), so unloading a binary
 //! you did not build from linted sources is trusting its publisher — the
-//! runtime refusal above is the auditable remainder.
+//! runtime refusal above is the auditable remainder. Blob handles are
+//! process-level capabilities like every other handle, and their ids are
+//! global and sequential: a component that guesses another's id can read
+//! or release another fiber's blob, so that isolation rests on trust too.
 
 #![deny(missing_docs)]
 
 mod adapter;
+pub mod blobs;
 mod digest;
+mod frames;
 mod handles;
 mod lease;
 mod loader;
@@ -108,8 +122,18 @@ pub use registry::{
 pub use yacordis_component_api as abi;
 
 /// Dispose-time audit hook (I2, resource ownership — host half): collect every context
-/// handle bound to `fiber_id`. Exposed for tests and host tooling.
+/// handle and blob reference bound to `fiber_id`. Exposed for tests and host tooling.
 #[doc(hidden)]
 pub fn audit_fiber_handles(fiber_id: u64) -> usize {
-    handles::HandleTable::global().audit_fiber(fiber_id)
+    let collected = handles::HandleTable::global().audit_fiber(fiber_id);
+    blobs::blobs().audit_fiber(fiber_id);
+    collected
+}
+
+/// Number of blob references currently held. Exposed for tests and host
+/// tooling.
+#[doc(hidden)]
+#[must_use]
+pub fn live_blobs() -> usize {
+    blobs::blobs().len()
 }
