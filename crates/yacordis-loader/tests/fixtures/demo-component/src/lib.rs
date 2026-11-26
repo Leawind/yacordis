@@ -31,6 +31,9 @@ impl Component for DemoComponent {
 
         // A listener that reads its config and a host-provided service.
         ctx.on("greet", move |ctx, args| {
+            if !ctx.has("database") {
+                return None;
+            }
             let db = ctx.get("database")?;
             let who = args["who"].as_str().unwrap_or("?");
             let uri = db["uri"].as_str().unwrap_or("?");

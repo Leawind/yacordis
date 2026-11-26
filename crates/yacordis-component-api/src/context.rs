@@ -113,10 +113,9 @@ impl Context {
     /// Whether a service is resolvable from this context.
     #[must_use]
     pub fn has(&self, name: &str) -> bool {
+        // The host frees `name_buf` inside the call (callee frees inputs).
         let name_buf = Self::name_buf(name);
-        let found = unsafe { ((*self.env).has)(self.handle, name_buf) };
-        self.free(name_buf);
-        found
+        unsafe { ((*self.env).has)(self.handle, name_buf) }
     }
 
     /// Dispatch an event.
@@ -345,4 +344,190 @@ pub(crate) fn build_manifest(name: Option<&str>, inject: &Inject) -> RawBuffer {
         "abi": crate::ABI_VERSION,
     });
     buffer::buffer_from_vec(serde_json::to_vec(&doc).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use serde_json::{Value, json};
+
+    use super::{Context, LogLevel};
+    use crate::abi::{ABI_VERSION, Callback, HostVTable, RawBuffer};
+    use crate::buffer;
+    use crate::component::ComponentResult;
+
+    thread_local! {
+        // Addresses of the output buffers not handed back yet.
+        static OUTPUTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The host's half of the buffer rule: the callee frees its inputs.
+    fn take(buffer: RawBuffer) {
+        buffer::free_buffer(buffer);
+    }
+
+    /// The host's `free_buffer`: only an output buffer may come back.
+    unsafe extern "C" fn release(buffer: RawBuffer) {
+        let address = buffer.ptr as usize;
+        OUTPUTS.with_borrow_mut(|outputs| {
+            let Some(at) = outputs.iter().position(|output| *output == address) else {
+                panic!("the component side freed a buffer the host owns ({address:#x})");
+            };
+            outputs.swap_remove(at);
+        });
+        buffer::free_buffer(buffer);
+    }
+
+    /// An output buffer the host fills an out-pointer with.
+    unsafe fn answer(out: *mut RawBuffer, value: &Value) {
+        let buffer = buffer::buffer_from_vec(serde_json::to_vec(value).unwrap());
+        OUTPUTS.with_borrow_mut(|outputs| outputs.push(buffer.ptr as usize));
+        // SAFETY: the component side always passes a valid out-pointer.
+        unsafe { *out = buffer };
+    }
+
+    /// Release the state of a callback the component side registered.
+    unsafe fn drop_callback(callback: Callback) {
+        let Some(drop_fn) = callback.drop_fn else {
+            return;
+        };
+        // SAFETY: `user_data` is the state `drop_fn` was made for, dropped once.
+        unsafe { drop_fn(callback.user_data) };
+    }
+
+    unsafe extern "C" fn log(_level: i32, target: RawBuffer, message: RawBuffer) {
+        take(target);
+        take(message);
+    }
+
+    unsafe extern "C" fn register(_ctx: u64, name: RawBuffer, callback: Callback) -> u64 {
+        take(name);
+        // SAFETY: the callback state was created by the constructors.
+        unsafe { drop_callback(callback) };
+        1
+    }
+
+    unsafe extern "C" fn ok(_handle: u64) -> i32 {
+        0
+    }
+
+    unsafe extern "C" fn declined(_handle: u64) -> i32 {
+        -1
+    }
+
+    unsafe extern "C" fn provide(_ctx: u64, name: RawBuffer, value: RawBuffer) -> i32 {
+        take(name);
+        take(value);
+        0
+    }
+
+    unsafe extern "C" fn get(_ctx: u64, name: RawBuffer, out: *mut RawBuffer) -> bool {
+        take(name);
+        // SAFETY: the component side always passes a valid out-pointer.
+        unsafe { answer(out, &json!({ "answer": 42 })) };
+        true
+    }
+
+    unsafe extern "C" fn has(_ctx: u64, name: RawBuffer) -> bool {
+        take(name);
+        true
+    }
+
+    unsafe extern "C" fn emit(_ctx: u64, name: RawBuffer, args: RawBuffer) {
+        take(name);
+        take(args);
+    }
+
+    unsafe extern "C" fn bail(
+        _ctx: u64,
+        name: RawBuffer,
+        args: RawBuffer,
+        out: *mut RawBuffer,
+    ) -> bool {
+        take(name);
+        take(args);
+        // SAFETY: the component side always passes a valid out-pointer.
+        unsafe { answer(out, &json!("reply")) };
+        true
+    }
+
+    unsafe extern "C" fn component(
+        _ctx: u64,
+        manifest: RawBuffer,
+        apply: Callback,
+        config: RawBuffer,
+    ) -> u64 {
+        take(manifest);
+        // SAFETY: the callback state was created by the constructors.
+        unsafe { drop_callback(apply) };
+        take(config);
+        3
+    }
+
+    unsafe extern "C" fn run_blocking(
+        _ctx: u64,
+        label: RawBuffer,
+        work: Callback,
+        on_done: Callback,
+    ) -> u64 {
+        take(label);
+        // SAFETY: the callback states were created by the constructors.
+        unsafe {
+            drop_callback(work);
+            drop_callback(on_done);
+        };
+        0
+    }
+
+    /// A stand-in for the host vtable that follows the buffer rule.
+    static HOST: HostVTable = HostVTable {
+        abi_version: ABI_VERSION,
+        free_buffer: release,
+        log,
+        effect: register,
+        on: register,
+        once: register,
+        dispose_handle: ok,
+        provide,
+        set: provide,
+        get,
+        has,
+        emit,
+        bail,
+        component,
+        fiber_dispose: ok,
+        run_blocking,
+        work_cancelled: declined,
+        work_cancel: declined,
+    };
+
+    #[test]
+    fn wrappers_leave_inputs_to_the_host_and_free_every_output() {
+        let ctx = Context::from_raw(&HOST, 7);
+        ctx.on("evt", |_, _| None).expect("register a listener");
+        ctx.once("evt", |_, _| None).expect("register a one-shot");
+        ctx.effect("label", |_| Ok(Vec::new()))
+            .expect("register an effect");
+        ctx.provide("svc", json!({ "a": 1 })).expect("provide");
+        ctx.set("svc", json!({ "a": 2 })).expect("set");
+        assert_eq!(ctx.get("svc"), Some(json!({ "answer": 42 })));
+        assert!(ctx.has("svc"));
+        ctx.emit("evt", &json!([1, 2]));
+        assert_eq!(ctx.bail("evt", &json!(null)), Some(json!("reply")));
+        ctx.component(
+            |_: &Context, _: &Value| -> ComponentResult { Ok(()) },
+            &json!({}),
+        )
+        .expect("install a child component");
+        ctx.fiber_dispose(3).expect("dispose the child");
+        ctx.log(LogLevel::Info, "message");
+        let _ = ctx.run_blocking("work", |_| Ok(json!(null)), |_, _| {});
+        OUTPUTS.with_borrow(|outputs| {
+            assert!(
+                outputs.is_empty(),
+                "output buffers the wrappers read must be freed"
+            );
+        });
+    }
 }
