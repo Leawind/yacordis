@@ -227,7 +227,7 @@ pub(crate) fn on_error(
         });
     }
     let core2 = core.clone();
-    let handle = EffectHandle::new("ctx.on_component_error()");
+    let handle = EffectHandle::new("ctx.on_component_error()", fiber);
     handle.push(Box::new(move || {
         live.store(false, Ordering::Release);
         let mut registry = core2.registry.lock().unwrap();

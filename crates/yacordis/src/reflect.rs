@@ -58,7 +58,7 @@ pub(crate) fn provide(
 
     fiber.note_provided(&name, label.clone());
 
-    let handle = EffectHandle::new(format!("ctx.provide({name})"));
+    let handle = EffectHandle::new(format!("ctx.provide({name})"), fiber);
     let disposer: crate::effect::Disposer = {
         let core = core.clone();
         let fiber = Arc::downgrade(fiber);
@@ -171,7 +171,7 @@ pub(crate) fn set_intercept(
         let mut intercepts = fiber.intercepts.lock().unwrap();
         intercepts.insert(name.clone(), value);
     }
-    let handle = crate::effect::EffectHandle::new(format!("ctx.intercept({name})"));
+    let handle = crate::effect::EffectHandle::new(format!("ctx.intercept({name})"), fiber);
     let cleanup_fiber = fiber.clone();
     handle.push(Box::new(move || {
         if let Some(fiber) = cleanup_fiber
@@ -207,7 +207,7 @@ pub(crate) fn provide_schema(
         let mut schemas = core.service_schemas.lock().unwrap();
         schemas.insert(key.clone(), schema);
     }
-    let handle = crate::effect::EffectHandle::new(format!("ctx.provide_schema({name})"));
+    let handle = crate::effect::EffectHandle::new(format!("ctx.provide_schema({name})"), fiber);
     let core = core.clone();
     handle.push(Box::new(move || {
         let mut schemas = core.service_schemas.lock().unwrap();

@@ -302,7 +302,7 @@ impl Context {
         // unloads, this fiber is torn down with it (cascade). Claimed by
         // the parent's open effect batch when installing from inside
         // another component body.
-        let handle = EffectHandle::new("ctx.component()");
+        let handle = EffectHandle::new("ctx.component()", &parent);
         handle.push(disposal_disposer(&fiber));
         // The child keeps its own disposal effect, so disposing the child
         // directly retires the parent's cascade entry instead of leaving a

@@ -220,7 +220,7 @@ fn register_hook(
     }
     let core2 = core.clone();
     let name2 = name.clone();
-    let handle = EffectHandle::new(format!("ctx.on({name2})"));
+    let handle = EffectHandle::new(format!("ctx.on({name2})"), fiber);
     handle.push(Box::new(move || {
         remove_hook(&core2, &name2, id);
     }));
@@ -304,7 +304,7 @@ pub(crate) fn middleware(
     }
     let core2 = core.clone();
     let name2 = name.clone();
-    let handle = EffectHandle::new(format!("ctx.middleware({name})"));
+    let handle = EffectHandle::new(format!("ctx.middleware({name})"), fiber);
     handle.push(Box::new(move || {
         let mut middlewares = core2.middlewares.lock().unwrap();
         if let Some(list) = middlewares.get_mut(&name2) {

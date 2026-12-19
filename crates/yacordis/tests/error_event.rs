@@ -188,3 +188,89 @@ fn panicking_work_completion_is_reported_as_component_error() {
     );
     worker.dispose();
 }
+
+struct StrictSchemaComponent(Schema);
+
+impl Component for StrictSchemaComponent {
+    fn name(&self) -> Option<&str> {
+        Some("strict-schema")
+    }
+
+    fn schema(&self) -> Option<Schema> {
+        Some(self.0.clone())
+    }
+
+    fn apply(&self, _ctx: &Context, _config: &Value) -> ComponentResult {
+        panic!("body must not run for a rejected config")
+    }
+}
+
+#[test]
+fn schema_rejected_install_is_reported_as_component_error() {
+    let ctx = Context::new();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_for_errors = captured.clone();
+    ctx.on_component_error(move |_, fiber, error| {
+        captured_for_errors
+            .lock()
+            .unwrap()
+            .push((fiber.name().expect("live fiber"), error.to_owned()));
+    })
+    .expect("register error listener");
+
+    let schema = Schema::object().req("uri", Schema::string().min(4)).build();
+    let failed = ctx
+        .component(StrictSchemaComponent(schema), json!({ "uri": "" }))
+        .expect("install with invalid config");
+    assert_eq!(failed.state(), FiberState::Failed);
+
+    let events = captured.lock().unwrap().clone();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "strict-schema");
+    assert!(
+        events[0].1.contains("config rejected:") && events[0].1.contains("at least 4 characters"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn panicking_disposers_are_reported_as_component_errors() {
+    let ctx = Context::new();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_for_errors = captured.clone();
+    ctx.on_component_error(move |_, fiber, error| {
+        captured_for_errors
+            .lock()
+            .unwrap()
+            .push((fiber.name().expect("live fiber"), error.to_owned()));
+    })
+    .expect("register error listener");
+
+    let handle = ctx
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.effect("two fragile disposers", |_| {
+                    let disposers: Vec<Disposer> = vec![
+                        Box::new(|| panic!("first disposer boom")),
+                        Box::new(|| panic!("second disposer boom")),
+                    ];
+                    Ok(disposers)
+                })?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install disposer owner");
+    handle.dispose();
+
+    let events = captured.lock().unwrap().clone();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "anonymous");
+    assert!(
+        events[0].1.contains(
+            "disposers of effect `two fragile disposers` failed: 2 disposers panicked: \
+             second disposer boom; first disposer boom"
+        ),
+        "{events:?}"
+    );
+}

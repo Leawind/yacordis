@@ -10,6 +10,10 @@
 
 - The leveled logging service ships as the separate `yacordis-logger` package and subscribes to component errors; core no longer includes logging.
 
+### Fixed
+
+- Panicking effect disposers are reported through the component error event after the remaining disposers have run.
+
 ## [0.2.1] - 2026-11-21
 
 ### Changed

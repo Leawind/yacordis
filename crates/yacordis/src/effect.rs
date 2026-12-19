@@ -14,7 +14,7 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
 
@@ -25,8 +25,9 @@ use crate::fiber::Fiber;
 
 /// A single cleanup function recorded by an effect.
 ///
-/// Disposers must not panic; panics are caught at the disposal site and
-/// the remaining disposers still run.
+/// Disposers must not panic; panics are caught at the disposal site,
+/// reported through the component error event, and the remaining
+/// disposers still run.
 pub type Disposer = Box<dyn FnOnce() + Send>;
 
 /// What an effect setup hands back to the runtime in addition to the
@@ -83,12 +84,16 @@ impl EffectOutcome {
     }
 }
 
-/// Run disposers in reverse order, catching panics so that one failing
-/// disposer cannot skip the remaining cleanup.
-pub(crate) fn run_disposers(disposers: Vec<Disposer>) {
+/// Run disposers in reverse order, collecting panic messages so one
+/// failing disposer cannot skip the remaining cleanup.
+pub(crate) fn run_disposers(disposers: Vec<Disposer>) -> Vec<String> {
+    let mut errors = Vec::new();
     for disposer in disposers.into_iter().rev() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(disposer));
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(disposer)) {
+            errors.push(panic_message(&payload));
+        }
     }
+    errors
 }
 
 pub(crate) fn panic_message(payload: &Box<dyn Any + Send>) -> String {
@@ -108,14 +113,16 @@ pub struct EffectHandle {
     batch: Arc<Mutex<Vec<Disposer>>>,
     alive: Arc<AtomicBool>,
     label: Arc<str>,
+    fiber: Weak<Fiber>,
 }
 
 impl EffectHandle {
-    pub(crate) fn new(label: impl Into<String>) -> Self {
+    pub(crate) fn new(label: impl Into<String>, fiber: &Arc<Fiber>) -> Self {
         Self {
             batch: Arc::new(Mutex::new(Vec::new())),
             alive: Arc::new(AtomicBool::new(true)),
             label: Arc::from(label.into().as_str()),
+            fiber: Arc::downgrade(fiber),
         }
     }
 
@@ -129,13 +136,32 @@ impl EffectHandle {
         self.alive.load(Ordering::Acquire)
     }
 
-    /// Run this effect's disposers in reverse order.
+    /// Run this effect's disposers in reverse order. Panicking disposers
+    /// are isolated; once all have run, their failures are reported
+    /// through the component error event.
     pub fn dispose(&self) {
         if !self.alive.swap(false, Ordering::AcqRel) {
             return;
         }
         let disposers = self.batch.lock().unwrap().drain(..).collect::<Vec<_>>();
-        run_disposers(disposers);
+        let errors = run_disposers(disposers);
+        if errors.is_empty() {
+            return;
+        }
+        let Some(fiber) = self.fiber.upgrade() else {
+            return;
+        };
+        let detail = if errors.len() == 1 {
+            errors[0].clone()
+        } else {
+            format!("{} disposers panicked: {}", errors.len(), errors.join("; "))
+        };
+        let ctx = fiber.ctx();
+        crate::registry::report_error(
+            &ctx.core,
+            &fiber,
+            format!("disposers of effect `{}` failed: {detail}", self.label),
+        );
     }
 
     pub(crate) fn push(&self, disposer: Disposer) {
@@ -144,10 +170,6 @@ impl EffectHandle {
 
     pub(crate) fn push_all(&self, disposers: Vec<Disposer>) {
         self.batch.lock().unwrap().extend(disposers);
-    }
-
-    pub(crate) fn take(&self) -> Vec<Disposer> {
-        self.batch.lock().unwrap().drain(..).collect()
     }
 }
 
@@ -205,7 +227,7 @@ pub(crate) struct ScopeGuard;
 
 impl ScopeGuard {
     pub(crate) fn collect<T>(fiber: &Arc<Fiber>, f: impl FnOnce() -> T) -> (EffectHandle, T) {
-        let handle = EffectHandle::new("component body");
+        let handle = EffectHandle::new("component body", fiber);
         SCOPES.with(|s| {
             s.borrow_mut().push(EffectScope {
                 fiber_id: fiber.id(),
@@ -219,7 +241,7 @@ impl ScopeGuard {
         match out {
             Ok(value) => (handle, value),
             Err(payload) => {
-                run_disposers(handle.take());
+                handle.dispose();
                 std::panic::resume_unwind(payload);
             }
         }
@@ -266,7 +288,7 @@ impl Context {
         E: Into<EffectOutcome>,
     {
         let fiber = self.active_fiber("register an effect")?;
-        let handle = EffectHandle::new(label.into());
+        let handle = EffectHandle::new(label.into(), &fiber);
 
         SCOPES.with(|s| {
             s.borrow_mut().push(EffectScope {
@@ -287,11 +309,11 @@ impl Context {
             }
             Ok(Err(err)) => {
                 // Setup failed: revert whatever it already recorded.
-                run_disposers(handle.take());
+                handle.dispose();
                 Err(CordisError::ComponentError(ComponentError(err)))
             }
             Err(payload) => {
-                run_disposers(handle.take());
+                handle.dispose();
                 std::panic::resume_unwind(payload);
             }
         }

@@ -286,7 +286,7 @@ impl Context {
 
         // Scope lifetime: an effect so enclosing batches (and the plain
         // fiber unload) dispose it like any other registration.
-        let handle = EffectHandle::new(format!("work/{}", unit.label));
+        let handle = EffectHandle::new(format!("work/{}", unit.label), &fiber);
         let dispose_unit = unit.clone();
         handle.push(Box::new(move || {
             dispose_unit.cancel();
