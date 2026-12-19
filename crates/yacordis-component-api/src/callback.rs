@@ -332,3 +332,114 @@ where
 fn parse_args(args: RawBuffer) -> Value {
     buffer::buffer_to_json(args).unwrap_or(Value::Null)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::abi::{CODE_PANIC, CODE_REUSED, RawCallbacks};
+    use crate::context::Context;
+
+    fn invoke(callback: &Callback, args: RawBuffer) -> (i32, RawBuffer, RawCallbacks) {
+        let mut out_json = RawBuffer::EMPTY;
+        let mut out_callbacks = RawCallbacks::EMPTY;
+        let invoke = callback.invoke.expect("callback has an entry point");
+        let code = unsafe {
+            invoke(
+                callback.user_data,
+                std::ptr::null(),
+                0,
+                args,
+                &mut out_json,
+                &mut out_callbacks,
+            )
+        };
+        (code, out_json, out_callbacks)
+    }
+
+    fn json_buffer(value: &Value) -> RawBuffer {
+        buffer::buffer_from_vec(serde_json::to_vec(value).expect("serialize test input"))
+    }
+
+    fn drop_callback(callback: &Callback) {
+        let drop_fn = callback.drop_fn.expect("callback owns state");
+        unsafe { drop_fn(callback.user_data) };
+    }
+
+    #[test]
+    fn disposer_callback_is_one_shot() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let callback = Disposable::new({
+            let runs = runs.clone();
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .into_raw();
+
+        let (first, _, _) = invoke(&callback, json_buffer(&json!(null)));
+        assert_eq!(first, 0);
+        let (second, _, _) = invoke(&callback, json_buffer(&json!(null)));
+        assert_eq!(second, CODE_REUSED);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        drop_callback(&callback);
+    }
+
+    #[test]
+    fn listener_panic_preserves_callback_state() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback = Callback::listener({
+            let calls = calls.clone();
+            move |_, input| {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    panic!("listener boom");
+                }
+                Some(json!({ "call": call, "input": input }))
+            }
+        });
+
+        let (panicked, out_json, _) = invoke(&callback, json_buffer(&json!({ "x": 1 })));
+        assert_eq!(panicked, CODE_PANIC);
+        assert!(out_json.ptr.is_null());
+
+        let (finished, out_json, _) = invoke(&callback, json_buffer(&json!({ "x": 2 })));
+        assert_eq!(finished, 1);
+        let response: Value =
+            serde_json::from_slice(&buffer::buffer_into_vec(out_json)).expect("json output");
+        assert_eq!(response, json!({ "call": 1, "input": { "x": 2 } }));
+        buffer::free_buffer(out_json);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        drop_callback(&callback);
+    }
+
+    #[test]
+    fn apply_callback_maps_errors_and_success_to_distinct_codes() {
+        let callback = Callback::apply(
+            |_: &Context, config: &Value| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                if config["fail"].as_bool() == Some(true) {
+                    Err("bad config".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+
+        let (failed, out_json, _) = invoke(&callback, json_buffer(&json!({ "fail": true })));
+        assert_eq!(failed, 3);
+        assert_eq!(buffer::buffer_to_string(out_json), "bad config");
+        buffer::free_buffer(out_json);
+
+        let (ok, out_json, _) = invoke(&callback, json_buffer(&json!({})));
+        assert_eq!(ok, 0);
+        assert!(out_json.ptr.is_null());
+
+        drop_callback(&callback);
+    }
+}

@@ -89,3 +89,30 @@ pub fn buffer_into_vec(buffer: RawBuffer) -> Vec<u8> {
 pub fn buffer_to_string(buffer: RawBuffer) -> String {
     String::from_utf8_lossy(&buffer_into_vec(buffer)).into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_buffers_round_trip_and_handle_empty_inputs() {
+        let bytes = vec![0, 0xff, b'a'];
+        let buffer = buffer_from_vec(bytes.clone());
+        assert!(!buffer.ptr.is_null());
+        assert_eq!(buffer.len, 3);
+        assert_eq!(buffer_into_vec(buffer), bytes);
+        free_buffer(buffer);
+
+        let empty = buffer_from_vec(Vec::new());
+        assert!(!empty.ptr.is_null(), "empty buffers still own one byte");
+        assert_eq!(empty.len, 0);
+        assert!(buffer_into_vec(empty).is_empty());
+        free_buffer(empty);
+
+        let invalid = buffer_from_vec(vec![0xff, b'a']);
+        assert_eq!(buffer_to_string(invalid), "\u{fffd}a");
+        free_buffer(invalid);
+
+        free_buffer(RawBuffer::EMPTY);
+    }
+}
