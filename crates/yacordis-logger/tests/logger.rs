@@ -247,6 +247,28 @@ fn component_errors_use_the_fibers_isolation_logger() {
 }
 
 #[test]
+fn panicking_sink_does_not_block_other_sinks() {
+    struct BrokenSink;
+
+    impl LogSink for BrokenSink {
+        fn write(&self, _: &LogRecord) {
+            panic!("broken sink");
+        }
+    }
+
+    let service = LoggerService::new();
+    let memory = Arc::new(MemorySink::new());
+    service.add_arc_sink(Arc::new(BrokenSink));
+    service.add_arc_sink(memory.clone());
+
+    service.log(LogLevel::Info, "test", "still delivered");
+
+    let records = memory.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].message, "still delivered");
+}
+
+#[test]
 fn a_sink_may_reenter_the_service_without_deadlocking() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};

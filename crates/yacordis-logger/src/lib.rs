@@ -75,7 +75,8 @@ pub struct LogRecord {
 }
 
 /// Where log records go. Sinks receive every record the service accepts
-/// (level filtering already applied).
+/// (level filtering already applied). A sink that panics is isolated and
+/// later sinks still receive the record.
 pub trait LogSink: Send + Sync + 'static {
     /// Write one record.
     fn write(&self, record: &LogRecord);
@@ -199,7 +200,11 @@ impl LoggerService {
             .map(|entry| entry.sink.clone())
             .collect();
         for sink in sinks {
-            sink.write(&record);
+            // A broken sink must not block the remaining sinks or unwind
+            // into framework code that was only emitting a log.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sink.write(&record);
+            }));
         }
     }
 }

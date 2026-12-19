@@ -13,6 +13,7 @@
 ### Fixed
 
 - Panicking effect disposers are reported through the component error event after the remaining disposers have run.
+- A panicking log sink is isolated so the remaining sinks still receive the record.
 
 ## [0.2.1] - 2026-11-21
 
