@@ -224,12 +224,14 @@ impl Context {
         self.fiber.upgrade()
     }
 
-    /// The current fiber, requiring it to be installed and not going away.
+    /// The current fiber, requiring it to be running (active or executing
+    /// its body) and not going away.
     pub(crate) fn active_fiber(&self, action: &'static str) -> Result<Arc<Fiber>, CordisError> {
         match self.fiber.upgrade() {
             Some(fiber) => {
                 let inner = fiber.inner.lock().unwrap();
-                if inner.disposed || inner.unloading {
+                let running = inner.state == FiberState::Active || inner.loading;
+                if inner.disposed || inner.unloading || !running {
                     return Err(CordisError::InactiveContext {
                         action,
                         fiber: Some(fiber.name.clone()),
@@ -819,44 +821,7 @@ impl FiberHandle {
     /// the fiber keeps its previous config and state.
     pub fn update(&self, config: impl Into<Value>) -> Result<(), CordisError> {
         let fiber = self.require("update a fiber")?;
-        if matches!(fiber.inner.lock().unwrap().state, FiberState::Disposed) {
-            return Err(CordisError::InactiveContext {
-                action: "update a fiber",
-                fiber: Some(fiber.name.clone()),
-            });
-        }
-        let fiber_ctx = fiber.ctx();
-        let config = events::waterfall(
-            &fiber_ctx.core,
-            &fiber_ctx,
-            events::INTERNAL_UPDATE,
-            config.into(),
-            Box::new(std::convert::identity),
-        )?;
-        // Resolve through the component's schema before committing: a
-        // rejected update must not touch the running fiber.
-        let config = {
-            let component = fiber.inner.lock().unwrap().component.clone();
-            match component.and_then(|p| p.schema()) {
-                Some(schema) => schema.resolve(&config).map_err(|diagnostics| {
-                    CordisError::ComponentError(ComponentError(
-                        diagnostics
-                            .iter()
-                            .map(|d| d.to_string())
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                            .into(),
-                    ))
-                })?,
-                None => config,
-            }
-        };
-        {
-            let mut inner = fiber.inner.lock().unwrap();
-            inner.config = config;
-            inner.error = None;
-        }
-        fiber.restart(&fiber.ctx().core)
+        fiber.update_config(config.into())
     }
 
     /// Stop and start the fiber with the current config.

@@ -10,7 +10,8 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::thread::ThreadId;
 
 use serde_json::{Value, json};
 
@@ -28,7 +29,7 @@ pub enum FiberState {
     /// The component body ran and its effects are live.
     Active,
     /// The component body failed; effects were rolled back. Recoverable
-    /// through `update()`.
+    /// through `update()`, `restart()` or in-place component replacement.
     Failed,
     /// Disposed: effects reverted, deregistered from the registry.
     Disposed,
@@ -149,6 +150,7 @@ pub(crate) struct FiberInner {
     /// In-flight framework work units (`run_blocking`/`spawn_future`);
     /// cancelled and joined before effects are rolled back.
     pub works: Vec<Arc<crate::work::WorkUnit>>,
+    pub loading: bool,
     pub unloading: bool,
     pub disposed: bool,
 }
@@ -194,6 +196,9 @@ pub(crate) struct Fiber {
     /// live under one lock so a racer can never push an op after the
     /// holder released the flag without it being drained (lost wakeup).
     schedule: Mutex<ScheduleState>,
+    /// Serializes top-level lifecycle calls across threads (reload/update/
+    /// restart/dispose). Re-entrant on the owning thread.
+    lifecycle: LifecycleGate,
     /// The isolation group map this fiber was installed under.
     #[allow(dead_code)] // read via contexts; kept for scope introspection
     pub(crate) isolate: Arc<crate::context::IsolateMap>,
@@ -207,6 +212,56 @@ pub(crate) struct Fiber {
 struct ScheduleState {
     busy: bool,
     queue: Vec<Op>,
+}
+
+#[derive(Default)]
+struct GateStatus {
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
+struct LifecycleGate {
+    status: Mutex<GateStatus>,
+    signal: Condvar,
+}
+
+impl LifecycleGate {
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(GateStatus::default()),
+            signal: Condvar::new(),
+        }
+    }
+
+    fn enter(&self) -> LifecycleGuard<'_> {
+        let me = std::thread::current().id();
+        let mut status = self.status.lock().unwrap();
+        while let Some(owner) = status.owner {
+            if owner == me {
+                status.depth += 1;
+                return LifecycleGuard { gate: self };
+            }
+            status = self.signal.wait(status).unwrap();
+        }
+        status.owner = Some(me);
+        status.depth = 1;
+        LifecycleGuard { gate: self }
+    }
+}
+
+struct LifecycleGuard<'a> {
+    gate: &'a LifecycleGate,
+}
+
+impl Drop for LifecycleGuard<'_> {
+    fn drop(&mut self) {
+        let mut status = self.gate.status.lock().unwrap();
+        status.depth -= 1;
+        if status.depth == 0 {
+            status.owner = None;
+            self.gate.signal.notify_all();
+        }
+    }
 }
 
 pub(crate) struct OpGuard;
@@ -274,6 +329,7 @@ fn fresh_inner(
         disposal: None,
         provided: Vec::new(),
         works: Vec::new(),
+        loading: false,
         unloading: false,
         disposed: false,
     }
@@ -308,6 +364,7 @@ impl Fiber {
                 Vec::new(),
             )),
             schedule: Mutex::new(ScheduleState::default()),
+            lifecycle: LifecycleGate::new(),
             isolate: Arc::new(crate::context::IsolateMap::default()),
             intercepts: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -339,6 +396,7 @@ impl Fiber {
                 provides,
             )),
             schedule: Mutex::new(ScheduleState::default()),
+            lifecycle: LifecycleGate::new(),
             isolate,
             intercepts: Arc::new(Mutex::new(HashMap::new())),
         });
@@ -423,7 +481,7 @@ impl Fiber {
                 // deletes an entry from the parent's list at dispose time
                 // (`DisposableList.push` returns a cancel closure); this
                 // prune is that model's lazy variant.
-                inner.batches.retain(|batched| batched.is_alive());
+                inner.batches.retain(|batched| !batched.is_finished());
                 inner.batches.push(handle.clone());
                 false
             }
@@ -561,7 +619,7 @@ impl Fiber {
     /// The install-time effect body: announce, check deps, and activate
     /// when possible. The fiber must already be registered in its runtime.
     pub(crate) fn run_install_effect(&self, core: &Arc<Core>) {
-        events::emit_component(core, self);
+        events::emit_fiber(core, self);
         let names: Vec<String> = self.inject_names().iter().map(|(n, _)| n.clone()).collect();
         self.check_impls(core, &names);
         let ops = self.refresh();
@@ -635,15 +693,26 @@ impl Fiber {
             None => config,
         };
         lifecycle_trace::trace("reload-enter", self);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.disposed {
+                return;
+            }
+            inner.loading = true;
+        }
 
         let ctx = self.ctx().clone();
         let (batch, result) = ScopeGuard::collect(&self.strong(), || {
             run_component_apply(&component, &ctx, &config)
         });
+        self.inner.lock().unwrap().loading = false;
 
         match result {
             Ok(()) => {
                 self.push_effect_batch(batch);
+                if self.inner.lock().unwrap().disposed {
+                    return;
+                }
                 if let Some(old) = self.set_state(FiberState::Active) {
                     events::emit_status(core, self, old);
                 }
@@ -670,12 +739,19 @@ impl Fiber {
                     &self.strong(),
                     format!("component failed: {err}"),
                 );
-                {
+                let old_state = {
                     let mut inner = self.inner.lock().unwrap();
-                    inner.error = Some(err);
                     inner.epoch = None;
-                }
-                if let Some(old) = self.set_state(FiberState::Failed) {
+                    if inner.disposed {
+                        None
+                    } else {
+                        inner.error = Some(err);
+                        let old = inner.state;
+                        inner.state = FiberState::Failed;
+                        (old != FiberState::Failed).then_some(old)
+                    }
+                };
+                if let Some(old) = old_state {
                     events::emit_status(core, self, old);
                 }
             }
@@ -738,6 +814,7 @@ impl Fiber {
     /// withdrawal happens inside the provide-disposers, cascading to
     /// dependent fibers before we finish.
     pub(crate) fn dispose(self: &Arc<Fiber>, core: &Arc<Core>) -> bool {
+        let _lifecycle = self.lifecycle.enter();
         let (disposal, old_state) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.disposed || inner.unloading {
@@ -766,8 +843,8 @@ impl Fiber {
             handle.dispose();
         }
         lifecycle_trace::trace("dispose", self);
-        events::emit_component(core, self);
         crate::registry::remove_fiber(core, self);
+        events::emit_fiber(core, self);
         self.unload(core, false);
         true
     }
@@ -776,11 +853,16 @@ impl Fiber {
     /// The epoch is forced through an inactive round-trip so the body
     /// re-runs even when the dependency set did not change.
     pub(crate) fn restart(&self, core: &Arc<Core>) -> Result<(), CordisError> {
+        let _lifecycle = self.lifecycle.enter();
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.disposed {
-                return self.check_failed();
+                return Err(CordisError::InactiveContext {
+                    action: "restart a fiber",
+                    fiber: Some(self.name.clone()),
+                });
             }
+            inner.error = None;
             inner.epoch = None;
         }
         self.unload(core, true);
@@ -789,6 +871,62 @@ impl Fiber {
         let ops = self.refresh();
         drive_ops(ops);
         self.check_failed()
+    }
+
+    /// Apply a config update through the middleware chain and schema,
+    /// serialized with every other lifecycle operation on this fiber.
+    pub(crate) fn update_config(&self, config: Value) -> Result<(), CordisError> {
+        EXECUTING_OPS.with(|c| c.set(c.get() + 1));
+        PENDING_OPS.fetch_add(1, Ordering::SeqCst);
+        let _op = OpGuard;
+        let _lifecycle = self.lifecycle.enter();
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.disposed {
+                return Err(CordisError::InactiveContext {
+                    action: "update a fiber",
+                    fiber: Some(self.name.clone()),
+                });
+            }
+        }
+        let ctx = self.ctx();
+        let config = events::waterfall(
+            &ctx.core,
+            &ctx,
+            events::INTERNAL_UPDATE,
+            config,
+            Box::new(std::convert::identity),
+        )?;
+        // Resolve through the component's schema before committing: a
+        // rejected update must not touch the running fiber.
+        let config = {
+            let component = self.inner.lock().unwrap().component.clone();
+            match component.and_then(|p| p.schema()) {
+                Some(schema) => schema.resolve(&config).map_err(|diagnostics| {
+                    CordisError::ComponentError(ComponentError(
+                        diagnostics
+                            .iter()
+                            .map(|d| d.to_string())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                            .into(),
+                    ))
+                })?,
+                None => config,
+            }
+        };
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.disposed {
+                return Err(CordisError::InactiveContext {
+                    action: "update a fiber",
+                    fiber: Some(self.name.clone()),
+                });
+            }
+            inner.config = config;
+            inner.error = None;
+        }
+        self.restart(&ctx.core)
     }
 
     /// Swap the component in place (upstream `registry.replace` /
@@ -803,6 +941,7 @@ impl Fiber {
         core: &Arc<Core>,
         new: Arc<dyn Component>,
     ) -> Result<(), CordisError> {
+        let _lifecycle = self.lifecycle.enter();
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.disposed {
@@ -853,6 +992,15 @@ impl Fiber {
         // same lock the holder drains from. No lost-wakeup window.
         let mut state = self.schedule.lock().unwrap();
         state.queue.push(op);
+        if state.busy {
+            return;
+        }
+        drop(state);
+        // Wait for the lifecycle gate before claiming the driver role: a
+        // lifecycle call holding the gate may still enqueue its own ops
+        // from this same fiber and must be the one to drain them inline.
+        let _lifecycle = self.lifecycle.enter();
+        let mut state = self.schedule.lock().unwrap();
         if state.busy {
             return;
         }

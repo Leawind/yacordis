@@ -53,14 +53,13 @@ pub(crate) struct MiddlewareEntry {
     pub mw: Middleware,
 }
 
-/// Upstream cordis#307 renamed plugin→component but kept this event
-/// name, so the string stays as-is.
-pub(crate) const INTERNAL_COMPONENT: &str = "internal/plugin";
+/// Upstream cordis renamed plugin to component and later moved this event
+/// to `internal/fiber`; the old name is not kept.
+pub(crate) const INTERNAL_FIBER: &str = "internal/fiber";
 pub(crate) const INTERNAL_STATUS: &str = "internal/status";
 pub(crate) const INTERNAL_SERVICE: &str = "internal/service";
 pub(crate) const INTERNAL_UPDATE: &str = "internal/update";
 pub(crate) const INTERNAL_REPLACE: &str = "internal/replace";
-pub(crate) const INTERNAL_DISPATCH: &str = "internal/dispatch";
 
 fn snapshot(core: &Arc<Core>, name: &str) -> Vec<Listener> {
     let hooks = core.hooks.lock().unwrap();
@@ -76,31 +75,14 @@ fn call(listener: &Listener, ctx: &Context, args: &Value) -> Option<Value> {
         .flatten()
 }
 
-/// Snapshot-and-call dispatch. Non-internal events are announced to
-/// `internal/dispatch` observers first (cordis `internal/dispatch`).
-fn resolve_dispatch(
-    core: &Arc<Core>,
-    ctx: &Context,
-    mode: &str,
-    name: &str,
-    args: &Value,
-) -> Vec<Listener> {
-    if !name.starts_with("internal/") {
-        for observer in snapshot(core, INTERNAL_DISPATCH) {
-            call(&observer, ctx, &json!([mode, name, args]));
-        }
-    }
-    snapshot(core, name)
-}
-
 pub(crate) fn emit(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) {
-    for listener in resolve_dispatch(core, ctx, "emit", name, args) {
+    for listener in snapshot(core, name) {
         let _ = call(&listener, ctx, args);
     }
 }
 
 pub(crate) fn bail(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) -> Option<Value> {
-    for listener in resolve_dispatch(core, ctx, "bail", name, args) {
+    for listener in snapshot(core, name) {
         if let Some(value) = call(&listener, ctx, args) {
             return Some(value);
         }
@@ -330,9 +312,9 @@ fn root_ctx(core: &Arc<Core>) -> Context {
     }
 }
 
-pub(crate) fn emit_component(core: &Arc<Core>, fiber: &Fiber) {
+pub(crate) fn emit_fiber(core: &Arc<Core>, fiber: &Fiber) {
     let ctx = root_ctx(core);
-    emit(core, &ctx, INTERNAL_COMPONENT, &json!([fiber.summary()]));
+    emit(core, &ctx, INTERNAL_FIBER, &json!([fiber.summary()]));
 }
 
 pub(crate) fn emit_replace(core: &Arc<Core>, fiber: &Fiber) {

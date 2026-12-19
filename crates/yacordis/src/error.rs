@@ -6,8 +6,9 @@ use std::fmt;
 #[derive(Debug)]
 #[allow(missing_docs)]
 pub enum CordisError {
-    /// The operation requires an active (installed) fiber, but the current
-    /// context's fiber is disposed or being unloaded.
+    /// The operation requires a running (active or currently loading) fiber,
+    /// but the current context's fiber is pending, failed, disposed or being
+    /// unloaded.
     InactiveContext {
         /// What the caller was trying to do, for the error message.
         action: &'static str,
@@ -33,7 +34,7 @@ impl fmt::Display for CordisError {
             CordisError::InactiveContext { action, fiber } => {
                 write!(f, "cannot {action} on inactive context")?;
                 if let Some(name) = fiber {
-                    write!(f, " (fiber `{name}` is disposed)")?;
+                    write!(f, " (fiber `{name}` is not running)")?;
                 }
                 Ok(())
             }

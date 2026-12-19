@@ -13,8 +13,8 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::{self, ThreadId};
 
 use serde_json::Value;
 
@@ -104,14 +104,50 @@ pub(crate) fn panic_message(payload: &Box<dyn Any + Send>) -> String {
         .unwrap_or_else(|| "non-string panic payload".to_owned())
 }
 
+#[derive(Default)]
+struct DisposeStatus {
+    started: bool,
+    finished: bool,
+    owner: Option<ThreadId>,
+}
+
+struct EffectState {
+    status: Mutex<DisposeStatus>,
+    signal: Condvar,
+}
+
+impl EffectState {
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(DisposeStatus::default()),
+            signal: Condvar::new(),
+        }
+    }
+}
+
+struct FinishGuard {
+    state: Arc<EffectState>,
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        let mut status = self.state.status.lock().unwrap();
+        status.finished = true;
+        status.owner = None;
+        self.state.signal.notify_all();
+    }
+}
+
 /// A handle that disposes one effect early, before its fiber unloads.
 ///
-/// Disposing twice is a no-op. After the owning scope unloads, the
-/// handle does nothing: the effect has already been reverted.
+/// Disposing twice is a no-op. Concurrent calls wait for the first
+/// teardown to finish; a call from inside that teardown returns without
+/// waiting for itself. After the owning scope unloads, the handle does
+/// nothing: the effect has already been reverted.
 #[derive(Clone)]
 pub struct EffectHandle {
     batch: Arc<Mutex<Vec<Disposer>>>,
-    alive: Arc<AtomicBool>,
+    state: Arc<EffectState>,
     label: Arc<str>,
     fiber: Weak<Fiber>,
 }
@@ -120,7 +156,7 @@ impl EffectHandle {
     pub(crate) fn new(label: impl Into<String>, fiber: &Arc<Fiber>) -> Self {
         Self {
             batch: Arc::new(Mutex::new(Vec::new())),
-            alive: Arc::new(AtomicBool::new(true)),
+            state: Arc::new(EffectState::new()),
             label: Arc::from(label.into().as_str()),
             fiber: Arc::downgrade(fiber),
         }
@@ -133,16 +169,40 @@ impl EffectHandle {
 
     /// Whether this effect has not been disposed yet.
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        !self.state.status.lock().unwrap().started
     }
 
-    /// Run this effect's disposers in reverse order. Panicking disposers
-    /// are isolated; once all have run, their failures are reported
-    /// through the component error event.
+    /// Whether the teardown has finished.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.state.status.lock().unwrap().finished
+    }
+
+    /// Run this effect's disposers in reverse order and wait for a
+    /// teardown another thread already started. Panicking disposers are
+    /// isolated; once all have run, their failures are reported through
+    /// the component error event.
     pub fn dispose(&self) {
-        if !self.alive.swap(false, Ordering::AcqRel) {
-            return;
+        let me = thread::current().id();
+        {
+            let mut status = self.state.status.lock().unwrap();
+            loop {
+                if status.finished {
+                    return;
+                }
+                if !status.started {
+                    status.started = true;
+                    status.owner = Some(me);
+                    break;
+                }
+                if status.owner == Some(me) {
+                    return;
+                }
+                status = self.state.signal.wait(status).unwrap();
+            }
         }
+        let _finish = FinishGuard {
+            state: self.state.clone(),
+        };
         let disposers = self.batch.lock().unwrap().drain(..).collect::<Vec<_>>();
         let errors = run_disposers(disposers);
         if errors.is_empty() {

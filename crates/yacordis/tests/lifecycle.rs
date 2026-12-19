@@ -583,6 +583,31 @@ fn internal_events_report_lifecycle() {
         }
     })
     .expect("on service");
+    ctx.on("internal/fiber", {
+        let log = log.clone();
+        move |_, args| {
+            let arr = args.as_array().expect("array");
+            let summary = &arr[0];
+            push(
+                &log,
+                &format!(
+                    "fiber:{}:{}",
+                    summary["name"].as_str().unwrap_or("?"),
+                    summary["state"].as_str().unwrap_or("?")
+                ),
+            );
+            None
+        }
+    })
+    .expect("on fiber");
+    ctx.on("internal/plugin", {
+        let log = log.clone();
+        move |_, _| {
+            push(&log, "legacy-plugin-event");
+            None
+        }
+    })
+    .expect("on legacy plugin");
 
     struct S;
     let svc = ctx
@@ -610,6 +635,18 @@ fn internal_events_report_lifecycle() {
     assert!(
         events.contains(&"status:anonymous:active->disposed".to_owned()),
         "{events:?}"
+    );
+    assert!(
+        events.contains(&"fiber:anonymous:pending".to_owned()),
+        "install announces internal/fiber: {events:?}"
+    );
+    assert!(
+        events.contains(&"fiber:anonymous:disposed".to_owned()),
+        "dispose announces internal/fiber: {events:?}"
+    );
+    assert!(
+        !events.contains(&"legacy-plugin-event".to_owned()),
+        "internal/plugin must no longer fire: {events:?}"
     );
 }
 
