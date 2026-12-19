@@ -189,7 +189,7 @@ pub struct HostVTable {
     pub work_blob_open: unsafe extern "C" fn(token: u64, handle: u64, out: *mut RawBuffer) -> u64,
 }
 
-/// Log levels for [`HostVTable::log`], mirroring `yacordis::LogLevel`.
+/// Log levels for [`HostVTable::log`].
 pub mod log_level {
     /// Verbose diagnostics.
     pub const DEBUG: i32 = 0;

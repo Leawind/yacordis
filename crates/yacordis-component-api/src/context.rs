@@ -325,7 +325,7 @@ impl std::fmt::Debug for Context {
     }
 }
 
-/// Log levels, mirroring the host's `LogLevel`.
+/// Log levels passed to the host log callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum LogLevel {

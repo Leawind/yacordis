@@ -19,7 +19,6 @@ use crate::effect::{EffectHandle, attach_effect};
 use crate::error::{ComponentError, ComponentResult, CordisError};
 use crate::events;
 use crate::fiber::{Fiber, FiberState, ServiceImpl, disposal_disposer};
-use crate::logger::{Logger, LoggerHandle, StderrLogger};
 use crate::registry::{Registry, component_key};
 
 /// Identity of one isolation group for a service name. Labels compare by
@@ -87,8 +86,7 @@ pub(crate) struct Core {
     pub(crate) hooks: Mutex<HashMap<String, Vec<events::Hook>>>,
     pub(crate) middlewares: Mutex<HashMap<String, Vec<events::MiddlewareEntry>>>,
     pub(crate) store: Mutex<HashMap<ServiceKey, Arc<ServiceImpl>>>,
-    pub(crate) logger: LoggerHandle,
-    /// Cycle shapes already reported on the logger (dedup key).
+    /// Cycle shapes already reported (dedup key).
     pub(crate) reported_cycles: Mutex<HashSet<String>>,
     /// Service value schemas (the `check` predicate, Rust-shaped): for
     /// each (name, label), the schema every provide/set of that JSON
@@ -120,7 +118,6 @@ impl Core {
             hooks: Mutex::new(HashMap::new()),
             middlewares: Mutex::new(HashMap::new()),
             store: Mutex::new(HashMap::new()),
-            logger: LoggerHandle::new(Arc::new(StderrLogger)),
             reported_cycles: Mutex::new(HashSet::new()),
             service_schemas: Mutex::new(HashMap::new()),
             work: crate::work::WorkRegistry::default(),
@@ -493,6 +490,24 @@ impl Context {
         events::once(&self.core, &fiber, name.into(), Arc::new(listener))
     }
 
+    /// Subscribe to errors that cannot be returned to the caller (the
+    /// counterpart of `ctx[Context.components].on('error', ...)` in cordis).
+    ///
+    /// The listener receives the context and handle of the fiber where the
+    /// error occurred and a formatted message. Listener failures are dropped.
+    /// The subscription is an effect of the current fiber and ends on unload.
+    pub fn on_component_error<F>(&self, listener: F) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(&Context, &FiberHandle, &str) + Send + Sync + 'static,
+    {
+        let fiber = self.active_fiber("register a component error listener")?;
+        Ok(crate::registry::on_error(
+            &self.core,
+            &fiber,
+            Arc::new(listener),
+        ))
+    }
+
     /// Dispatch an event: all listeners run in registration order,
     /// return values ignored.
     pub fn emit(&self, name: &str, args: &Value) {
@@ -551,9 +566,9 @@ impl Context {
     pub fn emit_args(&self, name: &str, args: impl serde::Serialize) {
         match serde_json::to_value(args) {
             Ok(value) => self.emit(name, &value),
-            Err(_) => self.core.logger.log(
-                crate::logger::LogLevel::Warn,
-                "yacordis/events",
+            Err(_) => crate::registry::report_context_error(
+                &self.core,
+                self,
                 "failed to serialize event args",
             ),
         }
@@ -562,11 +577,6 @@ impl Context {
     // -----------------------------------------------------------------
     // Misc
     // -----------------------------------------------------------------
-
-    /// Swap the diagnostic logger.
-    pub fn set_logger(&self, logger: Arc<dyn Logger>) {
-        self.core.logger.set(logger);
-    }
 
     /// Introspection: every component identity with installed fibers, and
     /// the state of each fiber. Hosts and debug UIs use this to answer
@@ -613,7 +623,7 @@ impl Context {
     /// (the counterpart of cordis v4 issue #66, which pends silently).
     /// Empty unless [`Component::provides`](crate::Component::provides)
     /// declarations close a loop among pending fibers; the same groups
-    /// are logged (once per shape) as they form.
+    /// are reported (once per shape) as they form.
     pub fn dependency_cycles(&self) -> Vec<Vec<String>> {
         crate::diagnose::dependency_cycles(&self.core)
     }
@@ -657,7 +667,7 @@ impl Default for Context {
 impl Core {
     /// Wait until every scheduled lifecycle op in the runtime has
     /// finished executing.
-    pub(crate) fn quiesce(&self) {
+    pub(crate) fn quiesce(self: &Arc<Self>) {
         if crate::fiber::wait_until_quiescent(crate::fiber::QUIESCE_TIMEOUT) {
             return;
         }
@@ -680,11 +690,11 @@ impl Core {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        self.logger.log(
-            crate::logger::LogLevel::Warn,
-            "yacordis/quiesce",
-            &format!(
-                "gave up after {:?} with pending_ops={}; fibers=[{report}]",
+        crate::registry::report_error(
+            self,
+            &self.root,
+            format!(
+                "quiesce gave up after {:?} with pending_ops={}; fibers=[{report}]",
                 crate::fiber::QUIESCE_TIMEOUT,
                 crate::fiber::pending_ops()
             ),

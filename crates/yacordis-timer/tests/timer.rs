@@ -9,7 +9,6 @@ use yacordis_timer::{CancelHandle, SleepOutcome, TimerComponent, TimerContextExt
 
 fn install_timer() -> (Context, yacordis::FiberHandle) {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     let handle = ctx
         .component(TimerComponent, json!(null))
         .expect("install timer");

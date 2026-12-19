@@ -20,14 +20,28 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::context::Core;
-use crate::fiber::FiberState;
-use crate::logger::LogLevel;
+use crate::fiber::{Fiber, FiberState};
 
 /// Groups of installed fibers that mutually wait for each other's
 /// declared provides. Each group is a list of `name#id` labels (sorted);
 /// empty unless `Component::provides` declarations close a loop among
 /// pending fibers.
 pub(crate) fn dependency_cycles(core: &Arc<Core>) -> Vec<Vec<String>> {
+    let (fibers, groups) = cycle_groups(core);
+    let mut cycles: Vec<Vec<String>> = groups
+        .into_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .map(|i| format!("{}#{}", fibers[i].name, fibers[i].id))
+                .collect()
+        })
+        .collect();
+    cycles.sort();
+    cycles
+}
+
+fn cycle_groups(core: &Arc<Core>) -> (Vec<Arc<Fiber>>, Vec<Vec<usize>>) {
     let fibers = {
         let registry = core.registry.lock().unwrap();
         registry.all_fibers()
@@ -114,43 +128,52 @@ pub(crate) fn dependency_cycles(core: &Arc<Core>) -> Vec<Vec<String>> {
         }
     }
 
-    let label_of = |i: usize| format!("{}#{}", fibers[i].name, fibers[i].id);
-    let mut cycles: Vec<Vec<String>> = components
+    let mut cycles: Vec<Vec<usize>> = components
         .into_iter()
         .filter(|component| {
             component.len() > 1 || edges[component[0]].contains(&component[0]) // self-loop
         })
         .map(|mut component| {
             component.sort_unstable();
-            component.into_iter().map(label_of).collect()
+            component
         })
         .collect();
     cycles.sort();
-    cycles
+    (fibers, cycles)
 }
 
-/// Report newly-detected cycles on the diagnostic logger, once per group
-/// shape (so a persisting loop does not spam on every notify).
+/// Report newly-detected cycles through the component error event, once
+/// per group shape (so a persisting loop does not spam on every notify).
 pub(crate) fn report_cycles(core: &Arc<Core>) {
-    let cycles = dependency_cycles(core);
-    if cycles.is_empty() {
+    let (fibers, groups) = cycle_groups(core);
+    if groups.is_empty() {
         return;
     }
-    let fresh: Vec<&Vec<String>> = {
+    let fresh: Vec<(usize, Vec<String>)> = {
         let mut seen = core.reported_cycles.lock().unwrap();
-        cycles
-            .iter()
-            .filter(|group| seen.insert(group.join("|")))
+        groups
+            .into_iter()
+            .filter_map(|group| {
+                let labels: Vec<String> = group
+                    .iter()
+                    .map(|&i| format!("{}#{}", fibers[i].name, fibers[i].id))
+                    .collect();
+                if seen.insert(labels.join("|")) {
+                    Some((group[0], labels))
+                } else {
+                    None
+                }
+            })
             .collect()
     };
-    for group in fresh {
-        core.logger.log(
-            LogLevel::Warn,
-            "yacordis/diagnose",
-            &format!(
+    for (first, labels) in fresh {
+        crate::registry::report_error(
+            core,
+            &fibers[first],
+            format!(
                 "dependency cycle: {} cannot ever activate (mutually waiting on declared provides); \
                  break the loop by providing one of the services elsewhere",
-                group.join(" -> ")
+                labels.join(" -> ")
             ),
         );
     }

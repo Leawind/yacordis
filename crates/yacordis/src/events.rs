@@ -16,8 +16,8 @@
 //! shared liveness flag, so a listener removed mid-dispatch is skipped
 //! in the same cycle (cordis TS #242).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
 
@@ -49,6 +49,7 @@ pub(crate) struct Hook {
 
 pub(crate) struct MiddlewareEntry {
     pub id: u64,
+    pub owner: Weak<Fiber>,
     pub mw: Middleware,
 }
 
@@ -69,26 +70,10 @@ fn snapshot(core: &Arc<Core>, name: &str) -> Vec<Listener> {
         .unwrap_or_default()
 }
 
-fn call(
-    core: &Arc<Core>,
-    target: &str,
-    listener: &Listener,
-    ctx: &Context,
-    args: &Value,
-) -> Option<Value> {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(ctx, args)));
-    match result {
-        Ok(value) => value,
-        Err(payload) => {
-            let message = crate::effect::panic_message(&payload);
-            core.logger.log(
-                crate::logger::LogLevel::Error,
-                target,
-                &format!("listener panicked: {message}"),
-            );
-            None
-        }
-    }
+fn call(listener: &Listener, ctx: &Context, args: &Value) -> Option<Value> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(ctx, args)))
+        .ok()
+        .flatten()
 }
 
 /// Snapshot-and-call dispatch. Non-internal events are announced to
@@ -102,13 +87,7 @@ fn resolve_dispatch(
 ) -> Vec<Listener> {
     if !name.starts_with("internal/") {
         for observer in snapshot(core, INTERNAL_DISPATCH) {
-            call(
-                core,
-                "yacordis/dispatch",
-                &observer,
-                ctx,
-                &json!([mode, name, args]),
-            );
+            call(&observer, ctx, &json!([mode, name, args]));
         }
     }
     snapshot(core, name)
@@ -116,13 +95,13 @@ fn resolve_dispatch(
 
 pub(crate) fn emit(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) {
     for listener in resolve_dispatch(core, ctx, "emit", name, args) {
-        let _ = call(core, "yacordis/emit", &listener, ctx, args);
+        let _ = call(&listener, ctx, args);
     }
 }
 
 pub(crate) fn bail(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) -> Option<Value> {
     for listener in resolve_dispatch(core, ctx, "bail", name, args) {
-        if let Some(value) = call(core, "yacordis/bail", &listener, ctx, args) {
+        if let Some(value) = call(&listener, ctx, args) {
             return Some(value);
         }
     }
@@ -136,12 +115,16 @@ pub(crate) fn waterfall(
     init: Value,
     fallback: Box<dyn FnOnce(Value) -> Value + '_>,
 ) -> Result<Value, CordisError> {
-    let middlewares: Vec<Middleware> = core
+    let middlewares: Vec<(Weak<Fiber>, Middleware)> = core
         .middlewares
         .lock()
         .unwrap()
         .get(name)
-        .map(|list| list.iter().map(|entry| entry.mw.clone()).collect())
+        .map(|list| {
+            list.iter()
+                .map(|entry| (entry.owner.clone(), entry.mw.clone()))
+                .collect()
+        })
         .unwrap_or_default();
     run_chain(core, ctx, name, &middlewares, init, fallback)
 }
@@ -150,11 +133,11 @@ fn run_chain<'a>(
     core: &'a Arc<Core>,
     ctx: &'a Context,
     name: &'a str,
-    middlewares: &'a [Middleware],
+    middlewares: &'a [(Weak<Fiber>, Middleware)],
     value: Value,
     fallback: Box<dyn FnOnce(Value) -> Value + 'a>,
 ) -> Result<Value, CordisError> {
-    let Some((first, rest)) = middlewares.split_first() else {
+    let Some(((owner, first), rest)) = middlewares.split_first() else {
         return Ok(fallback(value));
     };
     let next: Next<'a> = Box::new(move |value| run_chain(core, ctx, name, rest, value, fallback));
@@ -168,11 +151,12 @@ fn run_chain<'a>(
         Ok(value) => value,
         Err(payload) => {
             let message = crate::effect::panic_message(&payload);
-            core.logger.log(
-                crate::logger::LogLevel::Error,
-                "yacordis/waterfall",
-                &format!("middleware panicked: {message}; chain aborted (event: {name})"),
-            );
+            let report = format!("middleware panicked: {message}; chain aborted (event: {name})");
+            if let Some(fiber) = owner.upgrade() {
+                crate::registry::report_error(core, &fiber, report);
+            } else if let Some(fiber) = ctx.fiber.upgrade() {
+                crate::registry::report_error(core, &fiber, report);
+            }
             Err(CordisError::ComponentError(crate::error::ComponentError(
                 format!("middleware panicked: {message}").into(),
             )))
@@ -198,11 +182,25 @@ fn register_hook(
     // listener removal in active dispatch snapshots" (upstream #242).
     let live = Arc::new(AtomicBool::new(true));
     let live_guard = live.clone();
+    let owner = Arc::downgrade(fiber);
+    let report_core = core.clone();
     let guarded: Listener = Arc::new(move |ctx, args| {
-        if live_guard.load(Ordering::Acquire) {
-            listener(ctx, args)
-        } else {
-            None
+        if !live_guard.load(Ordering::Acquire) {
+            return None;
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(ctx, args))) {
+            Ok(value) => value,
+            Err(payload) => {
+                let message = crate::effect::panic_message(&payload);
+                if let Some(fiber) = owner.upgrade() {
+                    crate::registry::report_error(
+                        &report_core,
+                        &fiber,
+                        format!("listener panicked: {message}"),
+                    );
+                }
+                None
+            }
         }
     });
     {
@@ -293,10 +291,15 @@ pub(crate) fn middleware(
     {
         let mut middlewares = core.middlewares.lock().unwrap();
         let list = middlewares.entry(name.clone()).or_default();
+        let entry = MiddlewareEntry {
+            id,
+            owner: Arc::downgrade(fiber),
+            mw,
+        };
         if prepend {
-            list.insert(0, MiddlewareEntry { id, mw });
+            list.insert(0, entry);
         } else {
-            list.push(MiddlewareEntry { id, mw });
+            list.push(entry);
         }
     }
     let core2 = core.clone();
@@ -371,13 +374,7 @@ pub(crate) fn emit_service(
     };
     let ctx = root_ctx(core);
     for listener in &listeners {
-        call(
-            core,
-            "yacordis/events",
-            listener,
-            &ctx,
-            &json!([name, value]),
-        );
+        call(listener, &ctx, &json!([name, value]));
     }
 }
 
@@ -426,9 +423,9 @@ impl Context {
     pub fn emit_event<E: Event>(&self, args: &E::Args) {
         match serde_json::to_value(args) {
             Ok(value) => self.emit(E::NAME, &value),
-            Err(_) => self.core.logger.log(
-                crate::logger::LogLevel::Warn,
-                "yacordis/events",
+            Err(_) => crate::registry::report_context_error(
+                &self.core,
+                self,
                 "failed to serialize event args",
             ),
         }

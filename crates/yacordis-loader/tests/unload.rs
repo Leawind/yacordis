@@ -37,9 +37,7 @@ fn unique_artifact(test: &str) -> PathBuf {
 }
 
 fn context() -> Context {
-    let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
-    ctx
+    Context::new()
 }
 
 fn provide_database(ctx: &Context) {

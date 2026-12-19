@@ -729,7 +729,6 @@ fn disposal_is_reverse_registration_across_effect_batches() {
 #[test]
 fn required_dependency_gates_on_provider_activation() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(DiscardLogger));
 
     // Observations from the child body: one entry per body run, `true`
     // when the required service resolved.
@@ -777,7 +776,6 @@ fn required_dependency_gates_on_provider_activation() {
 #[test]
 fn dispose_all_reverts_in_reverse_installation_order() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(DiscardLogger));
     let log: Log = Arc::default();
 
     let make = |tag: &'static str| -> Arc<dyn Component> {

@@ -41,7 +41,6 @@ use crate::context::{Context, Core, IsolateMap};
 use crate::effect::{EffectHandle, attach_effect};
 use crate::error::{ComponentError, CordisError};
 use crate::fiber::Fiber;
-use crate::logger::LogLevel;
 
 /// A work-completion callback: invoked by the framework with the
 /// outcome once the unit finished (or was cancelled).
@@ -157,13 +156,13 @@ fn deliver(unit: &Arc<WorkUnit>, outcome: WorkOutcome) {
     if *done {
         return;
     }
+    let mut report = None;
     if let Some(fiber) = unit.fiber.upgrade() {
         let ctx = Context {
             core: unit.core.clone(),
             fiber: unit.fiber.clone(),
             isolate: unit.isolate.clone(),
         };
-        let _fiber_guard = fiber; // keep the fiber alive across the callback
         // Mark this thread as executing the unit's completion: a drain
         // targeting this fiber must skip joining it (thread workers and
         // the shared executor thread alike).
@@ -173,18 +172,22 @@ fn deliver(unit: &Arc<WorkUnit>, outcome: WorkOutcome) {
             let result = catch_unwind(AssertUnwindSafe(|| callback(&ctx, outcome)));
             if let Err(payload) = result {
                 let message = crate::effect::panic_message(&payload);
-                unit.core.logger.log(
-                    LogLevel::Error,
-                    "yacordis/work",
-                    &format!("work completion for `{}` panicked: {message}", unit.label),
-                );
+                report = Some((
+                    fiber.clone(),
+                    format!("work completion for `{}` panicked: {message}", unit.label),
+                ));
             }
         }
         WORK_CURRENT.with(|c| c.set(None));
+        // Keep the fiber alive until the callback has finished.
+        drop(fiber);
     }
     *done = true;
     drop(done);
     unit.signal.notify_all();
+    if let Some((fiber, message)) = report {
+        crate::registry::report_error(&unit.core, &fiber, message);
+    }
 }
 
 fn run_worker(unit: Arc<WorkUnit>, work: WorkClosure) {

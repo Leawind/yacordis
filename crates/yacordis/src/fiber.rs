@@ -19,7 +19,6 @@ use crate::context::{Context, Core};
 use crate::effect::{EffectHandle, ScopeGuard, run_component_apply};
 use crate::error::{ComponentError, CordisError};
 use crate::events;
-use crate::logger::LogLevel;
 
 /// Lifecycle state of a fiber.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,8 +166,7 @@ pub(crate) const QUIESCE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 /// Wait until no lifecycle op is pending anywhere in the process, giving
 /// up after `timeout`. Returns `false` on timeout; reporting that is left
-/// to the caller (the process-global helper has no logger, the
-/// per-runtime one does).
+/// to the per-runtime caller.
 pub(crate) fn wait_until_quiescent(timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while pending_ops() > 0 {
@@ -445,11 +443,6 @@ impl Fiber {
         Some(old)
     }
 
-    fn log(&self, core: &Arc<Core>, level: LogLevel, message: &str) {
-        core.logger
-            .log(level, &format!("yacordis/{}", self.name), message);
-    }
-
     /// All declared inject names (required and optional), in order.
     /// Cached at install time and re-cached by `replace_component`;
     /// `Component::inject` is never re-queried outside those two points.
@@ -622,10 +615,10 @@ impl Fiber {
                         .map(|d| d.to_string())
                         .collect::<Vec<_>>()
                         .join("; ");
-                    self.log(
+                    crate::registry::report_error(
                         core,
-                        LogLevel::Error,
-                        &format!("config rejected: {message}"),
+                        &self.strong(),
+                        format!("config rejected: {message}"),
                     );
                     {
                         let mut inner = self.inner.lock().unwrap();
@@ -642,7 +635,6 @@ impl Fiber {
             None => config,
         };
         lifecycle_trace::trace("reload-enter", self);
-        self.log(core, LogLevel::Debug, "reloading");
 
         let ctx = self.ctx().clone();
         let (batch, result) = ScopeGuard::collect(&self.strong(), || {
@@ -673,7 +665,11 @@ impl Fiber {
                 // runs without concurrent component code.
                 crate::work::drain_fiber_works(self);
                 batch.dispose();
-                self.log(core, LogLevel::Error, &format!("component failed: {err}"));
+                crate::registry::report_error(
+                    core,
+                    &self.strong(),
+                    format!("component failed: {err}"),
+                );
                 {
                     let mut inner = self.inner.lock().unwrap();
                     inner.error = Some(err);
@@ -715,7 +711,6 @@ impl Fiber {
         // concurrently with the disposers below.
         crate::work::drain_fiber_works(self);
         lifecycle_trace::trace("unload-enter", self);
-        self.log(core, LogLevel::Debug, "unloading");
         // Global reverse-registration order: batches are appended over
         // time (body runs first, then out-of-scope registrations from
         // listeners), so later batches must dispose before earlier ones

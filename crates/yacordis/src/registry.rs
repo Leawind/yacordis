@@ -2,11 +2,22 @@
 //! (cordis `RegistryService`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::component::Component;
-use crate::context::Core;
+use crate::context::{Context, Core, FiberHandle};
+use crate::effect::{EffectHandle, attach_effect};
 use crate::fiber::Fiber;
+
+/// Listener for errors that cannot be returned to the caller.
+pub(crate) type ErrorListener = Arc<dyn Fn(&Context, &FiberHandle, &str) + Send + Sync>;
+
+struct ErrorHook {
+    id: u64,
+    live: Arc<AtomicBool>,
+    listener: ErrorListener,
+}
 
 /// Identity of a component: the data address of its `Arc<dyn Component>`.
 ///
@@ -35,6 +46,8 @@ pub(crate) struct Registry {
     /// this index; entries are weak and
     /// pruned on sight, disposal unregisters explicitly.
     inject_index: HashMap<String, Vec<Weak<Fiber>>>,
+    /// Component error listeners (upstream `ComponentRegistry` error event).
+    error_hooks: Vec<ErrorHook>,
 }
 
 impl Registry {
@@ -194,4 +207,69 @@ pub(crate) fn move_fiber(
     }
     *fiber.runtime.write().unwrap() = Some(new_runtime.clone());
     new_runtime.fibers.lock().unwrap().push(fiber.clone());
+}
+
+/// Register an error listener owned by `fiber`. The listener is removed
+/// when the returned effect is disposed or the fiber unloads.
+pub(crate) fn on_error(
+    core: &Arc<Core>,
+    fiber: &Arc<Fiber>,
+    listener: ErrorListener,
+) -> EffectHandle {
+    let id = core.next_hook_id();
+    let live = Arc::new(AtomicBool::new(true));
+    {
+        let mut registry = core.registry.lock().unwrap();
+        registry.error_hooks.push(ErrorHook {
+            id,
+            live: live.clone(),
+            listener,
+        });
+    }
+    let core2 = core.clone();
+    let handle = EffectHandle::new("ctx.on_component_error()");
+    handle.push(Box::new(move || {
+        live.store(false, Ordering::Release);
+        let mut registry = core2.registry.lock().unwrap();
+        registry.error_hooks.retain(|hook| hook.id != id);
+    }));
+    attach_effect(fiber, handle.clone());
+    handle
+}
+
+/// Report an error that cannot be returned to the caller, escaping from
+/// listener failures. Listener failures are swallowed: reporting never
+/// recurses or interrupts cleanup.
+pub(crate) fn report_error(core: &Arc<Core>, fiber: &Arc<Fiber>, message: impl Into<String>) {
+    let message = message.into();
+    let listeners: Vec<(Arc<AtomicBool>, ErrorListener)> = {
+        let registry = core.registry.lock().unwrap();
+        if registry.error_hooks.is_empty() {
+            return;
+        }
+        registry
+            .error_hooks
+            .iter()
+            .map(|hook| (hook.live.clone(), hook.listener.clone()))
+            .collect()
+    };
+    let ctx = fiber.ctx();
+    let handle = FiberHandle {
+        fiber: Arc::downgrade(fiber),
+    };
+    for (live, listener) in listeners {
+        if !live.load(Ordering::Acquire) {
+            continue;
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            listener(&ctx, &handle, &message);
+        }));
+    }
+}
+
+/// Report from a context whose fiber may already be gone.
+pub(crate) fn report_context_error(core: &Arc<Core>, ctx: &Context, message: impl Into<String>) {
+    if let Some(fiber) = ctx.fiber.upgrade() {
+        report_error(core, &fiber, message);
+    }
 }

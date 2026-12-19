@@ -28,7 +28,6 @@ fn full_binary_component_lifecycle() {
     assert!(component.manifest.optional.is_empty());
 
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
 
     ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
         .expect("provide");
@@ -117,7 +116,6 @@ fn pending_until_host_provides_the_dependency() {
     let component =
         Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
 
     let handle = component
         .install(&ctx, json!({ "greeting": "hi" }))
@@ -137,7 +135,6 @@ fn binary_component_blocking_work() {
     let component =
         Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
         .expect("provide");
 

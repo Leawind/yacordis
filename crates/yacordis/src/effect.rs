@@ -25,8 +25,8 @@ use crate::fiber::Fiber;
 
 /// A single cleanup function recorded by an effect.
 ///
-/// Disposers must not panic; panics are caught at the disposal site,
-/// logged, and the remaining disposers still run.
+/// Disposers must not panic; panics are caught at the disposal site and
+/// the remaining disposers still run.
 pub type Disposer = Box<dyn FnOnce() + Send>;
 
 /// What an effect setup hands back to the runtime in addition to the

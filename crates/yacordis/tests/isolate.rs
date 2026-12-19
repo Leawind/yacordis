@@ -13,7 +13,6 @@ fn provider(uri: &'static str) -> Arc<dyn Component> {
 #[test]
 fn isolated_subtrees_get_their_own_service_instances() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
 
     let global_db = ctx
         .component_dyn(provider("global"), json!(null))
@@ -61,7 +60,6 @@ fn isolated_subtrees_get_their_own_service_instances() {
 #[test]
 fn notify_never_crosses_isolation_groups() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
 
     let subtree_a = ctx.isolate("database");
     let subtree_b = ctx.isolate("database");
@@ -98,7 +96,6 @@ fn notify_never_crosses_isolation_groups() {
 #[test]
 fn conflicts_apply_within_one_isolation_group() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
 
     let first = ctx
         .component_dyn(provider("one"), json!(null))
@@ -128,7 +125,6 @@ fn isolation_composes_with_the_ffi_channel() {
     // Handle-level stand-in for the loader (no dylib): the context handed
     // to components is the isolated one.
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     let isolated = ctx.isolate("database");
 
     let component_ctx = isolated.clone();
@@ -151,7 +147,6 @@ fn isolation_composes_with_the_ffi_channel() {
 #[test]
 fn service_events_stay_in_their_isolation_group() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
 
     let seen_from_shared: Arc<Mutex<Vec<String>>> = Arc::default();
     let seen_for_listener = seen_from_shared.clone();

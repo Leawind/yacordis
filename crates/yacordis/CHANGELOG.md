@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Component errors that cannot be returned to the caller are observable through `Context::on_component_error`.
+
+### Changed
+
+- The leveled logging service ships as the separate `yacordis-logger` package and subscribes to component errors; core no longer includes logging.
+
 ## [0.2.1] - 2026-11-21
 
 ### Changed

@@ -17,7 +17,6 @@ const WATCHDOG: Duration = Duration::from_secs(120);
 #[test]
 fn concurrent_work_spawn_drain_cycles() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
 
     // Completions that must never fire while the fiber is dead: any
     // nonzero count means a drain leaked past rollback.

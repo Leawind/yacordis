@@ -34,7 +34,6 @@ fn build_options(target_dir: &Path) -> BuildOptions {
 
 fn context() -> Context {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
         .expect("provide database");
     ctx

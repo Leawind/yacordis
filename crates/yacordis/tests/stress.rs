@@ -20,7 +20,6 @@ const WATCHDOG: Duration = Duration::from_secs(120);
 #[test]
 fn concurrent_install_dispose_cycles_across_isolation_groups() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
 
     // Shared listener + event traffic, so the hook table is also under contention.
     let pings = Arc::new(std::sync::atomic::AtomicU64::new(0));

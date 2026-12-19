@@ -40,7 +40,6 @@ fn dispose_and_unload_leave_no_stale_context_handles() {
     let artifact = unique_artifact("sweep");
     let component = Loader::load_file(&artifact).expect("load");
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
         .expect("provide");
 

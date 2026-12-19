@@ -13,7 +13,6 @@ use yacordis::prelude::*;
 #[test]
 fn queued_reload_whose_premise_vanished_is_dropped() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(DiscardLogger));
     let body_runs = Arc::new(AtomicUsize::new(0));
 
     // The wave listener queues a Reload (install p2) then an Unload
@@ -112,7 +111,6 @@ fn poll_until(mut check: impl FnMut() -> bool, budget: Duration) -> bool {
 #[test]
 fn fibers_never_settle_active_without_required_deps() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(DiscardLogger));
 
     let violations: Arc<Mutex<Vec<String>>> = Arc::default();
     let providers: Arc<Mutex<HashMap<u64, FiberHandle>>> = Arc::default();

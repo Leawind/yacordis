@@ -25,7 +25,7 @@ These are deliberate. Do not "fix" them back to v4 behavior.
 3. **Explicit service access**: always `ctx.get("name")` (corresponding to v4's traceable/shadow, mixin/accessor, callable service, `ctx.xxx` dynamic property, and other access forms).
 4. **Service visibility**: isolate keyed by `(name, label)` (notify isolated per group, event cascades do not cross groups); service intercept (layered override along the fiber chain, see "Intercept — Rationale"); the `check` predicate as declarative schema gating (`ctx.provide_schema`, see "Service Value Validation — Rationale"). Config interception merge (`Config.merge`) and typed service custom `mergeIntercept` await later milestones.
 5. **Component identity** = the `Arc` data pointer (v4 uses the resolved function identity). Multiple installs of the same component value share a runtime entry; re-wrapping an `Arc` counts as a new component.
-6. Error chains are carried by the logger (corresponding to v4's `composeError` long-stack concatenation).
+6. **Formatted error reports**: errors that cannot be returned to the caller are reported by the component registry (`Context::on_component_error`), the counterpart of v4's `ComponentRegistry` error event. Reports carry a formatted message rather than a structured error, so v4's `composeError` long-stack concatenation is not reconstructed; the separate `yacordis-logger` crate subscribes to provide leveled output and pluggable sinks.
 7. `Service` base-class pattern → idiom: `ctx.provide(...)` inside the component body; the `#[component]` attribute macro (`yacordis-macros`); a Service-pattern macro awaits demand.
 8. The root fiber is installed and active immediately.
 

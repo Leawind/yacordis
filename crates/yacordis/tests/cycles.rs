@@ -17,15 +17,6 @@ impl Capture {
     }
 }
 
-impl Logger for Capture {
-    fn log(&self, level: LogLevel, target: &str, message: &str) {
-        self.0
-            .lock()
-            .unwrap()
-            .push(format!("{level} {target} {message}"));
-    }
-}
-
 struct Declared {
     name: &'static str,
     inject: Inject,
@@ -51,7 +42,11 @@ impl Component for Declared {
 fn declared_cycle_is_reported_once_and_clears_when_broken() {
     let ctx = Context::new();
     let capture = Capture::default();
-    ctx.set_logger(Arc::new(capture.clone()));
+    let capture_for_errors = capture.clone();
+    ctx.on_component_error(move |_, _, error| {
+        capture_for_errors.0.lock().unwrap().push(error.to_owned());
+    })
+    .expect("subscribe to errors");
 
     let a = ctx
         .component(
@@ -103,7 +98,7 @@ fn declared_cycle_is_reported_once_and_clears_when_broken() {
         capture
             .lines()
             .iter()
-            .filter(|line| line.contains("WARN") && line.contains("dependency cycle"))
+            .filter(|line| line.contains("dependency cycle"))
             .count()
     };
     assert_eq!(warnings(&capture), 1);

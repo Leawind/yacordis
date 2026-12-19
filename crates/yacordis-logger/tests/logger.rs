@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use yacordis::MemorySink;
 use yacordis::prelude::*;
-use yacordis::{LogRecord, LogSink, LoggerService};
+use yacordis_logger::{
+    LOGGER_SERVICE, LogLevel, LogRecord, LogSink, LoggerComponent, LoggerContextExt, LoggerService,
+    MemorySink,
+};
 
 #[test]
 fn records_flow_to_sinks_with_component_scopes() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     ctx.component(LoggerComponent, json!(null))
         .expect("install logger");
 
@@ -41,7 +42,6 @@ fn records_flow_to_sinks_with_component_scopes() {
 #[test]
 fn level_threshold_filters_records() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     ctx.component(LoggerComponent, json!(null))
         .expect("install logger");
 
@@ -64,7 +64,6 @@ fn level_threshold_filters_records() {
 #[test]
 fn sink_removal_and_service_withdrawal() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     let logger_fiber = ctx
         .component(LoggerComponent, json!(null))
         .expect("install logger");
@@ -88,7 +87,6 @@ fn sink_removal_and_service_withdrawal() {
 #[test]
 fn scoped_level_restores_on_fiber_unload() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     ctx.component(LoggerComponent, json!(null))
         .expect("install logger");
 
@@ -117,7 +115,6 @@ fn scoped_level_restores_on_fiber_unload() {
 #[test]
 fn scoped_sink_is_removed_with_its_fiber() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     ctx.component(LoggerComponent, json!(null))
         .expect("install logger");
 
@@ -151,7 +148,6 @@ fn scoped_sink_is_removed_with_its_fiber() {
 #[test]
 fn nested_scoped_levels_restore_in_reverse_order() {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     ctx.component(LoggerComponent, json!(null))
         .expect("install logger");
     let service = ctx.logger().expect("logger service");
@@ -180,6 +176,74 @@ fn nested_scoped_levels_restore_in_reverse_order() {
         None,
         "inner restore runs first, then the outer one"
     );
+}
+
+#[test]
+fn component_errors_are_logged_with_component_scope() {
+    let ctx = Context::new();
+    ctx.component(LoggerComponent, json!(null))
+        .expect("install logger");
+    let memory = Arc::new(MemorySink::new());
+    ctx.logger()
+        .expect("logger service")
+        .add_arc_sink(memory.clone());
+
+    let failed = ctx
+        .component(
+            |_ctx: &Context, _: &Value| -> ComponentResult { Err(ComponentError::new("boom")) },
+            json!(null),
+        )
+        .expect("install failing component");
+    assert_eq!(failed.state(), FiberState::Failed);
+
+    let records = memory.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].level, LogLevel::Error);
+    assert_eq!(records[0].scope, "anonymous");
+    assert!(
+        records[0].message.contains("component failed: boom"),
+        "{records:?}"
+    );
+}
+
+#[test]
+fn component_errors_use_the_fibers_isolation_logger() {
+    let ctx = Context::new();
+    ctx.component(LoggerComponent, json!(null))
+        .expect("install root logger");
+    let root_memory = Arc::new(MemorySink::new());
+    ctx.logger()
+        .expect("root logger service")
+        .add_arc_sink(root_memory.clone());
+
+    let isolated = ctx.isolate(LOGGER_SERVICE);
+    isolated
+        .component(LoggerComponent, json!(null))
+        .expect("install isolated logger");
+    let isolated_memory = Arc::new(MemorySink::new());
+    isolated
+        .logger()
+        .expect("isolated logger service")
+        .add_arc_sink(isolated_memory.clone());
+
+    let failed = isolated
+        .component(
+            |_ctx: &Context, _: &Value| -> ComponentResult {
+                Err(ComponentError::new("isolated boom"))
+            },
+            json!(null),
+        )
+        .expect("install failing component");
+    assert_eq!(failed.state(), FiberState::Failed);
+
+    assert!(
+        root_memory.records().is_empty(),
+        "root logger received an isolated error: {:?}",
+        root_memory.records()
+    );
+    let records = isolated_memory.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(records[0].message.contains("isolated boom"), "{records:?}");
 }
 
 #[test]

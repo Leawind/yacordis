@@ -1,14 +1,14 @@
-//! Leveled logging for hosts and components.
+//! Leveled logging service for yacordis hosts and components.
 //!
 //! Install [`LoggerComponent`] to provide the `logger` service; anything
 //! that can resolve it gains leveled logging with pluggable sinks, and
 //! component fibers get a natural scope (their component name) attached
-//! to every record. Core itself only needs the [`Logger`] sink for
-//! framework diagnostics such as failed component loads and disposer
-//! errors.
+//! to every record. The service also logs component errors reported by
+//! the core registry.
 //!
 //! ```no_run
 //! use yacordis::prelude::*;
+//! use yacordis_logger::{LoggerComponent, LoggerContextExt};
 //! use serde_json::json;
 //!
 //! let ctx = Context::new();
@@ -31,13 +31,10 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::SystemTime;
 
 use serde_json::Value;
-
-use crate::component::Component;
-use crate::context::Context;
-use crate::error::{ComponentError, ComponentResult};
+use yacordis::{Component, ComponentError, ComponentResult, Context, Disposer, FiberHandle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-/// Severity of a diagnostic message.
+/// Severity of a log record.
 pub enum LogLevel {
     /// Verbose diagnostics.
     Debug,
@@ -58,55 +55,6 @@ impl fmt::Display for LogLevel {
             LogLevel::Error => "ERROR",
         };
         f.write_str(s)
-    }
-}
-
-/// Where cordis writes its internal diagnostics.
-pub trait Logger: Send + Sync + 'static {
-    /// Write one diagnostic line.
-    fn log(&self, level: LogLevel, target: &str, message: &str);
-}
-
-/// Default logger: writes to stderr, drops `Debug`.
-#[derive(Debug, Default)]
-pub struct StderrLogger;
-
-impl Logger for StderrLogger {
-    fn log(&self, level: LogLevel, target: &str, message: &str) {
-        if level < LogLevel::Info {
-            return;
-        }
-        eprintln!("[{level}] [{target}] {message}");
-    }
-}
-
-/// A logger that discards everything (useful in tests).
-#[derive(Debug, Default)]
-pub struct DiscardLogger;
-
-impl Logger for DiscardLogger {
-    fn log(&self, _: LogLevel, _: &str, _: &str) {}
-}
-
-/// Shared handle onto the runtime's diagnostic sink.
-///
-/// Clones share one lock, so `set` on any clone is observed by all of
-/// them — the sink is a property of the runtime, not of the handle.
-#[derive(Clone)]
-pub(crate) struct LoggerHandle(Arc<RwLock<Arc<dyn Logger>>>);
-
-impl LoggerHandle {
-    pub fn new(inner: Arc<dyn Logger>) -> Self {
-        Self(Arc::new(RwLock::new(inner)))
-    }
-
-    pub fn set(&self, inner: Arc<dyn Logger>) {
-        *self.0.write().unwrap() = inner;
-    }
-
-    pub fn log(&self, level: LogLevel, target: &str, message: &str) {
-        let logger = self.0.read().unwrap().clone();
-        logger.log(level, target, message);
     }
 }
 
@@ -340,7 +288,7 @@ impl LoggerContextExt for Context {
         // so a failing registration leaves the threshold untouched.
         let restore = service.clone();
         self.effect("logger/level", move |_| {
-            let disposer: crate::Disposer = Box::new(move || restore.set_level(previous));
+            let disposer: Disposer = Box::new(move || restore.set_level(previous));
             Ok(Some(disposer))
         })
         .map_err(|e| e.to_string())?;
@@ -362,7 +310,7 @@ impl LoggerContextExt for Context {
         let remove = handle.clone();
         if let Err(error) = self.effect("logger/sink", move |_| {
             let remove = remove.clone();
-            let disposer: crate::Disposer = Box::new(move || remove.remove());
+            let disposer: Disposer = Box::new(move || remove.remove());
             Ok(Some(disposer))
         }) {
             handle.remove();
@@ -382,38 +330,23 @@ impl Component for LoggerComponent {
 
     fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
         let service = LoggerService::new();
+        service.add_sink(StderrSink);
         ctx.provide(LOGGER_SERVICE, service.clone())
             .map_err(ComponentError::new)?;
-        service.add_sink(StderrSink);
+        let subscribed = service.clone();
+        ctx.on_component_error(
+            move |error_ctx: &Context, fiber: &FiberHandle, error: &str| {
+                let Some(active) = error_ctx.get::<LoggerService>(LOGGER_SERVICE) else {
+                    return;
+                };
+                if !Arc::ptr_eq(&active, &subscribed) {
+                    return;
+                }
+                let scope = fiber.name().unwrap_or_else(|| "root".to_owned());
+                active.log(LogLevel::Error, &scope, error);
+            },
+        )
+        .map_err(|error| ComponentError::new(error.to_string()))?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    /// Counts the records it receives.
-    struct Counting(AtomicUsize);
-
-    impl Logger for Counting {
-        fn log(&self, _: LogLevel, _: &str, _: &str) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn clones_observe_a_sink_installed_through_another_handle() {
-        let handle = LoggerHandle::new(Arc::new(Counting(AtomicUsize::new(0))));
-        let clone = handle.clone();
-        let replacement = Arc::new(Counting(AtomicUsize::new(0)));
-        clone.set(replacement.clone());
-        handle.log(LogLevel::Error, "target", "message");
-        assert_eq!(
-            replacement.0.load(Ordering::SeqCst),
-            1,
-            "clones share one sink: a set through one is seen by all"
-        );
     }
 }

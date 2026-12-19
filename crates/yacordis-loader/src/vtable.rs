@@ -17,7 +17,7 @@ use yacordis_component_api::{ABI_VERSION, Callback, HostVTable, RawBuffer, log_l
 use crate::adapter::{Invocation, SendCallback};
 use crate::blobs::blobs;
 use crate::handles::{HandleTable, HostObject};
-use yacordis::{CancellationToken, Context, EffectOutcome, LogLevel};
+use yacordis::{CancellationToken, Context, EffectOutcome};
 
 pub(crate) fn handles() -> &'static HandleTable {
     HandleTable::global()
@@ -26,17 +26,11 @@ pub(crate) fn handles() -> &'static HandleTable {
 /// Log lines from components go straight to stderr; a richer logger can be
 /// layered on the host side later.
 fn component_log(level: i32, message: &str) {
-    let level = match level {
-        log_level::DEBUG => LogLevel::Debug,
-        log_level::INFO => LogLevel::Info,
-        log_level::WARN => LogLevel::Warn,
-        _ => LogLevel::Error,
-    };
     let name = match level {
-        LogLevel::Debug => "DEBUG",
-        LogLevel::Info => "INFO",
-        LogLevel::Warn => "WARN",
-        LogLevel::Error => "ERROR",
+        log_level::DEBUG => "DEBUG",
+        log_level::INFO => "INFO",
+        log_level::WARN => "WARN",
+        _ => "ERROR",
     };
     eprintln!("[{name}] [cordis/component] {message}");
 }

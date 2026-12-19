@@ -59,7 +59,6 @@ impl Component for AppComponent {
 
 fn main() -> Result<(), CordisError> {
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
 
     println!("1. install app before its dependency: stays pending");
     let app = ctx.component(AppComponent, json!(null))?;

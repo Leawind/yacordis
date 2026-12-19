@@ -95,7 +95,6 @@ fn dispose_audit_collects_stashed_context_handles() {
     let component =
         Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(yacordis::DiscardLogger));
     ctx.provide("database", Arc::new(json!({ "uri": "pg://x" })))
         .expect("provide");
 
