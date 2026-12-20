@@ -141,7 +141,6 @@ fn blobs_cross_the_boundary_and_every_reference_is_reclaimed() {
     assert_eq!(component.manifest.required, ["blob-dep"]);
 
     let ctx = Context::new();
-    ctx.set_logger(Arc::new(DiscardLogger));
     let dependency = ctx
         .component(Dependency, json!({}))
         .expect("install the dependency fiber");
