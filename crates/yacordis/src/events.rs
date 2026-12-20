@@ -49,6 +49,19 @@ pub(crate) struct Hook {
     pub isolate: Arc<crate::context::IsolateMap>,
 }
 
+/// The fiber and the registration context's isolation map for a listener.
+#[derive(Clone)]
+pub(crate) struct ListenerOwner {
+    pub(crate) fiber: Arc<Fiber>,
+    pub(crate) isolate: Arc<crate::context::IsolateMap>,
+}
+
+impl ListenerOwner {
+    pub(crate) fn new(fiber: Arc<Fiber>, isolate: Arc<crate::context::IsolateMap>) -> Self {
+        Self { fiber, isolate }
+    }
+}
+
 pub(crate) struct MiddlewareEntry {
     pub id: u64,
     /// Liveness guard shared with snapshot copies of the middleware. A
@@ -94,23 +107,28 @@ impl EventBus {
     }
 
     fn remove_hook(&self, name: &str, id: u64) -> bool {
-        let mut hooks = self.hooks.lock().unwrap();
-        let Some(list) = hooks.get_mut(name) else {
-            return false;
-        };
-        let before = list.len();
-        // Flip liveness before dropping the entries: listeners already cloned
-        // into an active dispatch observe the removal and skip themselves.
-        for hook in list.iter_mut().filter(|hook| hook.id == id) {
+        let removed = {
+            let mut hooks = self.hooks.lock().unwrap();
+            let Some(list) = hooks.get_mut(name) else {
+                return false;
+            };
+            let Some(index) = list.iter().position(|hook| hook.id == id) else {
+                return false;
+            };
+            let hook = list.remove(index);
+            // Flip liveness before dropping the entry: listeners already
+            // cloned into an active dispatch observe the removal and skip
+            // themselves.
             hook.live.store(false, Ordering::Release);
-        }
-        list.retain(|hook| hook.id != id);
-        let removed = before != list.len();
-        let now_empty = list.is_empty();
-        if now_empty {
-            hooks.remove(name);
-        }
-        removed
+            if list.is_empty() {
+                hooks.remove(name);
+            }
+            hook
+        };
+        // Drop the user closure outside the lock so its destructor may
+        // re-enter the runtime without deadlocking.
+        drop(removed);
+        true
     }
 }
 
@@ -304,7 +322,7 @@ fn report_middleware_failure(
 
 fn register_hook(
     bus: &Arc<EventBus>,
-    fiber: &Arc<Fiber>,
+    owner: &ListenerOwner,
     name: String,
     id: u64,
     label: &str,
@@ -317,7 +335,7 @@ fn register_hook(
     // listener removal in active dispatch snapshots" (upstream #242).
     let live = Arc::new(AtomicBool::new(true));
     let live_guard = live.clone();
-    let owner = Arc::downgrade(fiber);
+    let owner_fiber = Arc::downgrade(&owner.fiber);
     let guarded: Listener = Arc::new(move |ctx, args| {
         if !live_guard.load(Ordering::Acquire) {
             return None;
@@ -326,7 +344,7 @@ fn register_hook(
             Ok(value) => value,
             Err(payload) => {
                 let message = crate::effect::panic_message(&payload);
-                if let Some(fiber) = owner.upgrade() {
+                if let Some(fiber) = owner_fiber.upgrade() {
                     // Resolve the runtime through the owner fiber instead of
                     // capturing a strong `Core` here: the hook lives inside
                     // the runtime's own bus, so a strong handle would form a
@@ -349,7 +367,7 @@ fn register_hook(
             id,
             listener: guarded,
             live,
-            isolate: fiber.ctx().isolate.clone(),
+            isolate: owner.isolate.clone(),
         };
         if prepend {
             list.insert(0, hook);
@@ -359,37 +377,37 @@ fn register_hook(
     }
     let bus2 = bus.clone();
     let name2 = name.clone();
-    let handle = EffectHandle::new(format!("{label}.on({name2})"), fiber);
+    let handle = EffectHandle::new(format!("{label}.on({name2})"), &owner.fiber);
     handle.push(Box::new(move || {
         bus2.remove_hook(&name2, id);
     }));
-    attach_effect(fiber, handle.clone());
+    attach_effect(&owner.fiber, handle.clone());
     handle
 }
 
 fn on_bus(
     bus: &Arc<EventBus>,
     core: &Arc<Core>,
-    fiber: &Arc<Fiber>,
+    owner: &ListenerOwner,
     name: String,
     label: &str,
     listener: Listener,
     prepend: bool,
 ) -> EffectHandle {
     let id = core.next_hook_id();
-    register_hook(bus, fiber, name, id, label, listener, prepend)
+    register_hook(bus, owner, name, id, label, listener, prepend)
 }
 
 fn once_bus(
     bus: &Arc<EventBus>,
     core: &Arc<Core>,
-    fiber: &Arc<Fiber>,
+    owner: &ListenerOwner,
     name: String,
     label: &str,
     listener: Listener,
 ) -> EffectHandle {
     let id = core.next_hook_id();
-    let bus2 = bus.clone();
+    let bus2 = Arc::downgrade(bus);
     let name2 = name.clone();
     // The outer liveness guard is not atomic with the hook-table removal:
     // concurrent dispatches can both hold a live snapshot copy. The
@@ -400,15 +418,17 @@ fn once_bus(
         if fired.swap(true, Ordering::AcqRel) {
             return None;
         }
-        bus2.remove_hook(&name2, id);
+        if let Some(bus) = bus2.upgrade() {
+            bus.remove_hook(&name2, id);
+        }
         listener(ctx, args)
     });
-    register_hook(bus, fiber, name, id, label, wrapped, false)
+    register_hook(bus, owner, name, id, label, wrapped, false)
 }
 
 pub(crate) fn on(
     core: &Arc<Core>,
-    fiber: &Arc<Fiber>,
+    owner: ListenerOwner,
     name: String,
     listener: Listener,
     prepend: bool,
@@ -417,7 +437,7 @@ pub(crate) fn on(
     Ok(on_bus(
         bus,
         core,
-        fiber,
+        &owner,
         routed.to_owned(),
         "ctx",
         listener,
@@ -427,7 +447,7 @@ pub(crate) fn on(
 
 pub(crate) fn once(
     core: &Arc<Core>,
-    fiber: &Arc<Fiber>,
+    owner: ListenerOwner,
     name: String,
     listener: Listener,
 ) -> Result<EffectHandle, CordisError> {
@@ -435,7 +455,7 @@ pub(crate) fn once(
     Ok(once_bus(
         bus,
         core,
-        fiber,
+        &owner,
         routed.to_owned(),
         "ctx",
         listener,
@@ -478,13 +498,23 @@ fn middleware_bus(
     let handle = EffectHandle::new(format!("{label}.middleware({name2})"), fiber);
     handle.push(Box::new(move || {
         live_guard.store(false, Ordering::Release);
-        let mut middlewares = bus2.middlewares.lock().unwrap();
-        if let Some(list) = middlewares.get_mut(&name2) {
-            list.retain(|entry| entry.id != id);
-            if list.is_empty() {
-                middlewares.remove(&name2);
+        let removed = {
+            let mut middlewares = bus2.middlewares.lock().unwrap();
+            if let Some(list) = middlewares.get_mut(&name2) {
+                let removed = list
+                    .iter()
+                    .position(|entry| entry.id == id)
+                    .map(|index| list.remove(index));
+                if list.is_empty() {
+                    middlewares.remove(&name2);
+                }
+                removed
+            } else {
+                None
             }
-        }
+        };
+        // Drop the user middleware outside the lock.
+        drop(removed);
     }));
     attach_effect(fiber, handle.clone());
     handle
@@ -607,10 +637,11 @@ impl EventEmitter {
     {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
+        let owner = ListenerOwner::new(fiber, ctx.isolate.clone());
         Ok(on_bus(
             &self.bus,
             &ctx.core,
-            &fiber,
+            &owner,
             name.into(),
             &self.label,
             Arc::new(listener),
@@ -645,10 +676,11 @@ impl EventEmitter {
     {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
+        let owner = ListenerOwner::new(fiber, ctx.isolate.clone());
         Ok(once_bus(
             &self.bus,
             &ctx.core,
-            &fiber,
+            &owner,
             name.into(),
             &self.label,
             Arc::new(listener),

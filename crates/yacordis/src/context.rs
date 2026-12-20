@@ -500,7 +500,13 @@ impl Context {
         F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
     {
         let fiber = self.active_fiber("register a listener")?;
-        events::on(&self.core, &fiber, name.into(), Arc::new(listener), false)
+        events::on(
+            &self.core,
+            events::ListenerOwner::new(fiber, self.isolate.clone()),
+            name.into(),
+            Arc::new(listener),
+            false,
+        )
     }
 
     /// Register a listener that runs before previously registered ones.
@@ -513,7 +519,13 @@ impl Context {
         F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
     {
         let fiber = self.active_fiber("register a listener")?;
-        events::on(&self.core, &fiber, name.into(), Arc::new(listener), true)
+        events::on(
+            &self.core,
+            events::ListenerOwner::new(fiber, self.isolate.clone()),
+            name.into(),
+            Arc::new(listener),
+            true,
+        )
     }
 
     /// Register a listener that removes itself after the first dispatch.
@@ -522,7 +534,12 @@ impl Context {
         F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
     {
         let fiber = self.active_fiber("register a listener")?;
-        events::once(&self.core, &fiber, name.into(), Arc::new(listener))
+        events::once(
+            &self.core,
+            events::ListenerOwner::new(fiber, self.isolate.clone()),
+            name.into(),
+            Arc::new(listener),
+        )
     }
 
     /// Subscribe to errors that cannot be returned to the caller (the

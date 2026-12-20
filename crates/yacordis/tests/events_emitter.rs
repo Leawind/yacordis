@@ -141,6 +141,57 @@ fn listener_panic_is_reported_to_its_owner_fiber() {
 }
 
 #[test]
+fn unfired_once_listener_releases_its_captures_with_the_runtime() {
+    let token = Arc::new(());
+    let weak = Arc::downgrade(&token);
+    {
+        let ctx = Context::new();
+        let emitter = EventEmitter::new(&ctx);
+        let captured = token.clone();
+        emitter
+            .once("never", move |_, _: &Value| {
+                let _ = &captured;
+                None
+            })
+            .expect("register once listener");
+    }
+    drop(token);
+    assert!(
+        weak.upgrade().is_none(),
+        "an unfired once listener must release captures when the runtime drops"
+    );
+}
+
+#[test]
+fn removing_the_last_listener_drops_its_capture_outside_the_lock() {
+    struct EmitOnDrop {
+        emitter: Arc<Mutex<Option<EventEmitter>>>,
+    }
+
+    impl Drop for EmitOnDrop {
+        fn drop(&mut self) {
+            if let Some(emitter) = self.emitter.lock().unwrap().clone() {
+                emitter.emit("drop-reentry", &json!(null));
+            }
+        }
+    }
+
+    let ctx = Context::new();
+    let emitter = EventEmitter::new(&ctx);
+    let slot = Arc::new(Mutex::new(Some(emitter.clone())));
+    let guard = EmitOnDrop {
+        emitter: slot.clone(),
+    };
+    let handle = emitter
+        .on("evt", move |_, _: &Value| {
+            let _ = &guard;
+            None
+        })
+        .expect("register listener");
+    handle.dispose();
+}
+
+#[test]
 fn once_fires_once_across_reentrant_and_concurrent_dispatch() {
     let ctx = Context::new();
     let emitter = Arc::new(EventEmitter::new(&ctx));

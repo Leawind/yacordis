@@ -227,3 +227,91 @@ fn service_events_stay_in_their_isolation_group() {
         "a group observer with no isolation for that name sees shared events"
     );
 }
+
+#[test]
+fn derived_isolate_contexts_on_one_fiber_keep_service_events_scoped() {
+    let root = Context::new();
+    let group_a = root.isolate("database");
+    let group_b = root.isolate("database");
+
+    let a_on: Arc<Mutex<Vec<String>>> = Arc::default();
+    let a_legacy: Arc<Mutex<Vec<String>>> = Arc::default();
+    let b_on: Arc<Mutex<Vec<String>>> = Arc::default();
+    let b_once: Arc<Mutex<Vec<String>>> = Arc::default();
+
+    let sink = a_on.clone();
+    group_a
+        .service_events()
+        .on("service", move |_, args| {
+            sink.lock()
+                .unwrap()
+                .push(args[0].as_str().unwrap_or("?").to_owned());
+            None
+        })
+        .expect("group a service_events listener");
+    let sink = a_legacy.clone();
+    group_a
+        .on("internal/service", move |_, args| {
+            sink.lock()
+                .unwrap()
+                .push(args[0].as_str().unwrap_or("?").to_owned());
+            None
+        })
+        .expect("group a legacy listener");
+    let sink = b_on.clone();
+    group_b
+        .service_events()
+        .on("service", move |_, args| {
+            sink.lock()
+                .unwrap()
+                .push(args[0].as_str().unwrap_or("?").to_owned());
+            None
+        })
+        .expect("group b service_events listener");
+    let sink = b_once.clone();
+    group_b
+        .once("internal/service", move |_, args| {
+            sink.lock()
+                .unwrap()
+                .push(args[0].as_str().unwrap_or("?").to_owned());
+            None
+        })
+        .expect("group b legacy once listener");
+
+    // Both derived contexts share the root fiber; only their registration
+    // context's isolate map may decide which service events they observe.
+    let local_a = group_a
+        .component_dyn(provider("a"), json!(null))
+        .expect("group a provider");
+    assert!(local_a.is_active());
+    assert!(a_on.lock().unwrap().contains(&"database".to_owned()));
+    assert!(a_legacy.lock().unwrap().contains(&"database".to_owned()));
+    assert!(
+        b_on.lock().unwrap().is_empty(),
+        "group b listener must not observe group a events"
+    );
+    assert!(
+        b_once.lock().unwrap().is_empty(),
+        "group a events must not consume group b's one-shot listener"
+    );
+
+    a_on.lock().unwrap().clear();
+    a_legacy.lock().unwrap().clear();
+    let local_b = group_b
+        .component_dyn(provider("b"), json!(null))
+        .expect("group b provider");
+    assert!(local_b.is_active());
+    assert!(
+        b_on.lock().unwrap().contains(&"database".to_owned()),
+        "group b listener sees its own group's event"
+    );
+    assert_eq!(
+        b_once.lock().unwrap().as_slice(),
+        ["database"],
+        "group b's one-shot listener fires for its own group"
+    );
+    assert!(
+        a_on.lock().unwrap().is_empty() && a_legacy.lock().unwrap().is_empty(),
+        "group a listeners must not observe group b events"
+    );
+}
