@@ -263,6 +263,9 @@ pub(crate) struct FiberInner {
     pub deferred_dispose: bool,
     /// Depth of in-flight synchronous update/restart operations.
     pub updating: usize,
+    /// A keep-alive unload cleared the execution and still has to re-stage
+    /// dependencies and run any follow-up transition.
+    pub rechecking: bool,
 }
 
 impl FiberInner {
@@ -299,6 +302,7 @@ impl FiberInner {
             && !self.unloading
             && self.updating == 0
             && !(self.dispose_requested && !self.disposed)
+            && !(self.rechecking && self.state == FiberState::Pending)
     }
 
     fn snapshot(&self) -> FiberSnapshot {
@@ -331,7 +335,9 @@ impl FiberInner {
             Some(FiberTransition::Unloading)
         } else if self.updating > 0 {
             Some(FiberTransition::Updating)
-        } else if self.dispose_requested && !self.disposed {
+        } else if (self.dispose_requested && !self.disposed)
+            || (self.rechecking && self.state == FiberState::Pending)
+        {
             Some(FiberTransition::Unloading)
         } else {
             None
@@ -683,6 +689,7 @@ fn fresh_inner(
         dispose_requested: false,
         deferred_dispose: false,
         updating: 0,
+        rechecking: false,
     }
 }
 
@@ -881,6 +888,24 @@ impl Fiber {
     fn begin_update(&self) -> UpdateGuard<'_> {
         self.inner.lock().unwrap().updating += 1;
         UpdateGuard { fiber: self }
+    }
+
+    fn clear_rechecking(&self) {
+        if self.scheduling.load(Ordering::Acquire) {
+            return;
+        }
+        let cleared = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.rechecking {
+                inner.rechecking = false;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.settle_signal.notify_all();
+        }
     }
 
     /// Record a service provision. Pending-body provisions are announced once
@@ -1099,14 +1124,21 @@ impl Fiber {
         if needs_unload {
             self.unload(core, true);
         }
+        let mut deferred = Vec::new();
         let old_state = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.is_disposing() || inner.config_revision != revision {
+            if inner.is_disposing() {
+                return false;
+            }
+            if inner.config_revision != revision {
+                drop(inner);
+                self.clear_rechecking();
                 return false;
             }
             inner.resolved_config = None;
             inner.config_error = Some(ComponentError::new(full));
             inner.epoch = None;
+            deferred.push(std::mem::take(&mut inner.deps.staged));
             let old = inner.state;
             if old == FiberState::Failed {
                 None
@@ -1115,9 +1147,11 @@ impl Fiber {
                 Some(old)
             }
         };
+        drop(deferred);
         if let Some(old) = old_state {
             events::emit_status(core, self, old);
         }
+        self.clear_rechecking();
         true
     }
 
@@ -1600,7 +1634,6 @@ impl Fiber {
                 if let Some(old) = inner.deps.clear_execution() {
                     deferred_views.push(old);
                 }
-                deferred_views.push(std::mem::take(&mut inner.deps.staged));
                 let new_state = if inner.disposed || !keep_alive {
                     FiberState::Disposed
                 } else {
@@ -1609,6 +1642,11 @@ impl Fiber {
                 if new_state == FiberState::Disposed || inner.disposed {
                     inner.epoch = None;
                 }
+                let keep_staged_for_recheck = new_state == FiberState::Pending;
+                if !keep_staged_for_recheck {
+                    deferred_views.push(std::mem::take(&mut inner.deps.staged));
+                }
+                inner.rechecking = keep_staged_for_recheck;
                 let old = inner.state;
                 inner.state = new_state;
                 (old, new_state)
@@ -1792,6 +1830,7 @@ impl Fiber {
         let _ = self.stage_services(core, &names);
         let ops = self.refresh();
         drive_ops(ops);
+        self.clear_rechecking();
         self.check_failed()
     }
 
@@ -1820,6 +1859,7 @@ impl Fiber {
         if needs_unload {
             self.unload(core, true);
         }
+        let mut deferred = Vec::new();
         let old_state = {
             let mut inner = self.inner.lock().unwrap();
             if inner.is_disposing() {
@@ -1831,10 +1871,13 @@ impl Fiber {
             // A status callback from the unload above may have accepted a
             // newer update or restarted this fiber; never overwrite it.
             if inner.config_revision != accepted_revision || inner.state == FiberState::Active {
+                drop(inner);
+                self.clear_rechecking();
                 return update_superseded_error();
             }
             inner.error = Some(ComponentError::new(message));
             inner.epoch = None;
+            deferred.push(std::mem::take(&mut inner.deps.staged));
             let old = inner.state;
             if old == FiberState::Failed {
                 None
@@ -1843,9 +1886,11 @@ impl Fiber {
                 Some(old)
             }
         };
+        drop(deferred);
         if let Some(old) = old_state {
             events::emit_status(core, self, old);
         }
+        self.clear_rechecking();
         error
     }
 
@@ -1977,6 +2022,7 @@ impl Fiber {
     ) -> Result<(), CordisError> {
         let _lifecycle = self.lifecycle.enter();
         let _activity = FiberActivityGuard::enter(self.id);
+        let before_runtime = self.runtime();
         let (before_component, before_revision) = {
             let inner = self.inner.lock().unwrap();
             if inner.is_disposing() {
@@ -2030,7 +2076,16 @@ impl Fiber {
                 (None, None) => true,
                 _ => false,
             };
-            if !unchanged || inner.config_revision != before_revision {
+            if !unchanged {
+                return Err(CordisError::ComponentError(ComponentError::new(
+                    "replace_component: fiber changed during component callbacks",
+                )));
+            }
+            if inner.config_revision != before_revision {
+                drop(inner);
+                if let Some(runtime) = &before_runtime {
+                    crate::registry::move_fiber(core, self, runtime.key, runtime.name.clone());
+                }
                 return Err(CordisError::ComponentError(ComponentError::new(
                     "replace_component: fiber changed during component callbacks",
                 )));
@@ -2150,6 +2205,7 @@ impl Fiber {
             if state.queue.is_empty() {
                 state.busy = false;
                 self.scheduling.store(false, Ordering::Release);
+                self.clear_rechecking();
                 return;
             }
         }

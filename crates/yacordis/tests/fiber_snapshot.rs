@@ -107,6 +107,167 @@ fn snapshot_missing_tracks_partial_withdrawal_in_declaration_order() {
 }
 
 #[test]
+fn settle_waits_for_unload_recheck_and_reports_remaining_missing_dependency() {
+    let ctx = Context::new();
+    let provider_a = ctx
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.provide("a", Arc::new(1u32))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install provider a");
+    let provider_b = ctx
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.provide("b", Arc::new(2u32))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install provider b");
+    let consumer = ctx
+        .inject(Inject::required(&["a", "b"]), |_: &Context| Ok(()))
+        .expect("install consumer");
+    assert!(consumer.is_active());
+    let id = consumer.id().expect("consumer id");
+    let seen: Arc<Mutex<Vec<FiberSnapshot>>> = Arc::default();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    ctx.on("internal/status", {
+        let handle = consumer.clone();
+        let seen = seen.clone();
+        move |_, args: &Value| {
+            let summary = &args[0];
+            if summary["id"].as_u64() == Some(id)
+                && summary["state"].as_str() == Some("pending")
+                && args[1].as_str() == Some("active")
+            {
+                seen.lock().unwrap().push(handle.snapshot());
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(TIMEOUT);
+            }
+            None
+        }
+    })
+    .expect("watch status");
+
+    let disposer = thread::spawn(move || provider_a.dispose());
+    entered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("pending status callback entered");
+    let observed = seen.lock().unwrap()[0].clone();
+    assert_eq!(observed.state, FiberState::Pending);
+    assert_eq!(observed.missing, ["a"]);
+    assert_eq!(observed.transition, Some(FiberTransition::Unloading));
+    assert!(!observed.is_settled());
+
+    let snap = consumer.snapshot();
+    assert_eq!(snap.state, FiberState::Pending);
+    assert_eq!(snap.transition, Some(FiberTransition::Unloading));
+    assert!(!snap.is_settled());
+    let timed_out = consumer.settle(Duration::from_millis(80));
+    assert!(!timed_out.is_settled(), "{timed_out:?}");
+    assert_eq!(timed_out.transition, Some(FiberTransition::Unloading));
+
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        let _ = release_tx.send(());
+    });
+    let settled = consumer.settle(Duration::MAX);
+    assert!(settled.is_settled(), "{settled:?}");
+    assert_eq!(settled.state, FiberState::Pending);
+    assert_eq!(settled.missing, ["a"]);
+    assert_eq!(settled.transition, None);
+    assert!(provider_b.is_active());
+    assert!(disposer.join().expect("join disposer"));
+    releaser.join().expect("join releaser");
+}
+
+#[test]
+fn settle_waits_through_a_queued_reload_after_the_unload_recheck() {
+    let ctx = Context::new();
+    let provider_a = ctx
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.provide("a", Arc::new(json!("from-provider")))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install provider a");
+    let provider_b = ctx
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.provide("b", Arc::new(2u32))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install provider b");
+    let consumer = ctx
+        .inject(Inject::required(&["a", "b"]), |_: &Context| Ok(()))
+        .expect("install consumer");
+    assert!(consumer.is_active());
+    let id = consumer.id().expect("consumer id");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    ctx.on("internal/status", {
+        let handle = consumer.clone();
+        move |_, args: &Value| {
+            let summary = &args[0];
+            if summary["id"].as_u64() == Some(id)
+                && summary["state"].as_str() == Some("pending")
+                && args[1].as_str() == Some("active")
+            {
+                let snap = handle.snapshot();
+                assert_eq!(snap.state, FiberState::Pending);
+                assert_eq!(snap.transition, Some(FiberTransition::Unloading));
+                assert!(!snap.is_settled());
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(TIMEOUT);
+            }
+            None
+        }
+    })
+    .expect("watch status");
+
+    let disposer = thread::spawn(move || provider_a.dispose());
+    entered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("pending status callback entered");
+    ctx.provide("a", Arc::new(json!("from-root")))
+        .expect("re-provide a while the old unload is still blocked");
+    let (settle_started_tx, settle_started_rx) = mpsc::channel();
+    let waiter = {
+        let handle = consumer.clone();
+        thread::spawn(move || {
+            let _ = settle_started_tx.send(());
+            handle.settle(TIMEOUT)
+        })
+    };
+    settle_started_rx
+        .recv_timeout(TIMEOUT)
+        .expect("settle waiter started");
+    thread::sleep(Duration::from_millis(20));
+    assert!(
+        !waiter.is_finished(),
+        "settle returned before the queued reload finished"
+    );
+    let _ = release_tx.send(());
+    let settled = waiter.join().expect("join settle waiter");
+    assert!(settled.is_settled(), "{settled:?}");
+    assert_eq!(settled.state, FiberState::Active);
+    assert!(settled.missing.is_empty());
+    assert_eq!(settled.transition, None);
+    assert!(provider_b.is_active());
+    assert!(disposer.join().expect("join disposer"));
+}
+
+#[test]
 fn snapshot_reports_missing_required_services_and_failure_reason() {
     let ctx = Context::new();
     let consumer = ctx

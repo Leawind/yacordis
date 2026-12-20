@@ -399,3 +399,79 @@ fn replace_aborts_when_a_callback_replaces_the_fiber() {
     assert_eq!(read_svc(&ctx), Some(json!("nested")));
     assert_eq!(*calls.lock().unwrap(), ["inject", "nested:ok", "provides"]);
 }
+
+#[test]
+fn failed_replacement_after_reentrant_update_keeps_the_original_runtime_identity() {
+    let ctx = Context::new();
+    let old: Arc<dyn Component> = Arc::new(|_: &Context, _: &Value| -> ComponentResult { Ok(()) });
+    let handle = ctx
+        .component_dyn(old.clone(), json!({ "n": 0 }))
+        .expect("install old");
+    let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let update_result: Arc<Mutex<Option<bool>>> = Arc::default();
+
+    struct UpdatingProbe {
+        handle: FiberHandle,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        update_result: Arc<Mutex<Option<bool>>>,
+    }
+    impl Component for UpdatingProbe {
+        fn name(&self) -> Option<&str> {
+            Some("updating-probe")
+        }
+        fn inject(&self) -> Inject {
+            self.calls.lock().unwrap().push("inject");
+            let ok = self.handle.update(json!({ "n": 1 })).is_ok();
+            *self.update_result.lock().unwrap() = Some(ok);
+            Inject::none()
+        }
+        fn provides(&self) -> Vec<String> {
+            self.calls.lock().unwrap().push("provides");
+            Vec::new()
+        }
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    let probe: Arc<dyn Component> = Arc::new(UpdatingProbe {
+        handle: handle.clone(),
+        calls: calls.clone(),
+        update_result: update_result.clone(),
+    });
+    let err = ctx
+        .replace_component(old.clone(), probe)
+        .expect_err("replacement must abort after the callback updated the config");
+    assert!(
+        matches!(err, CordisError::ComponentError(_)),
+        "unexpected error: {err}"
+    );
+    assert_eq!(*calls.lock().unwrap(), ["inject", "provides"]);
+    assert_eq!(*update_result.lock().unwrap(), Some(true));
+    assert_eq!(handle.state(), FiberState::Active);
+    assert_eq!(handle.config(), Some(json!({ "n": 1 })));
+
+    let summaries = ctx.installed_components();
+    assert!(
+        summaries
+            .iter()
+            .all(|summary| summary.name.as_deref() != Some("updating-probe")),
+        "aborted replacement must not own the active runtime: {summaries:?}"
+    );
+    assert!(
+        summaries.iter().any(|summary| summary
+            .fibers
+            .iter()
+            .any(|fiber| Some(fiber.id) == handle.id())),
+        "the active fiber must remain registered under the original component"
+    );
+
+    let replacement: Arc<dyn Component> = Arc::new(|ctx: &Context, _: &Value| -> ComponentResult {
+        ctx.provide("svc", Arc::new(json!("after-update")))?;
+        Ok(())
+    });
+    ctx.replace_component(old, replacement)
+        .expect("replace must resolve the still-active original component identity");
+    assert_eq!(handle.state(), FiberState::Active);
+    assert_eq!(read_svc(&ctx), Some(json!("after-update")));
+}
