@@ -1,7 +1,7 @@
 //! Service intercepts: config-layered overrides along the fiber
 //! chain, upstream PR #90/#206 semantics.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
@@ -194,5 +194,59 @@ fn intercepts_do_not_disturb_lifecycle() {
     assert!(
         ctx.dependency_cycles().is_empty(),
         "intercepts are view-layer only"
+    );
+}
+
+#[test]
+fn intercepted_declared_reads_survive_into_cleanup() {
+    let ctx = Context::new();
+    ctx.provide("cfg", Arc::new(json!({ "port": 80 })))
+        .expect("root cfg");
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let parent = ctx
+        .component(
+            {
+                let log = log.clone();
+                move |ctx: &Context, _: &Value| -> ComponentResult {
+                    ctx.intercept("cfg", json!({ "port": 8080 }))?;
+                    ctx.inject(Inject::required(&["cfg"]), {
+                        let log = log.clone();
+                        move |child: &Context| {
+                            let read = |ctx: &Context| {
+                                ctx.get::<Value>("cfg")
+                                    .map(|value| value["port"].as_i64().unwrap_or(-1))
+                            };
+                            log.lock().unwrap().push(format!("setup:{:?}", read(child)));
+                            let cleanup_ctx = child.clone();
+                            let log = log.clone();
+                            child.effect("cleanup", move |_| {
+                                let log = log.clone();
+                                let ctx = cleanup_ctx.clone();
+                                Ok(Some(Box::new(move || {
+                                    let port = ctx
+                                        .get::<Value>("cfg")
+                                        .map(|value| value["port"].as_i64().unwrap_or(-1));
+                                    log.lock().unwrap().push(format!("cleanup:{port:?}"));
+                                }) as Disposer))
+                            })?;
+                            Ok(())
+                        }
+                    })?;
+                    Ok(())
+                }
+            },
+            json!(null),
+        )
+        .expect("parent");
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["setup:Some(8080)"],
+        "intercept applies to committed reads"
+    );
+
+    parent.dispose();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["setup:Some(8080)", "cleanup:Some(8080)"]
     );
 }

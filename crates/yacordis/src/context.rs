@@ -677,7 +677,7 @@ impl Context {
                 owner,
                 active: weak
                     .upgrade()
-                    .map(|fiber| fiber.state() == FiberState::Active)
+                    .map(|fiber| fiber.is_ready())
                     .unwrap_or(false),
             })
             .collect()
@@ -951,6 +951,23 @@ impl FiberHandle {
     pub fn update(&self, config: impl Into<Value>) -> Result<(), CordisError> {
         let fiber = self.require("update a fiber")?;
         fiber.update_config(config.into())
+    }
+
+    /// Replace this fiber's declared dependencies (v4 `fiber.setInject`).
+    ///
+    /// An active execution whose required bindings are all still valid is
+    /// kept (removed or reordered declarations do not reload it). Otherwise
+    /// the execution unloads first and loads again once its required services
+    /// are available. A failed fiber stays failed; a disposed fiber is
+    /// rejected with [`CordisError::InactiveContext`].
+    pub fn set_inject(&self, inject: Inject) -> Result<(), CordisError> {
+        let fiber = self.require("set inject on a fiber")?;
+        let core = fiber.ctx().core;
+        let result = fiber.set_inject(&core, inject);
+        if !crate::fiber::executing_op_on_this_thread() {
+            core.quiesce();
+        }
+        result
     }
 
     /// Stop and start the fiber with the current config.

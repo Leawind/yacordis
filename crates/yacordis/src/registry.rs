@@ -78,6 +78,40 @@ impl Registry {
         }
     }
 
+    /// Update the index after a fiber's declaration changes. Uses the name
+    /// lists captured around the declaration swap so stale entries are
+    /// removed even though the fiber already exposes its new inject.
+    pub fn replace_injects(
+        &mut self,
+        fiber: &Arc<Fiber>,
+        old_names: &[String],
+        new_names: &[String],
+    ) {
+        for name in old_names {
+            if new_names.iter().any(|other| other == name) {
+                continue;
+            }
+            if let Some(list) = self.inject_index.get_mut(name.as_str()) {
+                list.retain(|weak| weak.upgrade().as_ref().map(|f| f.id) != Some(fiber.id));
+                if list.is_empty() {
+                    self.inject_index.remove(name.as_str());
+                }
+            }
+        }
+        for name in new_names {
+            if old_names.iter().any(|other| other == name) {
+                continue;
+            }
+            let list = self.inject_index.entry(name.clone()).or_default();
+            if !list
+                .iter()
+                .any(|weak| weak.upgrade().as_ref().map(|f| f.id) == Some(fiber.id))
+            {
+                list.push(Arc::downgrade(fiber));
+            }
+        }
+    }
+
     /// Drop a fiber from the inject index (dispose, or inject swap).
     pub fn unregister_fiber(&mut self, fiber: &Arc<Fiber>) {
         for (name, _) in fiber.inject_names() {

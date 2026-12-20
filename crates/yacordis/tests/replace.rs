@@ -169,3 +169,233 @@ impl Component for InjectClosure2 {
         self.component.apply(ctx, config)
     }
 }
+
+#[test]
+fn replace_keeps_old_dependencies_readable_during_old_cleanup() {
+    let ctx = Context::new();
+    let log: Arc<Mutex<Vec<Option<Value>>>> = Arc::default();
+    let provider_a = ctx
+        .component_dyn(
+            Arc::new(|ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.provide("a", Arc::new(json!(1)))?;
+                Ok(())
+            }) as Arc<dyn Component>,
+            json!(null),
+        )
+        .expect("provider a");
+    assert!(provider_a.is_active());
+
+    struct Old {
+        provider: FiberHandle,
+        log: Arc<Mutex<Vec<Option<Value>>>>,
+    }
+    impl Component for Old {
+        fn inject(&self) -> Inject {
+            Inject::required(&["a"])
+        }
+        fn apply(&self, ctx: &Context, _: &Value) -> ComponentResult {
+            let provider = self.provider.clone();
+            let log = self.log.clone();
+            let cleanup_ctx = ctx.clone();
+            ctx.effect("old-cleanup", move |_| {
+                let provider = provider.clone();
+                let log = log.clone();
+                let ctx = cleanup_ctx.clone();
+                Ok(Some(Box::new(move || {
+                    // The provider goes away while the old execution unloads;
+                    // reading `a` must still resolve the old committed binding.
+                    provider.dispose();
+                    let value = ctx.get::<Value>("a").map(|v| v.as_ref().clone());
+                    log.lock().unwrap().push(value);
+                }) as Disposer))
+            })?;
+            Ok(())
+        }
+    }
+
+    let old: Arc<dyn Component> = Arc::new(Old {
+        provider: provider_a.clone(),
+        log: log.clone(),
+    });
+    let handle = ctx
+        .component_dyn(old.clone(), json!(null))
+        .expect("install old");
+    let id = handle.id().expect("live id");
+    assert_eq!(handle.state(), FiberState::Active);
+    assert!(log.lock().unwrap().is_empty());
+
+    let new_component: Arc<dyn Component> = Arc::new(InjectClosure2 {
+        inject: Inject::required(&["b"]),
+        component: Arc::new(|_: &Context, _: &Value| -> ComponentResult { Ok(()) }),
+    });
+    ctx.replace_component(old, new_component).expect("replace");
+
+    assert_eq!(handle.id(), Some(id), "fiber identity survives replace");
+    assert_eq!(handle.state(), FiberState::Pending, "b is still missing");
+    assert_eq!(provider_a.state(), FiberState::Disposed);
+    assert_eq!(read_svc(&ctx), None, "old provider is gone from the store");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [Some(json!(1))],
+        "old execution read its previously declared dependency"
+    );
+
+    ctx.provide("b", Arc::new(json!(2))).expect("provide b");
+    assert_eq!(handle.state(), FiberState::Active);
+}
+
+#[test]
+fn replace_reads_declarations_without_holding_the_fiber_lock() {
+    let ctx = Context::new();
+    let old: Arc<dyn Component> = Arc::new(|_: &Context, _: &Value| -> ComponentResult { Ok(()) });
+    let handle = ctx
+        .component_dyn(old.clone(), json!(null))
+        .expect("install old");
+    let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+
+    struct Probe {
+        handle: FiberHandle,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Component for Probe {
+        fn inject(&self) -> Inject {
+            self.calls.lock().unwrap().push("inject");
+            let active = self.handle.state() == FiberState::Active;
+            self.calls.lock().unwrap().push(if active {
+                "inject:active"
+            } else {
+                "inject:other"
+            });
+            Inject::required(&["missing"])
+        }
+        fn provides(&self) -> Vec<String> {
+            self.calls.lock().unwrap().push("provides");
+            let active = self.handle.state() == FiberState::Active;
+            self.calls.lock().unwrap().push(if active {
+                "provides:active"
+            } else {
+                "provides:other"
+            });
+            Vec::new()
+        }
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    let new: Arc<dyn Component> = Arc::new(Probe {
+        handle: handle.clone(),
+        calls: calls.clone(),
+    });
+    ctx.replace_component(old, new).expect("replace");
+    assert_eq!(handle.state(), FiberState::Pending);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["inject", "inject:active", "provides", "provides:active"]
+    );
+}
+
+#[test]
+fn replace_aborts_when_the_inject_callback_disposes_the_fiber() {
+    let ctx = Context::new();
+    let old: Arc<dyn Component> = Arc::new(|_: &Context, _: &Value| -> ComponentResult { Ok(()) });
+    let handle = ctx
+        .component_dyn(old.clone(), json!(null))
+        .expect("install old");
+    let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+
+    struct DisposingProbe {
+        handle: FiberHandle,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Component for DisposingProbe {
+        fn inject(&self) -> Inject {
+            self.calls.lock().unwrap().push("inject");
+            self.handle.dispose();
+            Inject::none()
+        }
+        fn provides(&self) -> Vec<String> {
+            self.calls.lock().unwrap().push("provides");
+            Vec::new()
+        }
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    let new: Arc<dyn Component> = Arc::new(DisposingProbe {
+        handle: handle.clone(),
+        calls: calls.clone(),
+    });
+    let err = ctx
+        .replace_component(old, new)
+        .expect_err("replacement must abort once its callback disposed the fiber");
+    assert!(
+        matches!(err, CordisError::InactiveContext { .. }),
+        "unexpected error: {err}"
+    );
+    assert_eq!(handle.state(), FiberState::Disposed);
+    assert_eq!(*calls.lock().unwrap(), ["inject", "provides"]);
+}
+
+#[test]
+fn replace_aborts_when_a_callback_replaces_the_fiber() {
+    let ctx = Context::new();
+    let old: Arc<dyn Component> = Arc::new(|_: &Context, _: &Value| -> ComponentResult { Ok(()) });
+    let handle = ctx
+        .component_dyn(old.clone(), json!(null))
+        .expect("install old");
+    let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let slot: Arc<Mutex<Option<Arc<dyn Component>>>> = Arc::default();
+    let replacement: Arc<dyn Component> = Arc::new(|ctx: &Context, _: &Value| -> ComponentResult {
+        ctx.provide("svc", Arc::new(json!("nested")))?;
+        Ok(())
+    });
+
+    struct ReplacingProbe {
+        slot: Arc<Mutex<Option<Arc<dyn Component>>>>,
+        ctx: Context,
+        replacement: Arc<dyn Component>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Component for ReplacingProbe {
+        fn inject(&self) -> Inject {
+            self.calls.lock().unwrap().push("inject");
+            let me = self.slot.lock().unwrap().clone().expect("self component");
+            let ok = self
+                .ctx
+                .replace_component(me, self.replacement.clone())
+                .is_ok();
+            self.calls
+                .lock()
+                .unwrap()
+                .push(if ok { "nested:ok" } else { "nested:err" });
+            Inject::none()
+        }
+        fn provides(&self) -> Vec<String> {
+            self.calls.lock().unwrap().push("provides");
+            Vec::new()
+        }
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    let probe: Arc<dyn Component> = Arc::new(ReplacingProbe {
+        slot: slot.clone(),
+        ctx: ctx.clone(),
+        replacement,
+        calls: calls.clone(),
+    });
+    *slot.lock().unwrap() = Some(probe.clone());
+    let err = ctx
+        .replace_component(old, probe)
+        .expect_err("outer replacement must abort after a nested replacement");
+    assert!(
+        matches!(err, CordisError::ComponentError(_)),
+        "unexpected error: {err}"
+    );
+    assert_eq!(handle.state(), FiberState::Active);
+    assert_eq!(read_svc(&ctx), Some(json!("nested")));
+    assert_eq!(*calls.lock().unwrap(), ["inject", "nested:ok", "provides"]);
+}

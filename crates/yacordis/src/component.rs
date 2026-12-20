@@ -71,13 +71,6 @@ impl Inject {
     pub fn iter(&self) -> impl Iterator<Item = (&str, bool)> {
         self.entries.iter().map(|(n, r)| (n.as_str(), *r))
     }
-
-    pub(crate) fn required_names(&self) -> impl Iterator<Item = &str> {
-        self.entries
-            .iter()
-            .filter(|(_, r)| *r)
-            .map(|(n, _)| n.as_str())
-    }
 }
 
 /// The unified component form. Both closures and dynamically loaded components

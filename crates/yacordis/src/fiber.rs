@@ -8,8 +8,9 @@
 //! `Pending`, `Active`, `Failed` and `Disposed`.
 
 use std::any::Any;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::component::{Component, Inject};
 use crate::context::{Context, Core};
+use crate::deps::DependencyState;
 use crate::effect::{EffectHandle, ScopeGuard, run_component_apply};
 use crate::error::{ComponentError, CordisError};
 use crate::events;
@@ -155,16 +157,52 @@ pub(crate) mod lifecycle_trace {
 
 /// A service implementation registered by a fiber.
 pub(crate) struct ServiceImpl {
+    pub uid: u64,
     pub name: String,
     pub value: Mutex<Arc<dyn Any + Send + Sync>>,
     pub owner: Weak<Fiber>,
+    pub owner_id: u64,
     pub owner_name: String,
     pub label: crate::context::IsolateLabel,
+    /// Fibers whose committed execution holds this implementation.
+    pub(crate) dependents: Mutex<HashSet<u64>>,
+    pub(crate) dependents_signal: Condvar,
+}
+
+pub(crate) fn next_service_uid() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl ServiceImpl {
     pub fn get_value(&self) -> Arc<dyn Any + Send + Sync> {
         self.value.lock().unwrap().clone()
+    }
+
+    pub(crate) fn add_dependent(&self, fiber_id: u64) {
+        self.dependents.lock().unwrap().insert(fiber_id);
+    }
+
+    pub(crate) fn remove_dependent(&self, fiber_id: u64) {
+        let mut dependents = self.dependents.lock().unwrap();
+        if dependents.remove(&fiber_id) {
+            self.dependents_signal.notify_all();
+        }
+    }
+
+    /// Block until no committed execution outside the calling thread's active
+    /// lifecycle stack still holds this implementation. A dependent active on
+    /// this thread is not awaited: waiting for it would recurse into cleanup
+    /// already running on this stack.
+    pub(crate) fn wait_for_dependents(&self, active_on_thread: &[u64]) {
+        let mut dependents = self.dependents.lock().unwrap();
+        loop {
+            let waits_for_other_thread = dependents.iter().any(|id| !active_on_thread.contains(id));
+            if !waits_for_other_thread {
+                return;
+            }
+            dependents = self.dependents_signal.wait(dependents).unwrap();
+        }
     }
 }
 
@@ -181,22 +219,22 @@ pub(crate) struct FiberInner {
     /// Changes whenever `config` or the component is replaced, so a
     /// validation result can detect that it went stale before committing.
     pub config_revision: u64,
-    /// Dependency signature: owner fiber ids of required deps in
-    /// declaration order, or `None` when a required dep is missing.
+    /// Dependency signature: `(owner fiber id, implementation uid)` of each
+    /// required dep sorted by name, or `None` when a required dep is missing.
     pub epoch: Option<Vec<u64>>,
     pub error: Option<ComponentError>,
     /// The component this fiber runs. Held under the inner lock so
     /// `replace_component` can swap it against concurrent `reload` reads.
     pub component: Option<Arc<dyn Component>>,
-    /// Declared dependencies, cached from the component (re-cached by
-    /// `replace_component`).
-    pub inject: Inject,
+    /// Declared dependencies and the staged/committed service views.
+    pub deps: DependencyState,
     /// Declared provides (`Component::provides`), used by dependency-cycle
     /// diagnostics (re-cached by `replace_component`).
     pub provides: Vec<String>,
-    /// Checked dependency impls, keyed by name (labels are fixed per
-    /// fiber, so the name suffices within one fiber).
-    pub dep_store: HashMap<String, Arc<ServiceImpl>>,
+    /// Live service registrations provided by this fiber, retained until the
+    /// provide disposer runs so the provider itself can still read them during
+    /// teardown.
+    pub provisions: Vec<Arc<ServiceImpl>>,
     /// Effects owned by this fiber, disposed in reverse order.
     pub batches: Vec<EffectHandle>,
     /// The effect that installs this fiber into its parent's cascade;
@@ -266,11 +304,16 @@ impl FiberInner {
     fn snapshot(&self) -> FiberSnapshot {
         let state = self.state;
         let missing = if state == FiberState::Pending {
-            self.inject
-                .required_names()
-                .filter(|name| !self.dep_store.contains_key(*name))
-                .map(str::to_owned)
-                .collect()
+            let mut missing = Vec::new();
+            for (name, required) in self.deps.inject.iter() {
+                if !required || self.deps.staged.contains_key(name) {
+                    continue;
+                }
+                if !missing.iter().any(|seen: &String| seen == name) {
+                    missing.push(name.to_owned());
+                }
+            }
+            missing
         } else {
             Vec::new()
         };
@@ -343,6 +386,9 @@ pub(crate) struct Fiber {
     /// live under one lock so a racer can never push an op after the
     /// holder released the flag without it being drained (lost wakeup).
     schedule: Mutex<ScheduleState>,
+    /// Mirrors the schedule lock's `busy` flag for lock-free checks while
+    /// holding `inner` (never acquire the schedule lock under `inner`).
+    scheduling: AtomicBool,
     /// Serializes top-level lifecycle calls across threads (reload/update/
     /// restart/dispose). Re-entrant on the owning thread.
     lifecycle: LifecycleGate,
@@ -542,6 +588,30 @@ impl Drop for OpGuard {
 
 thread_local! {
     static EXECUTING_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ACTIVE_FIBER_LIFECYCLES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks component lifecycle code of one fiber as active on this thread so a
+/// synchronous provider wait never blocks on the fiber it is called from.
+pub(crate) struct FiberActivityGuard;
+
+impl FiberActivityGuard {
+    pub(crate) fn enter(fiber_id: u64) -> Self {
+        ACTIVE_FIBER_LIFECYCLES.with(|stack| stack.borrow_mut().push(fiber_id));
+        Self
+    }
+}
+
+impl Drop for FiberActivityGuard {
+    fn drop(&mut self) {
+        ACTIVE_FIBER_LIFECYCLES.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+pub(crate) fn active_fiber_lifecycles() -> Vec<u64> {
+    ACTIVE_FIBER_LIFECYCLES.with(|stack| stack.borrow().clone())
 }
 
 /// Whether this thread is currently inside a lifecycle op. A `quiesce`
@@ -573,6 +643,7 @@ pub(crate) enum Op {
 }
 
 fn fresh_inner(
+    fiber_id: u64,
     state: FiberState,
     config: Value,
     component: Option<Arc<dyn Component>>,
@@ -597,9 +668,9 @@ fn fresh_inner(
         },
         error: None,
         component,
-        inject,
+        deps: DependencyState::new(inject, fiber_id),
         provides,
-        dep_store: HashMap::new(),
+        provisions: Vec::new(),
         batches: Vec::new(),
         disposal: None,
         provided: Vec::new(),
@@ -656,6 +727,7 @@ impl Fiber {
             self_weak: OnceLock::from(weak.clone()),
             core: OnceLock::new(),
             inner: Mutex::new(fresh_inner(
+                0,
                 FiberState::Active,
                 Value::Null,
                 None,
@@ -663,6 +735,7 @@ impl Fiber {
                 Vec::new(),
             )),
             schedule: Mutex::new(ScheduleState::default()),
+            scheduling: AtomicBool::new(false),
             lifecycle: LifecycleGate::new(),
             settle_signal: Condvar::new(),
             isolate: Arc::new(crate::context::IsolateMap::default()),
@@ -681,15 +754,17 @@ impl Fiber {
     ) -> Arc<Fiber> {
         let inject = component.inject();
         let provides = component.provides();
+        let id = core.next_fiber_id();
         LIVE_FIBERS.fetch_add(1, Ordering::Relaxed);
         let fiber = Arc::new_cyclic(|weak| Fiber {
-            id: core.next_fiber_id(),
+            id,
             name,
             parent: Some(parent),
             runtime: RwLock::new(None),
             self_weak: OnceLock::from(weak.clone()),
             core: OnceLock::new(),
             inner: Mutex::new(fresh_inner(
+                id,
                 FiberState::Pending,
                 config,
                 Some(component),
@@ -697,6 +772,7 @@ impl Fiber {
                 provides,
             )),
             schedule: Mutex::new(ScheduleState::default()),
+            scheduling: AtomicBool::new(false),
             lifecycle: LifecycleGate::new(),
             settle_signal: Condvar::new(),
             isolate,
@@ -807,14 +883,70 @@ impl Fiber {
         UpdateGuard { fiber: self }
     }
 
-    /// Record a service provided from this fiber so activation notifies
-    /// its dependents (services provided while already active notify
-    /// immediately from `provide` itself).
-    pub(crate) fn note_provided(&self, name: &str, label: crate::context::IsolateLabel) {
+    /// Record a service provision. Pending-body provisions are announced once
+    /// the fiber activates; active provisions notify immediately from
+    /// `provide` itself.
+    pub(crate) fn note_provided(
+        &self,
+        name: &str,
+        label: crate::context::IsolateLabel,
+        impl_: Arc<ServiceImpl>,
+    ) {
         let mut inner = self.inner.lock().unwrap();
+        inner
+            .provisions
+            .retain(|existing| !Arc::ptr_eq(existing, &impl_));
+        inner.provisions.push(impl_);
         if inner.state == FiberState::Pending {
             inner.provided.push((name.to_owned(), label));
         }
+    }
+
+    /// Drop one provision record when its provide effect is disposed.
+    pub(crate) fn note_withdrawn(&self, impl_: &Arc<ServiceImpl>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .provisions
+            .retain(|existing| !Arc::ptr_eq(existing, impl_));
+        inner
+            .provided
+            .retain(|(name, label)| name != &impl_.name || label != &impl_.label);
+    }
+
+    /// Resolve a service from this fiber's own views: its live provisions
+    /// first (so a provider keeps reading itself after withdrawal), then the
+    /// required bindings committed by its execution.
+    pub(crate) fn resolve_own_impl(
+        &self,
+        name: &str,
+        label: &crate::context::IsolateLabel,
+    ) -> Option<Arc<ServiceImpl>> {
+        let inner = self.inner.lock().unwrap();
+        if let Some(impl_) = inner
+            .provisions
+            .iter()
+            .rev()
+            .find(|impl_| impl_.name == name && impl_.label == *label)
+        {
+            return Some(impl_.clone());
+        }
+        let committed = inner.deps.committed.as_ref()?;
+        let impl_ = committed.get(name)?;
+        (impl_.label == *label).then(|| impl_.clone())
+    }
+
+    /// Resolve a required binding inherited from an ancestor execution. Only
+    /// the ancestor's committed view is inherited; its own provisions are not
+    /// visible to children until the ancestor is ready through the store.
+    pub(crate) fn resolve_committed_impl(
+        &self,
+        name: &str,
+        label: &crate::context::IsolateLabel,
+    ) -> Option<Arc<ServiceImpl>> {
+        let inner = self.inner.lock().unwrap();
+        let committed = inner.deps.committed.as_ref()?;
+        let impl_ = committed.get(name)?;
+        (impl_.label == *label).then(|| impl_.clone())
     }
 
     pub(crate) fn refresh_ops(&self) -> Vec<(Arc<Fiber>, Op)> {
@@ -850,10 +982,18 @@ impl Fiber {
     }
 
     /// All declared inject names (required and optional), in order.
-    /// Cached at install time and re-cached by `replace_component`;
-    /// `Component::inject` is never re-queried outside those two points.
+    /// Cached at install time and re-cached by `replace_component` or
+    /// `set_inject`; `Component::inject` is never re-queried outside those
+    /// points.
     pub(crate) fn inject_names(&self) -> Vec<(String, bool)> {
-        self.inner.lock().unwrap().inject.entries.clone()
+        self.inner
+            .lock()
+            .unwrap()
+            .deps
+            .inject
+            .iter()
+            .map(|(name, required)| (name.to_owned(), required))
+            .collect()
     }
 
     /// Service names declared via `Component::provides`, in order. Read by
@@ -862,48 +1002,57 @@ impl Fiber {
         self.inner.lock().unwrap().provides.clone()
     }
 
-    /// Re-read the given services (within this fiber's isolation group)
-    /// from the global store into `dep_store`. An entry counts as
-    /// available under the same predicate as resolution: present in the
-    /// store, and its provider active — or the requesting fiber itself
-    /// (its own mid-body provides). Returns true if any relevant entry
-    /// changed.
-    pub(crate) fn check_impls(&self, core: &Arc<Core>, names: &[String]) -> bool {
-        let inject: Vec<String> = self.inject_names().iter().map(|(n, _)| n.clone()).collect();
-        // Snapshot availability under the store lock alone; the fiber lock
-        // is taken afterwards to apply the result (never nested with the
-        // store lock).
-        let mut fresh: Vec<(String, Option<Arc<ServiceImpl>>)> = Vec::new();
+    fn resolve_staged_impl(&self, core: &Arc<Core>, name: &str) -> Option<Arc<ServiceImpl>> {
+        let label = self.isolate.label(name);
+        let impl_ = core.store_impl(name, &label)?;
+        let owner = impl_.owner.upgrade()?;
+        (owner.id == self.id || owner.is_ready()).then_some(impl_)
+    }
+
+    /// Re-resolve declared service names into the staged view. Availability is
+    /// snapshotted without holding the fiber lock, then applied under it. A
+    /// name is only staged while it is still declared, so removed declarations
+    /// leave no residue. Returns whether the staged view changed.
+    pub(crate) fn stage_services(&self, core: &Arc<Core>, names: &[String]) -> bool {
+        let declared = {
+            let inner = self.inner.lock().unwrap();
+            if inner.disposed {
+                return false;
+            }
+            inner.deps.inject_names()
+        };
+        let mut fresh = Vec::new();
         for name in names {
-            if !inject.iter().any(|n| n == name) {
+            if fresh.iter().any(|(seen, _)| seen == name) {
                 continue;
             }
-            let label = self.ctx().isolate_label(name);
-            let impl_ = core.store_impl(name, &label).filter(|impl_| {
-                impl_
-                    .owner
-                    .upgrade()
-                    .map(|owner| owner.state() == FiberState::Active || owner.id == self.id)
-                    .unwrap_or(false)
-            });
+            if !declared.iter().any(|seen| seen == name) {
+                continue;
+            }
+            let impl_ = self.resolve_staged_impl(core, name);
             fresh.push((name.clone(), impl_));
         }
-        let mut changed = false;
-        let mut inner = self.inner.lock().unwrap();
-        for (name, impl_) in fresh {
-            match (inner.dep_store.get(&name), impl_) {
-                (Some(old), Some(new)) if Arc::ptr_eq(old, &new) => {}
-                (_, Some(new)) => {
-                    inner.dep_store.insert(name, new);
-                    changed = true;
+        let mut deferred: Vec<Arc<ServiceImpl>> = Vec::new();
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.disposed {
+                false
+            } else {
+                let mut changed = false;
+                for (name, impl_) in fresh {
+                    if !inner.deps.declares(&name) {
+                        continue;
+                    }
+                    let (did_change, old) = inner.deps.stage(&name, impl_);
+                    if did_change {
+                        changed = true;
+                    }
+                    deferred.extend(old);
                 }
-                (Some(_), None) => {
-                    inner.dep_store.remove(&name);
-                    changed = true;
-                }
-                (None, None) => {}
+                changed
             }
-        }
+        };
+        drop(deferred);
         changed
     }
 
@@ -987,68 +1136,135 @@ impl Fiber {
         crate::work::drain_fiber_works(self);
     }
 
-    /// Recompute the epoch; returns ops to drive when it changed.
+    fn replace_inject_index(&self, core: &Arc<Core>, old_names: &[String], new_names: &[String]) {
+        if old_names == new_names {
+            return;
+        }
+        let mut registry = core.registry.lock().unwrap();
+        registry.replace_injects(&self.strong(), old_names, new_names);
+    }
+
+    /// Replace this fiber's declared dependencies. Active executions keep
+    /// running when every required name in the new declaration still resolves
+    /// to the implementation the execution already holds; removed names drop
+    /// out of the committed view without a reload. Otherwise the old execution
+    /// unloads first and a new one commits once all required services are
+    /// available. A failed fiber stays failed; a disposed fiber is rejected.
+    pub(crate) fn set_inject(&self, core: &Arc<Core>, inject: Inject) -> Result<(), CordisError> {
+        let _lifecycle = self.lifecycle.enter();
+        let mut deferred_staged = Vec::new();
+        let (old_names, new_names) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.disposed {
+                return Err(CordisError::InactiveContext {
+                    action: "set inject on a fiber",
+                    fiber: Some(self.name.clone()),
+                });
+            }
+            let old_names = inner.deps.inject_names();
+            inner.deps.inject = inject;
+            deferred_staged.push(std::mem::take(&mut inner.deps.staged));
+            let new_names = inner.deps.inject_names();
+            (old_names, new_names)
+        };
+        drop(deferred_staged);
+        self.replace_inject_index(core, &old_names, &new_names);
+        let _ = self.stage_services(core, &new_names);
+        let deferred = {
+            let inner = self.inner.lock().unwrap();
+            inner.loading || inner.unloading
+        };
+        if !deferred {
+            let ops = self.refresh();
+            drive_ops(ops);
+        }
+        Ok(())
+    }
+
+    /// Recompute the lifecycle target from the staged/committed views. Returns
+    /// ops to drive when a transition is due.
     fn refresh(&self) -> Vec<(Arc<Fiber>, Op)> {
+        let mut deferred: Vec<HashMap<String, Arc<ServiceImpl>>> = Vec::new();
         let mut inner = self.inner.lock().unwrap();
         if inner.is_dispose_requested()
             || inner.error.is_some()
             || inner.config_error.is_some()
             || inner.resolved_config.is_none()
+            || inner.loading
         {
             return Vec::new();
         }
-        let required: Vec<String> = inner.inject.required_names().map(str::to_owned).collect();
-        let new_epoch = if required.iter().all(|n| inner.dep_store.contains_key(n)) {
-            Some(
-                required
-                    .iter()
-                    .map(|n| {
-                        inner.dep_store[n]
-                            .owner
-                            .upgrade()
-                            .map(|f| f.id)
-                            .unwrap_or(u64::MAX)
-                    })
-                    .collect::<Vec<u64>>(),
-            )
-        } else {
-            None
-        };
-        let old_epoch = inner.epoch.clone();
-        let changed = new_epoch != old_epoch;
-        lifecycle_trace::trace(
-            &format!("refresh {old_epoch:?} -> {new_epoch:?} changed={changed}"),
-            self,
-        );
-        if !changed {
+        if inner.unloading {
+            let new_epoch = inner.deps.staged_epoch();
+            if new_epoch == inner.epoch {
+                return Vec::new();
+            }
+            let old_epoch = inner.epoch.clone();
+            inner.epoch = new_epoch.clone();
+            lifecycle_trace::trace(
+                &format!("refresh(unloading) {old_epoch:?} -> {new_epoch:?}"),
+                self,
+            );
+            if let Some(epoch) = new_epoch {
+                if self.scheduling.load(Ordering::Acquire) {
+                    return vec![(self.strong(), Op::Reload { epoch: Some(epoch) })];
+                }
+            }
             return Vec::new();
         }
-        inner.epoch = new_epoch.clone();
-        let epoch = new_epoch.clone();
-        match (old_epoch, new_epoch) {
-            (None, Some(_)) => vec![(self.strong(), Op::Reload { epoch })],
-            (Some(_), None) => vec![(
-                self.strong(),
-                Op::Unload {
-                    keep_alive: true,
-                    epoch: None,
-                },
-            )],
-            (Some(_), Some(_)) => vec![
-                (
+        if inner.deps.committed.is_some() {
+            let committed = match inner.deps.try_commit_active() {
+                Ok(replaced) => {
+                    if let Some(replaced) = replaced {
+                        deferred.push(replaced);
+                    }
+                    true
+                }
+                Err(()) => false,
+            };
+            if committed {
+                let old_epoch = inner.epoch.clone();
+                let new_epoch = inner.deps.committed_epoch();
+                if new_epoch != old_epoch {
+                    inner.epoch = new_epoch.clone();
+                    lifecycle_trace::trace(
+                        &format!("refresh(keep) {old_epoch:?} -> {new_epoch:?}"),
+                        self,
+                    );
+                }
+                return Vec::new();
+            }
+            let old_epoch = inner.epoch.clone();
+            if old_epoch.is_some() {
+                inner.epoch = None;
+                lifecycle_trace::trace(&format!("refresh(unload) {old_epoch:?} -> None"), self);
+                return vec![(
                     self.strong(),
                     Op::Unload {
                         keep_alive: true,
                         epoch: None,
                     },
-                ),
-                (self.strong(), Op::Reload { epoch }),
-            ],
-            (None, None) => Vec::new(),
+                )];
+            }
+            return Vec::new();
+        }
+        let old_epoch = inner.epoch.clone();
+        let new_epoch = inner.deps.staged_epoch();
+        if new_epoch == old_epoch {
+            return Vec::new();
+        }
+        inner.epoch = new_epoch.clone();
+        lifecycle_trace::trace(
+            &format!("refresh {old_epoch:?} -> {new_epoch:?} changed=true"),
+            self,
+        );
+        match new_epoch {
+            Some(epoch) => vec![(self.strong(), Op::Reload { epoch: Some(epoch) })],
+            None => Vec::new(),
         }
     }
 
-    /// The install-time effect body: announce, check deps, and activate
+    /// The install-time effect body: announce, stage deps, and activate
     /// when possible. The fiber must already be registered in its runtime.
     pub(crate) fn run_install_effect(&self, core: &Arc<Core>) {
         events::emit_fiber(core, self);
@@ -1076,8 +1292,12 @@ impl Fiber {
                 }
             }
         }
-        let names: Vec<String> = self.inject_names().iter().map(|(n, _)| n.clone()).collect();
-        self.check_impls(core, &names);
+        let names: Vec<String> = self
+            .inject_names()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let _ = self.stage_services(core, &names);
         let ops = self.refresh();
         drive_ops(ops);
         // Synchronous install contract: `ctx.component()` must not return
@@ -1094,12 +1314,6 @@ impl Fiber {
     }
 
     fn reload(&self, core: &Arc<Core>) {
-        // Re-validate the dependency snapshot immediately before executing
-        // the body: a queued Reload op can be stale by the time it runs
-        // (a concurrent withdrawal may have emptied the store under us),
-        // and running then would activate a component whose required
-        // services are gone. Recomputing the epoch either confirms the
-        // reload or hands control to the follow-up transitions.
         self.revalidate(core);
         let (component, config) = {
             let mut inner = self.inner.lock().unwrap();
@@ -1107,6 +1321,7 @@ impl Fiber {
                 || inner.error.is_some()
                 || inner.config_error.is_some()
                 || inner.epoch.is_none()
+                || inner.deps.committed.is_some()
             {
                 return;
             }
@@ -1120,7 +1335,16 @@ impl Fiber {
         lifecycle_trace::trace("reload-enter", self);
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.is_disposing() {
+            if inner.is_disposing()
+                || inner.error.is_some()
+                || inner.config_error.is_some()
+                || inner.epoch.is_none()
+                || inner.deps.committed.is_some()
+            {
+                return;
+            }
+            if !inner.deps.try_commit_inactive() {
+                inner.epoch = None;
                 return;
             }
             let token = CancellationToken::new();
@@ -1129,6 +1353,7 @@ impl Fiber {
             }
             inner.loading = true;
         }
+        let _activity = FiberActivityGuard::enter(self.id);
 
         let ctx = self.ctx().clone();
         let (batch, result) = ScopeGuard::collect(&self.strong(), || {
@@ -1152,36 +1377,71 @@ impl Fiber {
         match result {
             Ok(()) => {
                 self.push_effect_batch(batch);
-                let (old_state, activated) = {
+                // The declaration or availability may have changed while the
+                // body ran. Keep this execution only if every required binding
+                // it holds is still valid; otherwise unload it before it is
+                // ever published as active.
+                let names: Vec<String> = self
+                    .inject_names()
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
+                let _ = self.stage_services(core, &names);
+                let mut deferred = Vec::new();
+                let (old_state, activated, abandoning) = {
                     let mut inner = self.inner.lock().unwrap();
                     inner.finishing = false;
                     if inner.is_disposing() {
                         inner.provided.clear();
-                        (None, false)
+                        (None, false, false)
                     } else {
-                        let old = inner.state;
-                        if old != FiberState::Active {
-                            inner.state = FiberState::Active;
-                            (Some(old), true)
+                        let mut keep = false;
+                        if inner.deps.committed.is_some() {
+                            if let Ok(replaced) = inner.deps.try_commit_active() {
+                                if let Some(replaced) = replaced {
+                                    deferred.push(replaced);
+                                }
+                                inner.epoch = inner.deps.committed_epoch();
+                                keep = true;
+                            }
+                        }
+                        if keep {
+                            let old = inner.state;
+                            if old != FiberState::Active {
+                                inner.state = FiberState::Active;
+                                (Some(old), true, false)
+                            } else {
+                                (None, true, false)
+                            }
                         } else {
-                            (None, true)
+                            (None, false, true)
                         }
                     }
                 };
+                drop(deferred);
                 finish_guard.disarm();
                 self.settle_signal.notify_all();
-                if let Some(old) = old_state {
-                    events::emit_status(core, self, old);
-                }
-                // Activate dependents waiting on the services we provide.
-                if activated {
-                    let provided: Vec<(String, crate::context::IsolateLabel)> = {
-                        let mut inner = self.inner.lock().unwrap();
-                        std::mem::take(&mut inner.provided)
-                    };
-                    if !provided.is_empty() {
-                        crate::reflect::notify(core, &provided);
+                if abandoning {
+                    self.unload(core, true);
+                    if !self.inner.lock().unwrap().is_dispose_requested() {
+                        self.reconcile_after_unload(core);
                     }
+                } else {
+                    if let Some(old) = old_state {
+                        events::emit_status(core, self, old);
+                    }
+                    // Activate dependents waiting on the services we provide.
+                    if activated {
+                        let provided: Vec<(String, crate::context::IsolateLabel)> = {
+                            let mut inner = self.inner.lock().unwrap();
+                            std::mem::take(&mut inner.provided)
+                        };
+                        if !provided.is_empty() {
+                            crate::reflect::notify(core, &provided);
+                        }
+                    }
+                    let ops = self.refresh();
+                    drive_ops(ops);
                 }
             }
             Err(err) => {
@@ -1198,12 +1458,13 @@ impl Fiber {
                     &self.strong(),
                     format!("component failed: {err}"),
                 );
+                let mut deferred = Vec::new();
                 let old_state = {
                     let mut inner = self.inner.lock().unwrap();
                     inner.finishing = false;
                     inner.epoch = None;
                     inner.unloading = false;
-                    if inner.is_disposing() {
+                    let old = if inner.is_disposing() {
                         inner.provided.clear();
                         None
                     } else {
@@ -1211,8 +1472,13 @@ impl Fiber {
                         let old = inner.state;
                         inner.state = FiberState::Failed;
                         (old != FiberState::Failed).then_some(old)
+                    };
+                    if let Some(replaced) = inner.deps.clear_execution() {
+                        deferred.push(replaced);
                     }
+                    old
                 };
+                drop(deferred);
                 finish_guard.disarm();
                 self.settle_signal.notify_all();
                 if let Some(old) = old_state {
@@ -1250,11 +1516,28 @@ impl Fiber {
     /// Re-read dependencies and recompute the epoch, driving any
     /// follow-up transitions, so stale queued ops self-correct.
     fn revalidate(&self, core: &Arc<Core>) {
-        let names: Vec<String> = self.inject_names().iter().map(|(n, _)| n.clone()).collect();
-        if self.check_impls(core, &names) {
+        let names: Vec<String> = self
+            .inject_names()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        if self.stage_services(core, &names) {
             let ops = self.refresh_ops();
             drive_ops(ops);
         }
+    }
+
+    /// Re-stage all declared dependencies and advance after an execution was
+    /// unloaded. Any queued reload then runs against the fresh view.
+    fn reconcile_after_unload(&self, core: &Arc<Core>) {
+        let names: Vec<String> = self
+            .inject_names()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let _ = self.stage_services(core, &names);
+        let ops = self.refresh();
+        drive_ops(ops);
     }
 
     fn unload(&self, core: &Arc<Core>, keep_alive: bool) {
@@ -1269,16 +1552,33 @@ impl Fiber {
             }
             std::mem::take(&mut inner.batches)
         };
+        let _activity = FiberActivityGuard::enter(self.id);
         self.settle_signal.notify_all();
         self.finish_unload(core, keep_alive, batches);
         self.finish_deferred_dispose(core);
     }
 
     fn finish_unload(&self, core: &Arc<Core>, keep_alive: bool, batches: Vec<EffectHandle>) {
+        let provisions = self.inner.lock().unwrap().provisions.clone();
         // Drain-before-rollback (I1, single scheduling domain): no component code may run
         // concurrently with the disposers below.
         self.drain_works();
         lifecycle_trace::trace("unload-enter", self);
+        // Leave the ready set first: withdraw bindings from the store and let
+        // every dependent unload while this fiber's own effects are still
+        // alive. Dependents read the old implementations from their committed
+        // views, and the provider's disposers run only after that cleanup.
+        let touched = crate::reflect::withdraw_provisions(core, &provisions);
+        if !touched.is_empty() {
+            crate::reflect::notify(core, &touched);
+        }
+        // Wait until every execution that committed one of these provisions
+        // has finished its cleanup, including consumers that have already
+        // left the registry. Resources stay live until then.
+        let active_on_thread = active_fiber_lifecycles();
+        for provision in &provisions {
+            provision.wait_for_dependents(&active_on_thread);
+        }
         // Global reverse-registration order: batches are appended over
         // time (body runs first, then out-of-scope registrations from
         // listeners), so later batches must dispose before earlier ones
@@ -1290,18 +1590,32 @@ impl Fiber {
             batch.dispose();
         }
         let (old_state, new_state) = {
-            let mut inner = self.inner.lock().unwrap();
-            inner.unloading = false;
-            let new_state = if inner.disposed || !keep_alive {
-                FiberState::Disposed
-            } else {
-                FiberState::Pending
-            };
-            let old = inner.state;
-            if old != new_state {
+            let mut deferred_provisions: Vec<Arc<ServiceImpl>> = Vec::new();
+            let mut deferred_views = Vec::new();
+            let result = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.unloading = false;
+                deferred_provisions.append(&mut inner.provisions);
+                inner.provided.clear();
+                if let Some(old) = inner.deps.clear_execution() {
+                    deferred_views.push(old);
+                }
+                deferred_views.push(std::mem::take(&mut inner.deps.staged));
+                let new_state = if inner.disposed || !keep_alive {
+                    FiberState::Disposed
+                } else {
+                    FiberState::Pending
+                };
+                if new_state == FiberState::Disposed || inner.disposed {
+                    inner.epoch = None;
+                }
+                let old = inner.state;
                 inner.state = new_state;
-            }
-            (old, new_state)
+                (old, new_state)
+            };
+            drop(deferred_provisions);
+            drop(deferred_views);
+            result
         };
         self.settle_signal.notify_all();
         if old_state != new_state {
@@ -1315,10 +1629,12 @@ impl Fiber {
     pub(crate) fn dispose(self: &Arc<Fiber>, core: &Arc<Core>) -> bool {
         let owns_gate = self.lifecycle.owner_is_current();
         let own_callback = crate::work::in_completion_callback_of(self.id);
+        let in_fiber_lifecycle = !active_fiber_lifecycles().is_empty();
+        let mut early_return = false;
         let deferred = {
             let mut inner = self.inner.lock().unwrap();
             if inner.disposed || inner.deferred_dispose {
-                if owns_gate || own_callback {
+                if owns_gate || own_callback || in_fiber_lifecycle {
                     return false;
                 }
                 false
@@ -1331,16 +1647,28 @@ impl Fiber {
                     // the same round is a no-op.
                     inner.deferred_dispose = true;
                     true
+                } else if in_fiber_lifecycle {
+                    // Waiting for a provider that is itself waiting for this
+                    // cleanup stack would deadlock across threads. Record the
+                    // request and let the running lifecycle finish it.
+                    inner.deferred_dispose = true;
+                    early_return = true;
+                    false
                 } else {
                     // An external caller still waits for the lifecycle gate.
                     false
                 }
+            } else if inner.dispose_requested && in_fiber_lifecycle {
+                return false;
             } else {
                 inner.dispose_requested = true;
                 false
             }
         };
         self.settle_signal.notify_all();
+        if early_return {
+            return false;
+        }
         if deferred {
             return true;
         }
@@ -1373,6 +1701,7 @@ impl Fiber {
                 std::mem::take(&mut inner.batches),
             )
         };
+        let _activity = FiberActivityGuard::enter(self.id);
         self.settle_signal.notify_all();
         // The disposition is decided, so `state()` reads Disposed from the
         // same critical section that sets the flag — cordis nulls the
@@ -1455,8 +1784,12 @@ impl Fiber {
                 fiber: Some(self.name.clone()),
             });
         }
-        let names: Vec<String> = self.inject_names().iter().map(|(n, _)| n.clone()).collect();
-        self.check_impls(core, &names);
+        let names: Vec<String> = self
+            .inject_names()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let _ = self.stage_services(core, &names);
         let ops = self.refresh();
         drive_ops(ops);
         self.check_failed()
@@ -1643,40 +1976,85 @@ impl Fiber {
         new: Arc<dyn Component>,
     ) -> Result<(), CordisError> {
         let _lifecycle = self.lifecycle.enter();
-        if self.lifecycle_blocked() {
-            return Err(CordisError::InactiveContext {
-                action: "replace a disposed fiber",
-                fiber: Some(self.name.clone()),
-            });
+        let _activity = FiberActivityGuard::enter(self.id);
+        let (before_component, before_revision) = {
+            let inner = self.inner.lock().unwrap();
+            if inner.is_disposing() {
+                return Err(CordisError::InactiveContext {
+                    action: "replace a disposed fiber",
+                    fiber: Some(self.name.clone()),
+                });
+            }
+            (inner.component.clone(), inner.config_revision)
+        };
+        let new_key = crate::registry::component_key(&new);
+        let new_name = new.name().unwrap_or("anonymous").to_owned();
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.is_disposing() {
+                return Err(CordisError::InactiveContext {
+                    action: "replace a disposed fiber",
+                    fiber: Some(self.name.clone()),
+                });
+            }
+            let unchanged = match (&inner.component, &before_component) {
+                (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged || inner.config_revision != before_revision {
+                return Err(CordisError::ComponentError(ComponentError::new(
+                    "replace_component: fiber changed during component callbacks",
+                )));
+            }
         }
         // Move the runtime registration only after the fiber accepts the
         // replacement, so rejected reentrant replacements leave the registry
         // untouched.
-        crate::registry::move_fiber(
-            core,
-            self,
-            crate::registry::component_key(&new),
-            new.name().unwrap_or("anonymous").to_owned(),
-        );
-        {
+        crate::registry::move_fiber(core, self, new_key, new_name);
+        // Component metadata callbacks run outside every lock; a callback may
+        // dispose or replace this fiber, which the recheck below detects.
+        let new_inject = new.inject();
+        let new_provides = new.provides();
+        let mut deferred_staged = Vec::new();
+        let (old_names, new_names, old_component) = {
             let mut inner = self.inner.lock().unwrap();
-            debug_assert!(!inner.disposed && !inner.unloading);
-            inner.component = Some(new.clone());
-            inner.inject = new.inject();
-            inner.provides = new.provides();
+            if inner.is_disposing() {
+                return Err(CordisError::InactiveContext {
+                    action: "replace a disposed fiber",
+                    fiber: Some(self.name.clone()),
+                });
+            }
+            let unchanged = match (&inner.component, &before_component) {
+                (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged || inner.config_revision != before_revision {
+                return Err(CordisError::ComponentError(ComponentError::new(
+                    "replace_component: fiber changed during component callbacks",
+                )));
+            }
+            let old_names = inner.deps.inject_names();
+            let old_component = inner.component.replace(new.clone());
+            inner.deps.inject = new_inject;
+            deferred_staged.push(std::mem::take(&mut inner.deps.staged));
+            inner.provides = new_provides;
             inner.error = None;
             inner.config_error = None;
             inner.resolved_config = None;
             inner.epoch = None;
             inner.config_revision = inner.config_revision.wrapping_add(1);
-        }
-        // The declared inject may have changed: re-index for targeted
-        // notify.
-        {
-            let mut registry = core.registry.lock().unwrap();
-            registry.unregister_fiber(self);
-            registry.register_injects(self);
-        }
+            let new_names = inner.deps.inject_names();
+            (old_names, new_names, old_component)
+        };
+        drop(deferred_staged);
+        drop(before_component);
+        // Index the new declaration against the names that were actually
+        // tracked before the swap; otherwise the old names leak in the index.
+        self.replace_inject_index(core, &old_names, &new_names);
+        let _ = self.stage_services(core, &new_names);
+        drop(old_component);
         events::emit_replace(core, self);
         if self.lifecycle_blocked() {
             return Err(CordisError::InactiveContext {
@@ -1761,6 +2139,7 @@ impl Fiber {
             return;
         }
         state.busy = true;
+        self.scheduling.store(true, Ordering::Release);
         loop {
             let queue = std::mem::take(&mut state.queue);
             drop(state);
@@ -1770,6 +2149,7 @@ impl Fiber {
             state = self.schedule.lock().unwrap();
             if state.queue.is_empty() {
                 state.busy = false;
+                self.scheduling.store(false, Ordering::Release);
                 return;
             }
         }
@@ -1798,7 +2178,12 @@ impl Fiber {
         let core = self.ctx().core.clone();
         match op {
             Op::Reload { .. } => self.reload(&core),
-            Op::Unload { keep_alive, .. } => self.unload(&core, keep_alive),
+            Op::Unload { keep_alive, .. } => {
+                self.unload(&core, keep_alive);
+                if keep_alive && !self.inner.lock().unwrap().is_dispose_requested() {
+                    self.reconcile_after_unload(&core);
+                }
+            }
         }
     }
 }
@@ -1826,6 +2211,49 @@ pub(crate) fn disposal_disposer(fiber: &Arc<Fiber>) -> crate::effect::Disposer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ComponentResult;
+
+    struct Injected(Inject);
+
+    impl Component for Injected {
+        fn inject(&self) -> Inject {
+            self.0.clone()
+        }
+        fn apply(&self, _ctx: &Context, _config: &Value) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    fn injector_count(ctx: &Context, name: &str) -> usize {
+        ctx.core.registry.lock().unwrap().injectors_of(name).len()
+    }
+
+    #[test]
+    fn declarations_keep_the_inject_index_in_sync() {
+        let ctx = Context::new();
+        let old_component: Arc<dyn Component> = Arc::new(Injected(Inject::required(&["old-name"])));
+        let handle = ctx
+            .component_dyn(old_component.clone(), json!(null))
+            .expect("install");
+        assert_eq!(injector_count(&ctx, "old-name"), 1);
+        assert_eq!(injector_count(&ctx, "new-name"), 0);
+
+        handle
+            .set_inject(Inject::required(&["new-name"]))
+            .expect("set inject");
+        assert_eq!(injector_count(&ctx, "old-name"), 0);
+        assert_eq!(injector_count(&ctx, "new-name"), 1);
+
+        handle
+            .set_inject(Inject::required(&["old-name"]))
+            .expect("restore inject");
+        let next_component: Arc<dyn Component> =
+            Arc::new(Injected(Inject::required(&["replacement-name"])));
+        ctx.replace_component(old_component, next_component)
+            .expect("replace");
+        assert_eq!(injector_count(&ctx, "old-name"), 0);
+        assert_eq!(injector_count(&ctx, "replacement-name"), 1);
+    }
 
     #[test]
     fn the_quiesce_wait_gives_up_when_an_op_never_completes() {

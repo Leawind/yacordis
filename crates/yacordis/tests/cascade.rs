@@ -1,5 +1,8 @@
-//! Depth ≥ 2 counterpart of cordis TS issue #110 ("provider unloads
-//! before its consumers").
+//! Depth ≥ 2 teardown ordering: declared bindings are retained until the
+//! dependent's cleanup finishes. A -> B -> C therefore disposes C, then B,
+//! then A's own effects; a consumer's cleanup still reads the old service
+//! implementation while its provider is unloading (same as upstream
+//! service-dispose semantics). Within one fiber effects stay LIFO.
 //!
 //! House rule: never assert inside disposers/listeners (their panics are
 //! swallowed by design) — record observations, assert on the test thread.
@@ -66,7 +69,7 @@ fn multi_level_dependency_chain_unwinds_consumers_first() {
 
     // Registration order [b/after-cascade, provide, b/eff] means the
     // recorded observations cover both ends of the invariant: inside
-    // b/eff "a" is already gone; inside b/after-cascade C is fully halted.
+    // b/eff "a" is still readable; inside b/after-cascade C is fully halted.
     let middle = {
         let log = log.clone();
         let saw = saw.clone();
@@ -82,9 +85,10 @@ fn multi_level_dependency_chain_unwinds_consumers_first() {
                     let log = log.clone();
                     Ok(Some(Box::new(move || {
                         saw.lock().unwrap().push(format!(
-                            "after_cascade c_state={:?} c_dispose_logged={}",
+                            "after_cascade c_state={:?} c_dispose_logged={} a_dispose_logged={}",
                             handle_c.state(),
                             logged(&log).iter().any(|e| e == "c:dispose"),
+                            logged(&log).iter().any(|e| e == "a1:dispose"),
                         ));
                     }) as Disposer))
                 }
@@ -122,7 +126,7 @@ fn multi_level_dependency_chain_unwinds_consumers_first() {
     assert_eq!(logged(&log), ["a1:setup", "b:setup", "c:setup"]);
 
     assert!(root_provider.dispose());
-    assert_eq!(logged(&log)[3..], ["a1:dispose", "b:dispose", "c:dispose"]);
+    assert_eq!(logged(&log)[3..], ["c:dispose", "b:dispose", "a1:dispose"]);
     assert_eq!(root_provider.state(), FiberState::Disposed);
     assert_eq!(middle.state(), FiberState::Pending);
     assert_eq!(consumer.state(), FiberState::Pending);
@@ -130,8 +134,8 @@ fn multi_level_dependency_chain_unwinds_consumers_first() {
     assert_eq!(
         *saw.lock().unwrap(),
         [
-            "a_visible_to_b_disposer=false", // B's disposer: "a" already withdrawn
-            "after_cascade c_state=Pending c_dispose_logged=true", // C fully halted first
+            "a_visible_to_b_disposer=true", // B keeps reading the binding it committed to
+            "after_cascade c_state=Pending c_dispose_logged=true a_dispose_logged=false",
         ],
         "{:?}",
         *saw.lock().unwrap()

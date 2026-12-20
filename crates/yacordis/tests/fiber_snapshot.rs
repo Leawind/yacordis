@@ -67,6 +67,46 @@ impl Component for WithSchema {
 }
 
 #[test]
+fn snapshot_missing_tracks_partial_withdrawal_in_declaration_order() {
+    let ctx = Context::new();
+    let provider_b = ctx
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.provide("b", Arc::new(1u32))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install provider b");
+    let provider_a = ctx
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.provide("a", Arc::new(2u32))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install provider a");
+    let consumer = ctx
+        .inject(Inject::required(&["b", "a", "b"]), |_: &Context| Ok(()))
+        .expect("install consumer");
+    assert_eq!(consumer.state(), FiberState::Active);
+    assert!(consumer.snapshot().missing.is_empty());
+
+    assert!(provider_a.dispose());
+    let snap = consumer.snapshot();
+    assert_eq!(snap.state, FiberState::Pending);
+    assert_eq!(snap.missing, ["a"]);
+    assert!(snap.is_settled());
+
+    assert!(provider_b.dispose());
+    let snap = consumer.snapshot();
+    assert_eq!(snap.state, FiberState::Pending);
+    assert_eq!(snap.missing, ["b", "a"]);
+    assert!(snap.is_settled());
+}
+
+#[test]
 fn snapshot_reports_missing_required_services_and_failure_reason() {
     let ctx = Context::new();
     let consumer = ctx

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::context::Core;
-use crate::fiber::{Fiber, FiberState};
+use crate::fiber::Fiber;
 
 /// Groups of installed fibers that mutually wait for each other's
 /// declared provides. Each group is a list of `name#id` labels (sorted);
@@ -66,7 +66,7 @@ fn cycle_groups(core: &Arc<Core>) -> (Vec<Arc<Fiber>>, Vec<Vec<usize>>) {
             let satisfied = core
                 .store_impl(&name, &label)
                 .and_then(|impl_| impl_.owner.upgrade())
-                .map(|owner| owner.state() == FiberState::Active)
+                .map(|owner| owner.is_ready())
                 .unwrap_or(false);
             if satisfied {
                 continue;

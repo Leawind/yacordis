@@ -34,11 +34,15 @@ pub(crate) fn provide(
     let label = ctx.isolate_label(&name);
     check_service_value(core, &name, &label, &value)?;
     let impl_ = Arc::new(ServiceImpl {
+        uid: crate::fiber::next_service_uid(),
         name: name.clone(),
         value: Mutex::new(value),
         owner: Arc::downgrade(fiber),
+        owner_id: fiber.id,
         owner_name: fiber.name.clone(),
         label: label.clone(),
+        dependents: Mutex::new(std::collections::HashSet::new()),
+        dependents_signal: std::sync::Condvar::new(),
     });
     let key = ServiceKey {
         name: name.clone(),
@@ -56,7 +60,7 @@ pub(crate) fn provide(
         store.insert(key, impl_.clone());
     }
 
-    fiber.note_provided(&name, label.clone());
+    fiber.note_provided(&name, label.clone(), impl_.clone());
 
     let handle = EffectHandle::new(format!("ctx.provide({name})"), fiber);
     let disposer: crate::effect::Disposer = {
@@ -80,13 +84,41 @@ pub(crate) fn provide(
     Ok(())
 }
 
+/// Remove the given provisions of one fiber from the store and return the
+/// service keys that actually changed. Used when a provider starts unloading,
+/// before its dependent cleanup runs.
+pub(crate) fn withdraw_provisions(
+    core: &Arc<Core>,
+    provisions: &[Arc<ServiceImpl>],
+) -> Vec<(String, IsolateLabel)> {
+    let mut touched = Vec::new();
+    let mut store = core.store.lock().unwrap();
+    for impl_ in provisions {
+        let key = ServiceKey {
+            name: impl_.name.clone(),
+            label: impl_.label.clone(),
+        };
+        // Only remove if this exact registration is still current: a
+        // re-provide after a reload owns the slot now.
+        if store
+            .get(&key)
+            .map(|current| Arc::ptr_eq(current, impl_))
+            .unwrap_or(false)
+        {
+            store.remove(&key);
+            touched.push((impl_.name.clone(), impl_.label.clone()));
+        }
+    }
+    touched
+}
+
 fn withdraw(core: &Arc<Core>, fiber: &Weak<Fiber>, impl_: &Arc<ServiceImpl>) {
     // A withdrawn provider whose fiber is already gone has nothing left
     // to withdraw: its store entry and notification both die with it.
-    if fiber.upgrade().is_none() {
+    let Some(owner) = fiber.upgrade() else {
         return;
-    }
-    {
+    };
+    let removed = {
         let mut store = core.store.lock().unwrap();
         let key = ServiceKey {
             name: impl_.name.clone(),
@@ -94,17 +126,22 @@ fn withdraw(core: &Arc<Core>, fiber: &Weak<Fiber>, impl_: &Arc<ServiceImpl>) {
         };
         // Only remove if this exact registration is still current: a
         // re-provide after a reload owns the slot now.
-        let stale = match store.get(&key) {
-            Some(current) => Arc::ptr_eq(current, impl_),
-            None => false,
-        };
-        if stale {
+        if store
+            .get(&key)
+            .map(|current| Arc::ptr_eq(current, impl_))
+            .unwrap_or(false)
+        {
             store.remove(&key);
+            true
         } else {
-            return;
+            false
         }
+    };
+    if removed {
+        notify(core, &[(impl_.name.clone(), impl_.label.clone())]);
     }
-    notify(core, &[(impl_.name.clone(), impl_.label.clone())]);
+    impl_.wait_for_dependents(&crate::fiber::active_fiber_lifecycles());
+    owner.note_withdrawn(impl_);
 }
 
 /// Replace the value of a service owned by the current fiber.
@@ -138,20 +175,43 @@ pub(crate) fn set(
     Ok(())
 }
 
-/// Resolve a service: one rule — present in the store under the
-/// context's isolation label, and its provider is active **or** is the
-/// requesting fiber itself (its own mid-body provides).
-pub(crate) fn resolve(core: &Arc<Core>, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> {
-    let label = ctx.isolate_label(name);
-    let impl_ = core.store_impl(name, &label)?;
-    let owner = impl_.owner.upgrade()?;
-    if owner.state() != FiberState::Active {
-        // Visible only to the providing fiber's own body.
-        if ctx.current_fiber().map(|f| f.id) != Some(owner.id) {
-            return None;
+fn resolve_declared(ctx: &Context, name: &str, label: &IsolateLabel) -> Option<Arc<ServiceImpl>> {
+    let own = ctx.fiber.upgrade()?;
+    if let Some(impl_) = own.resolve_own_impl(name, label) {
+        return Some(impl_);
+    }
+    let mut current = own.parent.as_ref().and_then(std::sync::Weak::upgrade);
+    let mut hops = 0;
+    while let Some(fiber) = current {
+        if let Some(impl_) = fiber.resolve_committed_impl(name, label) {
+            return Some(impl_);
+        }
+        current = fiber.parent.as_ref().and_then(std::sync::Weak::upgrade);
+        hops += 1;
+        if hops > 4096 {
+            break;
         }
     }
-    Some(impl_)
+    None
+}
+
+/// Resolve a service: declared/provided bindings retained by the requesting
+/// fiber chain win (so an unloading execution still reads its old declared
+/// dependencies); otherwise the store entry under the context's isolation
+/// label must belong to a ready provider or to the requesting fiber itself.
+pub(crate) fn resolve(core: &Arc<Core>, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> {
+    let label = ctx.isolate_label(name);
+    if let Some(impl_) = resolve_declared(ctx, name, &label) {
+        return Some(impl_);
+    }
+    let impl_ = core.store_impl(name, &label)?;
+    let owner = impl_.owner.upgrade()?;
+    let self_id = ctx.current_fiber().map(|fiber| fiber.id);
+    if self_id == Some(owner.id) || owner.is_ready() {
+        Some(impl_)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn resolve_value(
@@ -340,7 +400,7 @@ pub(crate) fn notify(core: &Arc<Core>, touched: &[(String, IsolateLabel)]) {
     targets.dedup_by(|a, b| a.id == b.id);
     let mut ops = Vec::new();
     for fiber in targets {
-        if fiber.check_impls(core, &names) {
+        if fiber.stage_services(core, &names) {
             ops.extend(fiber.refresh_ops());
         }
     }

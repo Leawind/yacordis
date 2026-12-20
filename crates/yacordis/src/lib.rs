@@ -136,6 +136,7 @@
 
 mod component;
 mod context;
+mod deps;
 mod diagnose;
 mod effect;
 mod error;
