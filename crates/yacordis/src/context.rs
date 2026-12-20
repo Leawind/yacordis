@@ -775,6 +775,27 @@ impl FiberHandle {
         }
     }
 
+    /// Cancellation token for the current execution of this fiber,
+    /// cancelled as soon as the fiber starts unloading (or fails and rolls
+    /// back). Returns an already-cancelled token when the fiber is not
+    /// live.
+    pub fn signal(&self) -> crate::work::CancellationToken {
+        let Some(fiber) = self.upgrade() else {
+            return crate::work::CancellationToken::cancelled();
+        };
+        let mut inner = fiber.inner.lock().unwrap();
+        let live = !inner.disposed
+            && !inner.unloading
+            && (inner.state == FiberState::Active || inner.loading);
+        if !live {
+            return crate::work::CancellationToken::cancelled();
+        }
+        inner
+            .signal
+            .get_or_insert_with(crate::work::CancellationToken::new)
+            .clone()
+    }
+
     /// Whether the fiber is currently active.
     pub fn is_active(&self) -> bool {
         self.state() == FiberState::Active

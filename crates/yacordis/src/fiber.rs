@@ -20,6 +20,7 @@ use crate::context::{Context, Core};
 use crate::effect::{EffectHandle, ScopeGuard, run_component_apply};
 use crate::error::{ComponentError, CordisError};
 use crate::events;
+use crate::work::CancellationToken;
 
 /// Lifecycle state of a fiber.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +151,9 @@ pub(crate) struct FiberInner {
     /// In-flight framework work units (`run_blocking`/`spawn_future`);
     /// cancelled and joined before effects are rolled back.
     pub works: Vec<Arc<crate::work::WorkUnit>>,
+    /// Cancellation token for the current execution (loading or active);
+    /// replaced on every load and cancelled when unloading starts.
+    pub signal: Option<CancellationToken>,
     pub loading: bool,
     pub unloading: bool,
     pub disposed: bool,
@@ -218,6 +222,11 @@ struct ScheduleState {
 struct GateStatus {
     owner: Option<ThreadId>,
     depth: usize,
+    /// Set while the owner is waiting for in-flight work callbacks during
+    /// a drain. Only work-completion threads may enter the gate in this
+    /// state, so a callback touching the lifecycle cannot deadlock
+    /// against the unload waiting for it.
+    draining: bool,
 }
 
 struct LifecycleGate {
@@ -235,17 +244,72 @@ impl LifecycleGate {
 
     fn enter(&self) -> LifecycleGuard<'_> {
         let me = std::thread::current().id();
+        let callback = crate::work::in_completion_callback();
         let mut status = self.status.lock().unwrap();
-        while let Some(owner) = status.owner {
-            if owner == me {
-                status.depth += 1;
-                return LifecycleGuard { gate: self };
+        loop {
+            match status.owner {
+                Some(owner) if owner == me => {
+                    status.depth += 1;
+                    return LifecycleGuard { gate: self };
+                }
+                Some(_) => {
+                    status = self.signal.wait(status).unwrap();
+                }
+                None => {
+                    if !status.draining || callback {
+                        status.owner = Some(me);
+                        status.depth = 1;
+                        return LifecycleGuard { gate: self };
+                    }
+                    status = self.signal.wait(status).unwrap();
+                }
             }
-            status = self.signal.wait(status).unwrap();
         }
-        status.owner = Some(me);
-        status.depth = 1;
-        LifecycleGuard { gate: self }
+    }
+
+    fn yield_for_drain(&self) -> DrainGuard<'_> {
+        let me = std::thread::current().id();
+        let mut status = self.status.lock().unwrap();
+        // A drain can be reached again from a completion callback that
+        // already runs inside a yielded gate. Never yield twice: the outer
+        // drain owns the saved ownership and must restore it.
+        if status.draining || status.owner != Some(me) {
+            debug_assert!(!status.draining, "nested drain yield on one gate");
+            debug_assert_eq!(status.owner, Some(me));
+            return DrainGuard {
+                gate: self,
+                saved: None,
+            };
+        }
+        let depth = std::mem::replace(&mut status.depth, 0);
+        status.owner = None;
+        status.draining = true;
+        self.signal.notify_all();
+        DrainGuard {
+            gate: self,
+            saved: Some((me, depth)),
+        }
+    }
+}
+
+struct DrainGuard<'a> {
+    gate: &'a LifecycleGate,
+    saved: Option<(ThreadId, usize)>,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        let Some((owner, depth)) = self.saved else {
+            return;
+        };
+        let mut status = self.gate.status.lock().unwrap();
+        while status.owner.is_some() {
+            status = self.gate.signal.wait(status).unwrap();
+        }
+        status.owner = Some(owner);
+        status.depth = depth;
+        status.draining = false;
+        self.gate.signal.notify_all();
     }
 }
 
@@ -329,6 +393,7 @@ fn fresh_inner(
         disposal: None,
         provided: Vec::new(),
         works: Vec::new(),
+        signal: matches!(state, FiberState::Active).then(CancellationToken::new),
         loading: false,
         unloading: false,
         disposed: false,
@@ -647,7 +712,7 @@ impl Fiber {
         self.revalidate(core);
         let (component, config) = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.disposed || inner.error.is_some() || inner.epoch.is_none() {
+            if inner.disposed || inner.unloading || inner.error.is_some() || inner.epoch.is_none() {
                 return;
             }
             inner.provided.clear();
@@ -661,7 +726,7 @@ impl Fiber {
             Some(schema) => match schema.resolve(&config) {
                 Ok(resolved) => {
                     let mut inner = self.inner.lock().unwrap();
-                    if inner.disposed {
+                    if inner.disposed || inner.unloading {
                         return;
                     }
                     inner.config = resolved.clone();
@@ -695,8 +760,12 @@ impl Fiber {
         lifecycle_trace::trace("reload-enter", self);
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.disposed {
+            if inner.disposed || inner.unloading {
                 return;
+            }
+            let token = CancellationToken::new();
+            if let Some(previous) = inner.signal.replace(token) {
+                previous.cancel();
             }
             inner.loading = true;
         }
@@ -705,7 +774,18 @@ impl Fiber {
         let (batch, result) = ScopeGuard::collect(&self.strong(), || {
             run_component_apply(&component, &ctx, &config)
         });
-        self.inner.lock().unwrap().loading = false;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.loading = false;
+            if result.is_err() {
+                // Failure rollback drains work next: cancel the execution
+                // signal and reject concurrent lifecycle entries first.
+                inner.unloading = true;
+                if let Some(signal) = inner.signal.take() {
+                    signal.cancel();
+                }
+            }
+        }
 
         match result {
             Ok(()) => {
@@ -732,7 +812,9 @@ impl Fiber {
                 // Work units the body started are drained first, so their
                 // completion callbacks observe a live fiber and rollback
                 // runs without concurrent component code.
+                let _yield = self.lifecycle.yield_for_drain();
                 crate::work::drain_fiber_works(self);
+                drop(_yield);
                 batch.dispose();
                 crate::registry::report_error(
                     core,
@@ -742,6 +824,7 @@ impl Fiber {
                 let old_state = {
                     let mut inner = self.inner.lock().unwrap();
                     inner.epoch = None;
+                    inner.unloading = false;
                     if inner.disposed {
                         None
                     } else {
@@ -781,11 +864,16 @@ impl Fiber {
                 return;
             }
             inner.unloading = true;
+            if let Some(signal) = inner.signal.take() {
+                signal.cancel();
+            }
             std::mem::take(&mut inner.batches)
         };
         // Drain-before-rollback (I1, single scheduling domain): no component code may run
         // concurrently with the disposers below.
+        let _yield = self.lifecycle.yield_for_drain();
         crate::work::drain_fiber_works(self);
+        drop(_yield);
         lifecycle_trace::trace("unload-enter", self);
         // Global reverse-registration order: batches are appended over
         // time (body runs first, then out-of-scope registrations from
@@ -856,7 +944,7 @@ impl Fiber {
         let _lifecycle = self.lifecycle.enter();
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.disposed {
+            if inner.disposed || inner.unloading {
                 return Err(CordisError::InactiveContext {
                     action: "restart a fiber",
                     fiber: Some(self.name.clone()),
@@ -882,7 +970,7 @@ impl Fiber {
         let _lifecycle = self.lifecycle.enter();
         {
             let inner = self.inner.lock().unwrap();
-            if inner.disposed {
+            if inner.disposed || inner.unloading {
                 return Err(CordisError::InactiveContext {
                     action: "update a fiber",
                     fiber: Some(self.name.clone()),
@@ -917,7 +1005,7 @@ impl Fiber {
         };
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.disposed {
+            if inner.disposed || inner.unloading {
                 return Err(CordisError::InactiveContext {
                     action: "update a fiber",
                     fiber: Some(self.name.clone()),
@@ -944,7 +1032,7 @@ impl Fiber {
         let _lifecycle = self.lifecycle.enter();
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.disposed {
+            if inner.disposed || inner.unloading {
                 return Err(CordisError::InactiveContext {
                     action: "replace a disposed fiber",
                     fiber: Some(self.name.clone()),
