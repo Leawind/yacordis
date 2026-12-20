@@ -101,8 +101,10 @@ impl HandleTable {
     ///
     /// This relies on fiber ids being process-global (`Core::next_fiber_id`):
     /// with per-runtime counters, a dispose in one runtime would collect
-    /// another runtime's live context handles. A context whose fiber is gone
-    /// reports `u64::MAX`, so that key collects the dead ones.
+    /// another runtime's live context handles. Contexts keep the id of the
+    /// fiber they were derived from after that fiber is gone, so the audit
+    /// still matches dead contexts; `sweep_dead_contexts` uses the weak
+    /// liveness check to collect them at the next sweep point.
     ///
     /// The blob table keeps its own audit, which callers run with the id the
     /// entries recorded.

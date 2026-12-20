@@ -283,10 +283,9 @@ unsafe extern "C" fn v_component(
 unsafe extern "C" fn v_fiber_dispose(handle: u64) -> i32 {
     match handles().take_lifecycle(handle) {
         Some(crate::handles::LifecycleHandle::Fiber(fiber)) => {
-            // Both audits need the id, and a disposed fiber no longer names
-            // itself: read it first. The handle table keys contexts of dead
-            // fibers under `u64::MAX`; the blob table matches the id its
-            // entries recorded.
+            // Both audits need the id. A disposed fiber's handle still
+            // retains its install-time id, and contexts/blobs are attributed
+            // to that same id after the fiber object is gone.
             let fiber_id = fiber.id();
             // false = already disposed, still a success for the caller.
             let disposed_now = !fiber.dispose();

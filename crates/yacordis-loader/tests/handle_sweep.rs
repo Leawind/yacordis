@@ -43,8 +43,8 @@ fn dispose_and_unload_leave_no_stale_context_handles() {
     ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
         .expect("provide");
 
-    // Dead-fiber handles surface under the u64::MAX audit key; the table
-    // starts out clean.
+    // The table starts out clean; dead contexts retain the id of the fiber
+    // they belonged to instead of collapsing to an unknown key.
     assert_eq!(
         yacordis_loader::audit_fiber_handles(u64::MAX),
         0,
@@ -55,26 +55,42 @@ fn dispose_and_unload_leave_no_stale_context_handles() {
         .install(&ctx, json!({ "greeting": "hi" }))
         .expect("install");
     assert!(handle.is_active());
+    let first_id = handle.id().expect("fiber id stays available");
     assert_eq!(
         yacordis_loader::audit_fiber_handles(u64::MAX),
         0,
         "the installed fiber's context handle is alive, not residue"
     );
 
-    // Host-side disposal: the fiber's handle is stale from here on, but
-    // nothing swept it yet (the audit hook only covers component-initiated
-    // disposal).
+    // Host-side disposal leaves the stale context in the table; it is
+    // still attributed to the fiber's retained id, so a dispose-time audit
+    // can collect it without the fiber object being alive.
     handle.dispose();
+    assert_eq!(handle.id(), Some(first_id), "id survives disposal");
     assert_eq!(
-        yacordis_loader::audit_fiber_handles(u64::MAX),
+        yacordis_loader::audit_fiber_handles(first_id),
         1,
-        "the dead fiber's context handle is still in the table before the sweep point"
+        "the dead fiber's context handle is matched by its retained id"
+    );
+    assert_eq!(
+        yacordis_loader::audit_fiber_handles(first_id),
+        0,
+        "the audit collected the stale handle"
     );
 
-    // Unloading is the lifecycle's final step and sweeps the residue.
+    // A second fiber is disposed without an explicit audit; unloading is
+    // the lifecycle's final step and sweeps dead contexts through the weak
+    // liveness check, not through a strong reference to the fiber.
+    let second = component
+        .install(&ctx, json!({ "greeting": "bye" }))
+        .expect("install again");
+    let second_id = second.id().expect("fiber id stays available");
+    assert!(second.is_active());
+    second.dispose();
+    assert_eq!(second.id(), Some(second_id), "id survives disposal");
     component.unload().expect("unload");
     assert_eq!(
-        yacordis_loader::audit_fiber_handles(u64::MAX),
+        yacordis_loader::audit_fiber_handles(second_id),
         0,
         "unload swept the stale handle: no residue pins the runtime"
     );

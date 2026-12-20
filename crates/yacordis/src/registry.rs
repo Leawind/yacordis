@@ -259,6 +259,7 @@ pub(crate) fn report_error(core: &Arc<Core>, fiber: &Arc<Fiber>, message: impl I
     let ctx = fiber.ctx();
     let handle = FiberHandle {
         fiber: Arc::downgrade(fiber),
+        id: fiber.id,
     };
     for (live, listener) in listeners {
         if !live.load(Ordering::Acquire) {

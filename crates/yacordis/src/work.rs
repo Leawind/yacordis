@@ -40,7 +40,7 @@ use serde_json::Value;
 use crate::context::{Context, Core, IsolateMap};
 use crate::effect::{EffectHandle, attach_effect};
 use crate::error::{ComponentError, CordisError};
-use crate::fiber::{Fiber, FiberState};
+use crate::fiber::Fiber;
 
 /// A work-completion callback: invoked by the framework with the
 /// outcome once the unit finished (or was cancelled).
@@ -172,6 +172,9 @@ thread_local! {
     /// Id of the work unit whose completion callback is executing on this
     /// thread, if any.
     static WORK_CURRENT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Fiber owning the work unit whose completion callback is executing
+    /// on this thread, if any.
+    static WORK_CURRENT_FIBER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether this thread is running a work-completion callback. A drain
@@ -181,18 +184,28 @@ pub(crate) fn in_completion_callback() -> bool {
     WORK_CURRENT.with(|c| c.get().is_some())
 }
 
-struct WorkCurrentGuard(Option<u64>);
+/// Whether this thread is running a completion callback for `fiber_id`.
+/// Its own drain may be waiting for this callback, so `settle` must not
+/// wait for that drain to finish.
+pub(crate) fn in_completion_callback_of(fiber_id: u64) -> bool {
+    WORK_CURRENT.with(|c| c.get().is_some())
+        && WORK_CURRENT_FIBER.with(|c| c.get() == Some(fiber_id))
+}
+
+struct WorkCurrentGuard(Option<u64>, Option<u64>);
 
 impl WorkCurrentGuard {
-    fn enter(id: u64) -> Self {
-        let previous = WORK_CURRENT.with(|c| c.replace(Some(id)));
-        Self(previous)
+    fn enter(id: u64, fiber_id: u64) -> Self {
+        let previous_unit = WORK_CURRENT.with(|c| c.replace(Some(id)));
+        let previous_fiber = WORK_CURRENT_FIBER.with(|c| c.replace(Some(fiber_id)));
+        Self(previous_unit, previous_fiber)
     }
 }
 
 impl Drop for WorkCurrentGuard {
     fn drop(&mut self) {
         WORK_CURRENT.with(|c| c.set(self.0));
+        WORK_CURRENT_FIBER.with(|c| c.set(self.1));
     }
 }
 
@@ -216,9 +229,10 @@ fn deliver(unit: &Arc<WorkUnit>, outcome: WorkOutcome) {
             let ctx = Context {
                 core: unit.core.clone(),
                 fiber: unit.fiber.clone(),
+                fiber_id: fiber.id,
                 isolate: unit.isolate.clone(),
             };
-            let _current = WorkCurrentGuard::enter(unit.id);
+            let _current = WorkCurrentGuard::enter(unit.id, fiber.id);
             let result = catch_unwind(AssertUnwindSafe(|| callback(&ctx, outcome)));
             if let Err(payload) = result {
                 let message = crate::effect::panic_message(&payload);
@@ -382,10 +396,7 @@ impl Context {
         action: &'static str,
     ) -> Result<(), CordisError> {
         let mut inner = fiber.inner.lock().unwrap();
-        let live = !inner.disposed
-            && !inner.unloading
-            && (inner.state == FiberState::Active || inner.loading);
-        if !live {
+        if !inner.is_live() {
             return Err(CordisError::InactiveContext {
                 action,
                 fiber: Some(fiber.name.clone()),
@@ -615,7 +626,7 @@ fn executor_loop(exec: Weak<ExecInner>) {
         // a dropped runtime is noticed even without a final wake. The
         // state guard releases at iteration end, and the strong handle
         // with it — a retired runtime is observed on the next upgrade.
-        let mut g = exec.ready.lock().unwrap();
+        let g = exec.ready.lock().unwrap();
         if g.queue.is_empty()
             && !g
                 .inflight
@@ -626,7 +637,7 @@ fn executor_loop(exec: Weak<ExecInner>) {
                 .signal
                 .wait_timeout(g, Duration::from_millis(500))
                 .unwrap();
-            g = waited;
+            drop(waited);
         }
     }
 }

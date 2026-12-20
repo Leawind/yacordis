@@ -151,7 +151,7 @@ pub use context::{Context, FiberHandle};
 pub use effect::{Disposer, EffectHandle, EffectOutcome};
 pub use error::{ComponentError, ComponentResult, CordisError};
 pub use events::{Event, EventEmitter};
-pub use fiber::FiberState;
+pub use fiber::{FiberSnapshot, FiberState, FiberTransition};
 pub use schema::{Diagnostic, Schema, SchemaBuilder};
 pub use serde_json;
 pub use work::{CancellationToken, WorkHandle, WorkOutcome};
@@ -227,7 +227,7 @@ pub mod prelude {
     pub use crate::error::{ComponentError, ComponentResult, CordisError};
     pub use crate::events::{Event, EventEmitter};
     pub use crate::executing_lifecycle_op;
-    pub use crate::fiber::FiberState;
+    pub use crate::fiber::{FiberSnapshot, FiberState, FiberTransition};
     pub use crate::quiesce;
     pub use crate::schema::{Diagnostic, Schema, SchemaBuilder};
     pub use crate::serde_json;

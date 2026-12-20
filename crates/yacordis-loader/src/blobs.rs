@@ -102,8 +102,8 @@ struct Entry {
     data: Arc<BlobData>,
     /// The fiber whose disposal reclaims the reference if nothing else does.
     owner: Context,
-    /// The owner's fiber id at insert time, kept because a `Context` no
-    /// longer names it once the fiber object is gone.
+    /// The owner's fiber id at insert time; it stays usable for audits
+    /// after the fiber object is gone.
     owner_id: Option<u64>,
     /// The reference left a callback in a returned value and no reader owns
     /// it yet.
@@ -417,7 +417,7 @@ impl BlobTable {
     /// end of the next callback installs the effect again — or reclaims
     /// what a fiber that is already gone left behind.
     pub(crate) fn watch(&self, ctx: &Context) {
-        if ctx.is_root() {
+        if ctx.is_root() || !ctx.fiber_alive() {
             return;
         }
         let Some(fiber_id) = ctx.fiber().id() else {

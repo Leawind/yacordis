@@ -558,6 +558,7 @@ pub(crate) fn middleware(
 pub struct EventEmitter {
     core: Weak<Core>,
     fiber: Weak<Fiber>,
+    fiber_id: u64,
     isolate: Arc<crate::context::IsolateMap>,
     bus: Arc<EventBus>,
     label: Arc<str>,
@@ -574,6 +575,7 @@ impl EventEmitter {
         Self {
             core: Arc::downgrade(&ctx.core),
             fiber: ctx.fiber.clone(),
+            fiber_id: ctx.fiber_id,
             isolate: ctx.isolate.clone(),
             bus: EventBus::new(),
             label: Arc::from(label.into().as_str()),
@@ -584,6 +586,7 @@ impl EventEmitter {
         Self {
             core: Arc::downgrade(&ctx.core),
             fiber: ctx.fiber.clone(),
+            fiber_id: ctx.fiber_id,
             isolate: ctx.isolate.clone(),
             bus,
             label: Arc::from(label),
@@ -605,6 +608,7 @@ impl EventEmitter {
         Some(Self {
             core: Arc::downgrade(&ctx.core),
             fiber: ctx.fiber.clone(),
+            fiber_id: ctx.fiber_id,
             isolate: ctx.isolate.clone(),
             bus: self.bus.clone(),
             label: self.label.clone(),
@@ -615,6 +619,7 @@ impl EventEmitter {
         Some(Context {
             core: self.core.upgrade()?,
             fiber: self.fiber.clone(),
+            fiber_id: self.fiber_id,
             isolate: self.isolate.clone(),
         })
     }
@@ -770,6 +775,7 @@ fn root_ctx(core: &Arc<Core>) -> Context {
     Context {
         core: core.clone(),
         fiber: core.root_weak(),
+        fiber_id: core.root.id(),
         isolate: Arc::new(crate::context::IsolateMap::default()),
     }
 }

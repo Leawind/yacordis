@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -18,7 +19,7 @@ use crate::component::{Component, Inject, InjectClosure};
 use crate::effect::{EffectHandle, attach_effect};
 use crate::error::{ComponentError, ComponentResult, CordisError};
 use crate::events;
-use crate::fiber::{Fiber, FiberState, ServiceImpl, disposal_disposer};
+use crate::fiber::{Fiber, FiberSnapshot, FiberState, ServiceImpl, disposal_disposer};
 use crate::registry::{Registry, component_key};
 
 /// Identity of one isolation group for a service name. Labels compare by
@@ -162,6 +163,10 @@ impl Core {
 pub struct Context {
     pub(crate) core: Arc<Core>,
     pub(crate) fiber: Weak<Fiber>,
+    /// Fiber id cached alongside the weak reference: handles derived from
+    /// this context keep their identity after the fiber is disposed and
+    /// collected, without keeping the fiber alive.
+    pub(crate) fiber_id: u64,
     pub(crate) isolate: Arc<IsolateMap>,
 }
 
@@ -169,8 +174,11 @@ impl Context {
     /// Create a fresh runtime with an active root context.
     pub fn new() -> Context {
         let core = Core::new();
+        let fiber = Arc::downgrade(&core.root);
+        let fiber_id = core.root.id();
         Context {
-            fiber: Arc::downgrade(&core.root),
+            fiber,
+            fiber_id,
             core,
             isolate: Arc::new(IsolateMap::default()),
         }
@@ -181,6 +189,7 @@ impl Context {
         Context {
             core: self.core.clone(),
             fiber: Arc::downgrade(&self.core.root),
+            fiber_id: self.core.root.id(),
             isolate: Arc::new(IsolateMap::default()),
         }
     }
@@ -195,6 +204,7 @@ impl Context {
         Context {
             core: self.core.clone(),
             fiber: self.fiber.clone(),
+            fiber_id: self.fiber_id,
             isolate: Arc::new(self.isolate.isolated(name.as_ref())),
         }
     }
@@ -212,13 +222,14 @@ impl Context {
 
     /// Whether this context is the root context.
     pub fn is_root(&self) -> bool {
-        self.current_fiber().map(|f| f.id) == Some(0)
+        self.fiber_id == 0
     }
 
     /// A handle to the fiber this context belongs to.
     pub fn fiber(&self) -> FiberHandle {
         FiberHandle {
             fiber: self.fiber.clone(),
+            id: self.fiber_id,
         }
     }
 
@@ -226,21 +237,21 @@ impl Context {
         self.fiber.upgrade()
     }
 
-    /// The current fiber, requiring it to be running (active or executing
-    /// its body) and not going away.
+    /// The current fiber, requiring it to be live: active or executing its
+    /// body, not unloading, and not already subject to disposal. A load
+    /// whose disposal started still accepts registrations for the current
+    /// round so they are cleaned up by its teardown.
     pub(crate) fn active_fiber(&self, action: &'static str) -> Result<Arc<Fiber>, CordisError> {
         match self.fiber.upgrade() {
             Some(fiber) => {
-                let inner = fiber.inner.lock().unwrap();
-                let running = inner.state == FiberState::Active || inner.loading;
-                if inner.disposed || inner.unloading || !running {
-                    return Err(CordisError::InactiveContext {
+                if fiber.is_live() {
+                    Ok(fiber)
+                } else {
+                    Err(CordisError::InactiveContext {
                         action,
                         fiber: Some(fiber.name.clone()),
-                    });
+                    })
                 }
-                drop(inner);
-                Ok(fiber)
             }
             None => Err(CordisError::InactiveContext {
                 action,
@@ -317,6 +328,7 @@ impl Context {
         fiber.run_install_effect(&self.core);
         Ok(FiberHandle {
             fiber: Arc::downgrade(&fiber),
+            id: fiber.id,
         })
     }
 
@@ -360,6 +372,7 @@ impl Context {
             }
             handles.push(FiberHandle {
                 fiber: Arc::downgrade(&fiber),
+                id: fiber.id,
             });
         }
         match first_error {
@@ -793,6 +806,9 @@ pub struct ServiceSummary {
 #[derive(Clone)]
 pub struct FiberHandle {
     pub(crate) fiber: Weak<Fiber>,
+    /// Id assigned at install time, retained without upgrading the weak
+    /// reference even after the fiber is disposed and collected.
+    pub(crate) id: u64,
 }
 
 impl FiberHandle {
@@ -807,9 +823,10 @@ impl FiberHandle {
         })
     }
 
-    /// The fiber id, or `None` when the fiber is gone.
+    /// The fiber id, preserved across disposal and after the fiber object
+    /// is collected. The `Option` signature is retained for callers.
     pub fn id(&self) -> Option<u64> {
-        self.upgrade().map(|f| f.id)
+        Some(self.id)
     }
 
     /// The component name, or `None` when the fiber is gone.
@@ -834,10 +851,7 @@ impl FiberHandle {
             return crate::work::CancellationToken::cancelled();
         };
         let mut inner = fiber.inner.lock().unwrap();
-        let live = !inner.disposed
-            && !inner.unloading
-            && (inner.state == FiberState::Active || inner.loading);
-        if !live {
+        if !inner.is_live() {
             return crate::work::CancellationToken::cancelled();
         }
         inner
@@ -851,19 +865,64 @@ impl FiberHandle {
         self.state() == FiberState::Active
     }
 
+    /// Snapshot of the fiber's lifecycle, including missing required
+    /// services while pending, the failure reason while failed, and any
+    /// load or teardown phase in flight.
+    pub fn snapshot(&self) -> FiberSnapshot {
+        match self.upgrade() {
+            Some(fiber) => fiber.snapshot(),
+            None => FiberSnapshot::disposed(),
+        }
+    }
+
+    /// Wait until this fiber's in-flight load, unload or disposal finishes,
+    /// or `timeout` elapses, then return its snapshot. A pending fiber
+    /// waiting for services is settled; a disposal whose teardown has not
+    /// finished is not. Called on the fiber's own lifecycle thread, it
+    /// returns the current snapshot without waiting for itself.
+    pub fn settle(&self, timeout: Duration) -> FiberSnapshot {
+        match self.upgrade() {
+            Some(fiber) => fiber.settle(timeout),
+            None => FiberSnapshot::disposed(),
+        }
+    }
+
+    /// Whether the fiber accepts new effects and tasks: it is active, or
+    /// its component body is running (even after disposal was requested
+    /// for the current load). Pending, failed, unloading and disposed
+    /// fibers are not live.
+    pub fn is_live(&self) -> bool {
+        self.upgrade().map(|f| f.is_live()).unwrap_or(false)
+    }
+
+    /// Whether the fiber currently provides its services.
+    pub fn is_ready(&self) -> bool {
+        self.upgrade().map(|f| f.is_ready()).unwrap_or(false)
+    }
+
+    /// Whether disposal has been requested, including while it still waits
+    /// for the lifecycle gate or for teardown to finish.
+    pub fn is_disposed(&self) -> bool {
+        self.upgrade().map(|f| f.is_disposed()).unwrap_or(true)
+    }
+
     /// Block until the fiber reaches `state`, or `None` on timeout.
     /// The eventually-consistent counterpart of `state()` for use under
     /// concurrent lifecycle activity (sync counterpart of awaiting v4's
     /// fiber `inertia`).
-    pub fn wait_for(&self, state: FiberState, timeout: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
+    pub fn wait_for(&self, state: FiberState, timeout: Duration) -> bool {
+        let started = std::time::Instant::now();
+        loop {
             if self.state() == state {
                 return true;
             }
-            std::thread::sleep(std::time::Duration::from_micros(100));
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return false;
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            std::thread::sleep(remaining.min(Duration::from_micros(100)));
         }
-        self.state() == state
     }
 
     /// The failure message when the fiber is in `Failed` state.
@@ -930,8 +989,8 @@ impl FiberHandle {
 impl std::fmt::Debug for FiberHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.name() {
-            Some(name) => write!(f, "FiberHandle <{}#{}>", name, self.id().unwrap_or(0)),
-            None => write!(f, "FiberHandle <disposed>"),
+            Some(name) => write!(f, "FiberHandle <{}#{}>", name, self.id),
+            None => write!(f, "FiberHandle <disposed#{}>", self.id),
         }
     }
 }

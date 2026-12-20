@@ -110,6 +110,11 @@ fn dispose_audit_collects_stashed_context_handles() {
 
     handle.dispose();
     assert_eq!(
+        handle.id(),
+        Some(fiber_id),
+        "the id survives disposal and collection"
+    );
+    assert_eq!(
         yacordis_loader::audit_fiber_handles(fiber_id),
         0,
         "dispose must collect every context handle bound to the dead fiber"
