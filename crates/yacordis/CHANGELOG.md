@@ -4,16 +4,22 @@
 
 ### Added
 
+- Fiber snapshots and waiting: `FiberHandle::snapshot` reports state, missing required services, failure reason and in-flight `FiberTransition`; `settle(timeout)` waits for lifecycle work and returns the current snapshot on timeout, with `is_settled()` distinguishing a settled view. `is_live`, `is_ready`, `is_disposed` and fiber ids that remain stable after disposal replace liveness guesses from id presence.
+- Per-execution cancellation signals (`FiberHandle::signal`): each load gets a fresh token, cancelled when unloading or failed rollback begins, and registered framework work is drained before effects revert.
+- Host-scoped `EventEmitter` sources (`Context::events`, `component_events`, `service_events`, `fiber_events`) with independent namespaces and `EventEmitter::bind` to move listener ownership to a subscriber's fiber; legacy `internal/*` names route to the matching host source.
+- Dynamic dependency declarations through `FiberHandle::set_inject`: an active execution keeps running when every newly required dependency still resolves to the same committed binding it was already using (removed declarations and optional additions do not reload), committed bindings remain readable during cleanup, and optional dependencies are read dynamically.
 - Component errors that cannot be returned to the caller are observable through `Context::on_component_error`.
 
 ### Changed
 
+- Config schema validation runs synchronously at install, update and component replacement, even while required dependencies are pending; raw config is retained and resolved defaults are cached for execution. Rejected updates leave previous config, state and effects untouched and emit no lifecycle status change or restart; component replacement revalidates the raw config against the new schema, and restart reuses cached validation. Accepted updates run the fiber's `update` middleware, which can keep the running execution instead of restarting; `internal/update` remains a pre-validation transform.
 - The leveled logging service ships as the separate `yacordis-logger` package and subscribes to component errors; core no longer includes logging.
 
 ### Fixed
 
 - Panicking effect disposers are reported through the component error event after the remaining disposers have run.
 - A panicking log sink is isolated so the remaining sinks still receive the record.
+- A config rejection reported through component-error listeners no longer overwrites a disposal requested from the callback; reentrant or superseded updates, replacements and restarts cannot overwrite a newer config or swap out a component during unload.
 
 ## [0.2.1] - 2026-11-21
 
