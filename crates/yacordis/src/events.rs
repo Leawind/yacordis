@@ -8,16 +8,19 @@
 //! - `waterfall`: a middleware chain; each middleware may transform the
 //!   value and decide whether to delegate to `next`.
 //!
-//! Listeners are string-keyed and receive a `serde_json::Value` payload;
-//! the [`Event`] trait adds a typed, compile-checked layer on top. All
-//! dispatches snapshot the hook list and invoke user code with no locks
-//! held, which is what keeps FFI component callbacks re-entrant. Removal is
-//! honored inside an active dispatch: each snapshot copy observes a
-//! shared liveness flag, so a listener removed mid-dispatch is skipped
-//! in the same cycle (cordis TS #242).
+//! An [`EventEmitter`] owns its own event-name namespace, so hosts holding
+//! separate emitters never observe each other's listeners even when their
+//! event names coincide. Listeners are string-keyed and receive a
+//! `serde_json::Value` payload; the [`Event`] trait adds a typed,
+//! compile-checked layer on top. All dispatches snapshot the hook list and
+//! invoke user code with no locks held, which is what keeps FFI component
+//! callbacks re-entrant. Removal is honored inside an active dispatch:
+//! each snapshot copy observes a shared liveness flag, so a listener
+//! removed mid-dispatch is skipped in the same cycle (cordis TS #242).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{Value, json};
 
@@ -37,20 +40,78 @@ pub type Middleware =
 pub(crate) struct Hook {
     pub id: u64,
     /// Liveness guard shared with every snapshot copy of the listener;
-    /// flipped by [`remove_hook`] so active dispatches skip removals.
+    /// flipped by removal so active dispatches skip removals.
     pub live: Arc<AtomicBool>,
     pub listener: Listener,
     /// The isolation map of the context that registered the listener.
-    /// `internal/service` dispatches compare it against the touched
-    /// service's label, so service events stay inside their isolation
-    /// group (upstream filters them the same way).
+    /// Service-event dispatches compare it against the touched service's
+    /// label, so service events stay inside their isolation group.
     pub isolate: Arc<crate::context::IsolateMap>,
 }
 
 pub(crate) struct MiddlewareEntry {
     pub id: u64,
+    /// Liveness guard shared with snapshot copies of the middleware. A
+    /// middleware removed by an earlier link in the chain is skipped in
+    /// the same dispatch, just like a removed listener.
+    pub live: Arc<AtomicBool>,
     pub owner: Weak<Fiber>,
     pub mw: Middleware,
+}
+
+/// Storage for one host's event hooks and middleware chains. Keeping one
+/// table per host scopes same-name events to the host that owns it.
+#[derive(Default)]
+pub(crate) struct EventBus {
+    hooks: Mutex<HashMap<String, Vec<Hook>>>,
+    middlewares: Mutex<HashMap<String, Vec<MiddlewareEntry>>>,
+}
+
+impl EventBus {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn snapshot(&self, name: &str) -> Vec<Listener> {
+        let hooks = self.hooks.lock().unwrap();
+        hooks
+            .get(name)
+            .map(|list| list.iter().map(|hook| hook.listener.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn snapshot_filtered(&self, name: &str, keep: impl Fn(&Hook) -> bool) -> Vec<Listener> {
+        let hooks = self.hooks.lock().unwrap();
+        hooks
+            .get(name)
+            .map(|list| {
+                list.iter()
+                    .filter(|hook| keep(hook))
+                    .map(|hook| hook.listener.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn remove_hook(&self, name: &str, id: u64) -> bool {
+        let mut hooks = self.hooks.lock().unwrap();
+        let Some(list) = hooks.get_mut(name) else {
+            return false;
+        };
+        let before = list.len();
+        // Flip liveness before dropping the entries: listeners already cloned
+        // into an active dispatch observe the removal and skip themselves.
+        for hook in list.iter_mut().filter(|hook| hook.id == id) {
+            hook.live.store(false, Ordering::Release);
+        }
+        list.retain(|hook| hook.id != id);
+        let removed = before != list.len();
+        let now_empty = list.is_empty();
+        if now_empty {
+            hooks.remove(name);
+        }
+        removed
+    }
 }
 
 /// Upstream cordis renamed plugin to component and later moved this event
@@ -61,12 +122,22 @@ pub(crate) const INTERNAL_SERVICE: &str = "internal/service";
 pub(crate) const INTERNAL_UPDATE: &str = "internal/update";
 pub(crate) const INTERNAL_REPLACE: &str = "internal/replace";
 
-fn snapshot(core: &Arc<Core>, name: &str) -> Vec<Listener> {
-    let hooks = core.hooks.lock().unwrap();
-    hooks
-        .get(name)
-        .map(|list| list.iter().map(|hook| hook.listener.clone()).collect())
-        .unwrap_or_default()
+const HOST_FIBER: &str = "fiber";
+const HOST_STATUS: &str = "status";
+const HOST_SERVICE: &str = "service";
+const HOST_REPLACE: &str = "replace";
+const FIBER_UPDATE: &str = "update";
+
+/// Route an event name on the legacy `Context` interface to the host that
+/// owns it, adapting the deprecated `internal/*` names (#448/#478).
+pub(crate) fn route<'a>(core: &'a Arc<Core>, name: &'a str) -> (&'a Arc<EventBus>, &'a str) {
+    match name {
+        INTERNAL_FIBER => (&core.registry_events, HOST_FIBER),
+        INTERNAL_REPLACE => (&core.registry_events, HOST_REPLACE),
+        INTERNAL_STATUS => (&core.registry_events, HOST_STATUS),
+        INTERNAL_SERVICE => (&core.service_events, HOST_SERVICE),
+        _ => (&core.events, name),
+    }
 }
 
 fn call(listener: &Listener, ctx: &Context, args: &Value) -> Option<Value> {
@@ -75,19 +146,29 @@ fn call(listener: &Listener, ctx: &Context, args: &Value) -> Option<Value> {
         .flatten()
 }
 
-pub(crate) fn emit(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) {
-    for listener in snapshot(core, name) {
+fn emit_bus(bus: &Arc<EventBus>, ctx: &Context, name: &str, args: &Value) {
+    for listener in bus.snapshot(name) {
         let _ = call(&listener, ctx, args);
     }
 }
 
-pub(crate) fn bail(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) -> Option<Value> {
-    for listener in snapshot(core, name) {
+fn bail_bus(bus: &Arc<EventBus>, ctx: &Context, name: &str, args: &Value) -> Option<Value> {
+    for listener in bus.snapshot(name) {
         if let Some(value) = call(&listener, ctx, args) {
             return Some(value);
         }
     }
     None
+}
+
+pub(crate) fn emit(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) {
+    let (bus, name) = route(core, name);
+    emit_bus(bus, ctx, name, args);
+}
+
+pub(crate) fn bail(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) -> Option<Value> {
+    let (bus, name) = route(core, name);
+    bail_bus(bus, ctx, name, args)
 }
 
 pub(crate) fn waterfall(
@@ -97,32 +178,75 @@ pub(crate) fn waterfall(
     init: Value,
     fallback: Box<dyn FnOnce(Value) -> Value + '_>,
 ) -> Result<Value, CordisError> {
-    let middlewares: Vec<(Weak<Fiber>, Middleware)> = core
+    let (bus, name) = route(core, name);
+    waterfall_bus(bus, core, ctx, name, init, fallback, false)
+}
+
+fn waterfall_bus(
+    bus: &Arc<EventBus>,
+    core: &Arc<Core>,
+    ctx: &Context,
+    name: &str,
+    init: Value,
+    fallback: Box<dyn FnOnce(Value) -> Value + '_>,
+    report_returned_errors: bool,
+) -> Result<Value, CordisError> {
+    let middlewares: Vec<(Arc<AtomicBool>, Weak<Fiber>, Middleware)> = bus
         .middlewares
         .lock()
         .unwrap()
         .get(name)
         .map(|list| {
             list.iter()
-                .map(|entry| (entry.owner.clone(), entry.mw.clone()))
+                .map(|entry| (entry.live.clone(), entry.owner.clone(), entry.mw.clone()))
                 .collect()
         })
         .unwrap_or_default();
-    run_chain(core, ctx, name, &middlewares, init, fallback)
+    run_chain(
+        core,
+        ctx,
+        name,
+        &middlewares,
+        init,
+        fallback,
+        report_returned_errors,
+    )
 }
 
 fn run_chain<'a>(
     core: &'a Arc<Core>,
     ctx: &'a Context,
     name: &'a str,
-    middlewares: &'a [(Weak<Fiber>, Middleware)],
+    middlewares: &'a [(Arc<AtomicBool>, Weak<Fiber>, Middleware)],
     value: Value,
     fallback: Box<dyn FnOnce(Value) -> Value + 'a>,
+    report_returned_errors: bool,
 ) -> Result<Value, CordisError> {
-    let Some(((owner, first), rest)) = middlewares.split_first() else {
+    let Some(((live, owner, first), rest)) = middlewares.split_first() else {
         return Ok(fallback(value));
     };
-    let next: Next<'a> = Box::new(move |value| run_chain(core, ctx, name, rest, value, fallback));
+    if !live.load(Ordering::Acquire) {
+        return run_chain(
+            core,
+            ctx,
+            name,
+            rest,
+            value,
+            fallback,
+            report_returned_errors,
+        );
+    }
+    let next: Next<'a> = Box::new(move |value| {
+        run_chain(
+            core,
+            ctx,
+            name,
+            rest,
+            value,
+            fallback,
+            report_returned_errors,
+        )
+    });
     // Keep a copy of the value: a panicking middleware consumes its
     // arguments during the unwind, and the chain continuation (`next`)
     // goes down with it.
@@ -130,19 +254,47 @@ fn run_chain<'a>(
         first(ctx, value.clone(), next)
     }));
     match call_result {
-        Ok(value) => value,
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            if report_returned_errors {
+                let message = match &error {
+                    CordisError::ComponentError(err) => err.to_string(),
+                    other => other.to_string(),
+                };
+                report_middleware_failure(core, ctx, owner, name, "middleware failed", message);
+            }
+            Err(error)
+        }
         Err(payload) => {
             let message = crate::effect::panic_message(&payload);
-            let report = format!("middleware panicked: {message}; chain aborted (event: {name})");
-            if let Some(fiber) = owner.upgrade() {
-                crate::registry::report_error(core, &fiber, report);
-            } else if let Some(fiber) = ctx.fiber.upgrade() {
-                crate::registry::report_error(core, &fiber, report);
-            }
+            report_middleware_failure(
+                core,
+                ctx,
+                owner,
+                name,
+                "middleware panicked",
+                message.clone(),
+            );
             Err(CordisError::ComponentError(crate::error::ComponentError(
                 format!("middleware panicked: {message}").into(),
             )))
         }
+    }
+}
+
+fn report_middleware_failure(
+    core: &Arc<Core>,
+    ctx: &Context,
+    owner: &Weak<Fiber>,
+    name: &str,
+    prefix: &str,
+    message: String,
+) {
+    let report = format!("{prefix}: {message}; chain aborted (event: {name})");
+    if let Some(fiber) = owner.upgrade() {
+        crate::registry::report_error(core, &fiber, report);
+    } else if let Some(fiber) = ctx.fiber.upgrade() {
+        crate::registry::report_error(core, &fiber, report);
     }
 }
 
@@ -151,10 +303,11 @@ fn run_chain<'a>(
 // ---------------------------------------------------------------------
 
 fn register_hook(
-    core: &Arc<Core>,
+    bus: &Arc<EventBus>,
     fiber: &Arc<Fiber>,
     name: String,
     id: u64,
+    label: &str,
     listener: Listener,
     prepend: bool,
 ) -> EffectHandle {
@@ -165,7 +318,6 @@ fn register_hook(
     let live = Arc::new(AtomicBool::new(true));
     let live_guard = live.clone();
     let owner = Arc::downgrade(fiber);
-    let report_core = core.clone();
     let guarded: Listener = Arc::new(move |ctx, args| {
         if !live_guard.load(Ordering::Acquire) {
             return None;
@@ -175,8 +327,13 @@ fn register_hook(
             Err(payload) => {
                 let message = crate::effect::panic_message(&payload);
                 if let Some(fiber) = owner.upgrade() {
+                    // Resolve the runtime through the owner fiber instead of
+                    // capturing a strong `Core` here: the hook lives inside
+                    // the runtime's own bus, so a strong handle would form a
+                    // reference cycle.
+                    let core = fiber.ctx().core;
                     crate::registry::report_error(
-                        &report_core,
+                        &core,
                         &fiber,
                         format!("listener panicked: {message}"),
                     );
@@ -186,7 +343,7 @@ fn register_hook(
         }
     });
     {
-        let mut hooks = core.hooks.lock().unwrap();
+        let mut hooks = bus.hooks.lock().unwrap();
         let list = hooks.entry(name.clone()).or_default();
         let hook = Hook {
             id,
@@ -200,34 +357,53 @@ fn register_hook(
             list.push(hook);
         }
     }
-    let core2 = core.clone();
+    let bus2 = bus.clone();
     let name2 = name.clone();
-    let handle = EffectHandle::new(format!("ctx.on({name2})"), fiber);
+    let handle = EffectHandle::new(format!("{label}.on({name2})"), fiber);
     handle.push(Box::new(move || {
-        remove_hook(&core2, &name2, id);
+        bus2.remove_hook(&name2, id);
     }));
     attach_effect(fiber, handle.clone());
     handle
 }
 
-pub(crate) fn remove_hook(core: &Arc<Core>, name: &str, id: u64) -> bool {
-    let mut hooks = core.hooks.lock().unwrap();
-    let Some(list) = hooks.get_mut(name) else {
-        return false;
-    };
-    let before = list.len();
-    // Flip liveness before dropping the entries: listeners already cloned
-    // into an active dispatch observe the removal and skip themselves.
-    for hook in list.iter_mut().filter(|hook| hook.id == id) {
-        hook.live.store(false, Ordering::Release);
-    }
-    list.retain(|hook| hook.id != id);
-    let removed = before != list.len();
-    let now_empty = list.is_empty();
-    if now_empty {
-        hooks.remove(name);
-    }
-    removed
+fn on_bus(
+    bus: &Arc<EventBus>,
+    core: &Arc<Core>,
+    fiber: &Arc<Fiber>,
+    name: String,
+    label: &str,
+    listener: Listener,
+    prepend: bool,
+) -> EffectHandle {
+    let id = core.next_hook_id();
+    register_hook(bus, fiber, name, id, label, listener, prepend)
+}
+
+fn once_bus(
+    bus: &Arc<EventBus>,
+    core: &Arc<Core>,
+    fiber: &Arc<Fiber>,
+    name: String,
+    label: &str,
+    listener: Listener,
+) -> EffectHandle {
+    let id = core.next_hook_id();
+    let bus2 = bus.clone();
+    let name2 = name.clone();
+    // The outer liveness guard is not atomic with the hook-table removal:
+    // concurrent dispatches can both hold a live snapshot copy. The
+    // per-registration flag makes the one-shot claim atomic and wins the
+    // race exactly once.
+    let fired = Arc::new(AtomicBool::new(false));
+    let wrapped: Listener = Arc::new(move |ctx, args| {
+        if fired.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        bus2.remove_hook(&name2, id);
+        listener(ctx, args)
+    });
+    register_hook(bus, fiber, name, id, label, wrapped, false)
 }
 
 pub(crate) fn on(
@@ -237,8 +413,16 @@ pub(crate) fn on(
     listener: Listener,
     prepend: bool,
 ) -> Result<EffectHandle, CordisError> {
-    let id = core.next_hook_id();
-    Ok(register_hook(core, fiber, name, id, listener, prepend))
+    let (bus, routed) = route(core, &name);
+    Ok(on_bus(
+        bus,
+        core,
+        fiber,
+        routed.to_owned(),
+        "ctx",
+        listener,
+        prepend,
+    ))
 }
 
 pub(crate) fn once(
@@ -247,34 +431,39 @@ pub(crate) fn once(
     name: String,
     listener: Listener,
 ) -> Result<EffectHandle, CordisError> {
-    let id = core.next_hook_id();
-    let core2 = core.clone();
-    let name2 = name.clone();
-    let wrapped: Listener = Arc::new(move |ctx, args| {
-        remove_hook(&core2, &name2, id);
-        listener(ctx, args)
-    });
-    Ok(register_hook(core, fiber, name, id, wrapped, false))
+    let (bus, routed) = route(core, &name);
+    Ok(once_bus(
+        bus,
+        core,
+        fiber,
+        routed.to_owned(),
+        "ctx",
+        listener,
+    ))
 }
 
 /// Register a middleware on the waterfall chain for `name`. With
-/// `prepend` the entry is inserted at the head (upstream
-/// `DisposableList.unshift`, PR #296): prepended entries run before
-/// appended ones, most recently prepended first; appended entries keep
-/// registration order.
-pub(crate) fn middleware(
+/// `prepend` the entry is inserted at the head: prepended entries run
+/// before appended ones, most recently prepended first; appended entries
+/// keep registration order.
+fn middleware_bus(
+    bus: &Arc<EventBus>,
     core: &Arc<Core>,
     fiber: &Arc<Fiber>,
     name: String,
+    label: &str,
     mw: Middleware,
     prepend: bool,
-) -> Result<EffectHandle, CordisError> {
+) -> EffectHandle {
     let id = core.next_hook_id();
+    let live = Arc::new(AtomicBool::new(true));
+    let live_guard = live.clone();
     {
-        let mut middlewares = core.middlewares.lock().unwrap();
+        let mut middlewares = bus.middlewares.lock().unwrap();
         let list = middlewares.entry(name.clone()).or_default();
         let entry = MiddlewareEntry {
             id,
+            live,
             owner: Arc::downgrade(fiber),
             mw,
         };
@@ -284,11 +473,12 @@ pub(crate) fn middleware(
             list.push(entry);
         }
     }
-    let core2 = core.clone();
+    let bus2 = bus.clone();
     let name2 = name.clone();
-    let handle = EffectHandle::new(format!("ctx.middleware({name})"), fiber);
+    let handle = EffectHandle::new(format!("{label}.middleware({name2})"), fiber);
     handle.push(Box::new(move || {
-        let mut middlewares = core2.middlewares.lock().unwrap();
+        live_guard.store(false, Ordering::Release);
+        let mut middlewares = bus2.middlewares.lock().unwrap();
         if let Some(list) = middlewares.get_mut(&name2) {
             list.retain(|entry| entry.id != id);
             if list.is_empty() {
@@ -297,7 +487,247 @@ pub(crate) fn middleware(
         }
     }));
     attach_effect(fiber, handle.clone());
-    Ok(handle)
+    handle
+}
+
+pub(crate) fn middleware(
+    core: &Arc<Core>,
+    fiber: &Arc<Fiber>,
+    name: String,
+    mw: Middleware,
+    prepend: bool,
+) -> Result<EffectHandle, CordisError> {
+    let (bus, routed) = route(core, &name);
+    Ok(middleware_bus(
+        bus,
+        core,
+        fiber,
+        routed.to_owned(),
+        "ctx",
+        mw,
+        prepend,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// Host-independent event source
+// ---------------------------------------------------------------------
+
+/// A reusable, host-owned event source.
+///
+/// Each emitter owns its event-name namespace, so two emitters using the
+/// same event name do not see each other's listeners. Listeners registered
+/// through an emitter are effects of the context's fiber and are removed
+/// automatically on fiber unload; removing one during dispatch is honored
+/// within that same dispatch. Listener panics are reported as component
+/// errors attributed to the fiber that registered the listener.
+///
+/// The emitter captures [`Context`] for its owner and dispatch context.
+/// Use [`EventEmitter::with_label`] to customize the effect-label prefix.
+#[derive(Clone)]
+pub struct EventEmitter {
+    core: Weak<Core>,
+    fiber: Weak<Fiber>,
+    isolate: Arc<crate::context::IsolateMap>,
+    bus: Arc<EventBus>,
+    label: Arc<str>,
+}
+
+impl EventEmitter {
+    /// Create an event source scoped to `ctx`'s fiber for listener cleanup.
+    pub fn new(ctx: &Context) -> Self {
+        Self::with_label(ctx, "ctx")
+    }
+
+    /// Create an event source with a custom effect-label prefix.
+    pub fn with_label(ctx: &Context, label: impl Into<String>) -> Self {
+        Self {
+            core: Arc::downgrade(&ctx.core),
+            fiber: ctx.fiber.clone(),
+            isolate: ctx.isolate.clone(),
+            bus: EventBus::new(),
+            label: Arc::from(label.into().as_str()),
+        }
+    }
+
+    pub(crate) fn from_bus(ctx: &Context, bus: Arc<EventBus>, label: &str) -> Self {
+        Self {
+            core: Arc::downgrade(&ctx.core),
+            fiber: ctx.fiber.clone(),
+            isolate: ctx.isolate.clone(),
+            bus,
+            label: Arc::from(label),
+        }
+    }
+
+    /// Create a view of this source that shares the same events but binds
+    /// listener ownership to `ctx`'s fiber.
+    ///
+    /// A subscriber that receives an emitter held by a service or another
+    /// host uses this view so its listeners follow its own fiber's lifetime
+    /// instead of the emitter constructor's. Returns `None` when `ctx`
+    /// belongs to a different runtime.
+    pub fn bind(&self, ctx: &Context) -> Option<Self> {
+        let core = self.core.upgrade()?;
+        if !Arc::ptr_eq(&core, &ctx.core) {
+            return None;
+        }
+        Some(Self {
+            core: Arc::downgrade(&ctx.core),
+            fiber: ctx.fiber.clone(),
+            isolate: ctx.isolate.clone(),
+            bus: self.bus.clone(),
+            label: self.label.clone(),
+        })
+    }
+
+    fn context(&self) -> Option<Context> {
+        Some(Context {
+            core: self.core.upgrade()?,
+            fiber: self.fiber.clone(),
+            isolate: self.isolate.clone(),
+        })
+    }
+
+    fn active_context(&self, action: &'static str) -> Result<Context, CordisError> {
+        self.context().ok_or(CordisError::InactiveContext {
+            action,
+            fiber: None,
+        })
+    }
+
+    fn register<F>(
+        &self,
+        name: impl Into<String>,
+        listener: F,
+        prepend: bool,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+    {
+        let ctx = self.active_context("register a listener")?;
+        let fiber = ctx.active_fiber("register a listener")?;
+        Ok(on_bus(
+            &self.bus,
+            &ctx.core,
+            &fiber,
+            name.into(),
+            &self.label,
+            Arc::new(listener),
+            prepend,
+        ))
+    }
+
+    /// Register a listener that is removed when the owning fiber unloads.
+    pub fn on<F>(&self, name: impl Into<String>, listener: F) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+    {
+        self.register(name, listener, false)
+    }
+
+    /// Register a listener that runs before previously registered ones.
+    pub fn on_prepend<F>(
+        &self,
+        name: impl Into<String>,
+        listener: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+    {
+        self.register(name, listener, true)
+    }
+
+    /// Register a listener that removes itself before its first invocation.
+    pub fn once<F>(&self, name: impl Into<String>, listener: F) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+    {
+        let ctx = self.active_context("register a listener")?;
+        let fiber = ctx.active_fiber("register a listener")?;
+        Ok(once_bus(
+            &self.bus,
+            &ctx.core,
+            &fiber,
+            name.into(),
+            &self.label,
+            Arc::new(listener),
+        ))
+    }
+
+    /// Dispatch an event to every listener in registration order.
+    pub fn emit(&self, name: &str, args: &Value) {
+        if let Some(ctx) = self.context() {
+            emit_bus(&self.bus, &ctx, name, args);
+        }
+    }
+
+    /// Dispatch an event and return the first `Some` listener result.
+    pub fn bail(&self, name: &str, args: &Value) -> Option<Value> {
+        let ctx = self.context()?;
+        bail_bus(&self.bus, &ctx, name, args)
+    }
+
+    /// Register a middleware participating in [`EventEmitter::waterfall`].
+    pub fn middleware<F>(&self, name: impl Into<String>, mw: F) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(&Context, Value, Next<'_>) -> Result<Value, CordisError> + Send + Sync + 'static,
+    {
+        let ctx = self.active_context("register a middleware")?;
+        let fiber = ctx.active_fiber("register a middleware")?;
+        Ok(middleware_bus(
+            &self.bus,
+            &ctx.core,
+            &fiber,
+            name.into(),
+            &self.label,
+            Arc::new(mw),
+            false,
+        ))
+    }
+
+    /// Register a middleware before previously registered ones.
+    pub fn middleware_prepend<F>(
+        &self,
+        name: impl Into<String>,
+        mw: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(&Context, Value, Next<'_>) -> Result<Value, CordisError> + Send + Sync + 'static,
+    {
+        let ctx = self.active_context("register a middleware")?;
+        let fiber = ctx.active_fiber("register a middleware")?;
+        Ok(middleware_bus(
+            &self.bus,
+            &ctx.core,
+            &fiber,
+            name.into(),
+            &self.label,
+            Arc::new(mw),
+            true,
+        ))
+    }
+
+    /// Run the middleware chain for `name`, ending at `fallback`.
+    pub fn waterfall(
+        &self,
+        name: &str,
+        init: Value,
+        fallback: impl FnOnce(Value) -> Value,
+    ) -> Result<Value, CordisError> {
+        let Some(ctx) = self.context() else {
+            return Ok(fallback(init));
+        };
+        waterfall_bus(
+            &self.bus,
+            &ctx.core,
+            &ctx,
+            name,
+            init,
+            Box::new(fallback),
+            false,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -314,26 +744,66 @@ fn root_ctx(core: &Arc<Core>) -> Context {
 
 pub(crate) fn emit_fiber(core: &Arc<Core>, fiber: &Fiber) {
     let ctx = root_ctx(core);
-    emit(core, &ctx, INTERNAL_FIBER, &json!([fiber.summary()]));
+    emit_bus(
+        &core.registry_events,
+        &ctx,
+        HOST_FIBER,
+        &json!([fiber.summary()]),
+    );
+}
+
+/// Dispatch an accepted update to the target fiber's own `update` chain.
+///
+/// The default tail (all middleware delegated via `next`) marks that the
+/// update needs a restart and returns `true`; middleware short-circuiting
+/// without invoking `next` handled the update in place and returns `false`.
+pub(crate) fn accepted_update(ctx: &Context, config: Value) -> Result<bool, CordisError> {
+    let Some(fiber) = ctx.current_fiber() else {
+        return Ok(true);
+    };
+    let bus = fiber.events.clone();
+    let mut tail_called = false;
+    let result = waterfall_bus(
+        &bus,
+        &ctx.core,
+        ctx,
+        FIBER_UPDATE,
+        config,
+        Box::new(|value| {
+            tail_called = true;
+            value
+        }),
+        true,
+    );
+    match result {
+        Ok(_) => Ok(tail_called),
+        Err(_) if tail_called => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn emit_replace(core: &Arc<Core>, fiber: &Fiber) {
     let ctx = root_ctx(core);
-    emit(core, &ctx, INTERNAL_REPLACE, &json!([fiber.summary()]));
+    emit_bus(
+        &core.registry_events,
+        &ctx,
+        HOST_REPLACE,
+        &json!([fiber.summary()]),
+    );
 }
 
 pub(crate) fn emit_status(core: &Arc<Core>, fiber: &Fiber, old: crate::fiber::FiberState) {
     let ctx = root_ctx(core);
-    emit(
-        core,
+    emit_bus(
+        &core.registry_events,
         &ctx,
-        INTERNAL_STATUS,
+        HOST_STATUS,
         &json!([fiber.summary(), old.as_str()]),
     );
 }
 
-/// Announce a service change on `internal/service`. Only listeners whose
-/// registering context shares the touched service's isolation group
+/// Announce a service change on the service event source. Only listeners
+/// whose registering context shares the touched service's isolation group
 /// observe the event — the same per-group visibility as resolution
 /// itself (upstream dispatches with an equivalent filter).
 pub(crate) fn emit_service(
@@ -342,18 +812,9 @@ pub(crate) fn emit_service(
     label: &crate::context::IsolateLabel,
     value: Option<Value>,
 ) {
-    let listeners: Vec<Listener> = {
-        let hooks = core.hooks.lock().unwrap();
-        hooks
-            .get(INTERNAL_SERVICE)
-            .map(|list| {
-                list.iter()
-                    .filter(|hook| hook.isolate.label(name) == *label)
-                    .map(|hook| hook.listener.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let listeners: Vec<Listener> = core
+        .service_events
+        .snapshot_filtered(HOST_SERVICE, |hook| hook.isolate.label(name) == *label);
     let ctx = root_ctx(core);
     for listener in &listeners {
         call(listener, &ctx, &json!([name, value]));

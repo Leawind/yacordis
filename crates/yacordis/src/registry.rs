@@ -226,11 +226,14 @@ pub(crate) fn on_error(
             listener,
         });
     }
-    let core2 = core.clone();
+    let core2 = Arc::downgrade(core);
     let handle = EffectHandle::new("ctx.on_component_error()", fiber);
     handle.push(Box::new(move || {
         live.store(false, Ordering::Release);
-        let mut registry = core2.registry.lock().unwrap();
+        let Some(core) = core2.upgrade() else {
+            return;
+        };
+        let mut registry = core.registry.lock().unwrap();
         registry.error_hooks.retain(|hook| hook.id != id);
     }));
     attach_effect(fiber, handle.clone());

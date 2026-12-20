@@ -221,6 +221,9 @@ pub(crate) struct Fiber {
     /// nearest-fiber-first over the provided base at resolution time.
     /// Entries are effects; unload removes them.
     pub(crate) intercepts: Arc<Mutex<HashMap<String, Value>>>,
+    /// This fiber's own event source, carrying its `update` middleware
+    /// chain. Kept per fiber so update handlers never cross fibers.
+    pub(crate) events: Arc<events::EventBus>,
 }
 
 #[derive(Default)]
@@ -478,6 +481,7 @@ impl Fiber {
             lifecycle: LifecycleGate::new(),
             isolate: Arc::new(crate::context::IsolateMap::default()),
             intercepts: Arc::new(Mutex::new(HashMap::new())),
+            events: events::EventBus::new(),
         })
     }
 
@@ -510,6 +514,7 @@ impl Fiber {
             lifecycle: LifecycleGate::new(),
             isolate,
             intercepts: Arc::new(Mutex::new(HashMap::new())),
+            events: events::EventBus::new(),
         });
         let _ = fiber.core.set(Arc::downgrade(core));
         fiber
@@ -1107,8 +1112,47 @@ impl Fiber {
         self.check_failed()
     }
 
-    /// Apply a config update through the middleware chain and schema,
-    /// serialized with every other lifecycle operation on this fiber.
+    /// Report a failed accepted update chain and unwind the execution so
+    /// its services and effects do not outlive the failure.
+    fn fail_update_execution(&self, core: &Arc<Core>, error: CordisError) -> CordisError {
+        let message = match &error {
+            CordisError::ComponentError(err) => err.to_string(),
+            other => other.to_string(),
+        };
+        let needs_unload = {
+            let inner = self.inner.lock().unwrap();
+            inner.state == FiberState::Active || !inner.batches.is_empty()
+        };
+        if needs_unload {
+            self.unload(core, true);
+        }
+        let old_state = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.disposed || inner.unloading {
+                return CordisError::InactiveContext {
+                    action: "update a fiber",
+                    fiber: Some(self.name.clone()),
+                };
+            }
+            inner.error = Some(ComponentError::new(message));
+            inner.epoch = None;
+            let old = inner.state;
+            if old == FiberState::Failed {
+                None
+            } else {
+                inner.state = FiberState::Failed;
+                Some(old)
+            }
+        };
+        if let Some(old) = old_state {
+            events::emit_status(core, self, old);
+        }
+        error
+    }
+
+    /// Apply a config update through the global preprocessing chain,
+    /// schema validation, and the active execution's own update chain.
+    /// Serialized with every other lifecycle operation on this fiber.
     pub(crate) fn update_config(&self, config: Value) -> Result<(), CordisError> {
         EXECUTING_OPS.with(|c| c.set(c.get() + 1));
         PENDING_OPS.fetch_add(1, Ordering::SeqCst);
@@ -1125,8 +1169,8 @@ impl Fiber {
             inner.config_revision
         };
         let ctx = self.ctx();
-        // Rust's `internal/update` chain is a pre-validation config
-        // transformation, not the upstream accepted-update notification.
+        // Rust's `internal/update` chain is the global pre-validation
+        // transformation, not the per-fiber accepted-update notification.
         let config = events::waterfall(
             &ctx.core,
             &ctx,
@@ -1152,9 +1196,24 @@ impl Fiber {
                 .map_err(|message| CordisError::ComponentError(ComponentError(message.into())))?,
             None => config.clone(),
         };
+        let active = {
+            let inner = self.inner.lock().unwrap();
+            if inner.disposed || inner.unloading {
+                return Err(CordisError::InactiveContext {
+                    action: "update a fiber",
+                    fiber: Some(self.name.clone()),
+                });
+            }
+            if inner.config_revision != revision {
+                return Err(update_superseded_error());
+            }
+            inner.state == FiberState::Active
+        };
         // Commit only after validation succeeds; a rejected update leaves
         // the previous raw/resolved config, failure and state untouched.
-        {
+        // Epoch, service state and the execution signal stay untouched so a
+        // short-circuiting local handler preserves them.
+        let accepted_revision = {
             let mut inner = self.inner.lock().unwrap();
             if inner.disposed || inner.unloading {
                 return Err(CordisError::InactiveContext {
@@ -1166,13 +1225,33 @@ impl Fiber {
                 return Err(update_superseded_error());
             }
             inner.config = config;
-            inner.resolved_config = Some(resolved);
+            inner.resolved_config = Some(resolved.clone());
             inner.config_error = None;
             inner.error = None;
-            inner.epoch = None;
             inner.config_revision = inner.config_revision.wrapping_add(1);
+            inner.config_revision
+        };
+        if !active {
+            return self.restart(&ctx.core);
         }
-        self.restart(&ctx.core)
+        let chain_result = events::accepted_update(&ctx, resolved);
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.disposed || inner.unloading {
+                return Err(CordisError::InactiveContext {
+                    action: "update a fiber",
+                    fiber: Some(self.name.clone()),
+                });
+            }
+            if inner.config_revision != accepted_revision || inner.state != FiberState::Active {
+                return Err(update_superseded_error());
+            }
+        }
+        match chain_result {
+            Ok(true) => self.restart(&ctx.core),
+            Ok(false) => Ok(()),
+            Err(error) => Err(self.fail_update_execution(&ctx.core, error)),
+        }
     }
 
     /// Swap the component in place (upstream `registry.replace` /
@@ -1356,12 +1435,15 @@ pub(crate) fn drive_ops(ops: Vec<(Arc<Fiber>, Op)>) {
 }
 
 pub(crate) fn disposal_disposer(fiber: &Arc<Fiber>) -> crate::effect::Disposer {
-    let core = fiber.ctx().core.clone();
+    let core = Arc::downgrade(&fiber.ctx().core);
     let fiber = Arc::downgrade(fiber);
     Box::new(move || {
         // Panics inside disposer chains are caught by run_disposers; the
         // upgrade failing means the fiber was already torn down.
-        let _ = fiber.upgrade().map(|fiber| fiber.dispose(&core));
+        let (Some(fiber), Some(core)) = (fiber.upgrade(), core.upgrade()) else {
+            return;
+        };
+        let _ = fiber.dispose(&core);
     })
 }
 

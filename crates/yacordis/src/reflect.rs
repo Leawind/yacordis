@@ -60,10 +60,14 @@ pub(crate) fn provide(
 
     let handle = EffectHandle::new(format!("ctx.provide({name})"), fiber);
     let disposer: crate::effect::Disposer = {
-        let core = core.clone();
+        let core = Arc::downgrade(core);
         let fiber = Arc::downgrade(fiber);
         let impl_ = impl_.clone();
-        Box::new(move || withdraw(&core, &fiber, &impl_))
+        Box::new(move || {
+            if let Some(core) = core.upgrade() {
+                withdraw(&core, &fiber, &impl_);
+            }
+        })
     };
     handle.push(disposer);
     attach_effect(fiber, handle);
@@ -172,13 +176,9 @@ pub(crate) fn set_intercept(
         intercepts.insert(name.clone(), value);
     }
     let handle = crate::effect::EffectHandle::new(format!("ctx.intercept({name})"), fiber);
-    let cleanup_fiber = fiber.clone();
+    let cleanup_fiber = Arc::downgrade(fiber);
     handle.push(Box::new(move || {
-        if let Some(fiber) = cleanup_fiber
-            .self_weak
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        {
+        if let Some(fiber) = cleanup_fiber.upgrade() {
             fiber.intercepts.lock().unwrap().remove(&name);
         }
     }));
@@ -208,8 +208,11 @@ pub(crate) fn provide_schema(
         schemas.insert(key.clone(), schema);
     }
     let handle = crate::effect::EffectHandle::new(format!("ctx.provide_schema({name})"), fiber);
-    let core = core.clone();
+    let core = Arc::downgrade(core);
     handle.push(Box::new(move || {
+        let Some(core) = core.upgrade() else {
+            return;
+        };
         let mut schemas = core.service_schemas.lock().unwrap();
         // Remove only our own registration: a later re-registration by
         // another fiber owns the slot now.

@@ -83,8 +83,9 @@ pub(crate) struct Core {
     hook_sn: AtomicU64,
     pub(crate) root: Arc<Fiber>,
     pub(crate) registry: Mutex<Registry>,
-    pub(crate) hooks: Mutex<HashMap<String, Vec<events::Hook>>>,
-    pub(crate) middlewares: Mutex<HashMap<String, Vec<events::MiddlewareEntry>>>,
+    pub(crate) events: Arc<events::EventBus>,
+    pub(crate) registry_events: Arc<events::EventBus>,
+    pub(crate) service_events: Arc<events::EventBus>,
     pub(crate) store: Mutex<HashMap<ServiceKey, Arc<ServiceImpl>>>,
     /// Cycle shapes already reported (dedup key).
     pub(crate) reported_cycles: Mutex<HashSet<String>>,
@@ -115,8 +116,9 @@ impl Core {
             hook_sn: AtomicU64::new(1),
             root: root.clone(),
             registry: Mutex::new(Registry::default()),
-            hooks: Mutex::new(HashMap::new()),
-            middlewares: Mutex::new(HashMap::new()),
+            events: events::EventBus::new(),
+            registry_events: events::EventBus::new(),
+            service_events: events::EventBus::new(),
             store: Mutex::new(HashMap::new()),
             reported_cycles: Mutex::new(HashSet::new()),
             service_schemas: Mutex::new(HashMap::new()),
@@ -456,6 +458,41 @@ impl Context {
     // -----------------------------------------------------------------
     // Events (raw, string-keyed)
     // -----------------------------------------------------------------
+
+    /// The shared global event source backing this context's event methods.
+    ///
+    /// The returned emitter is bound to this context for listener
+    /// ownership: listeners registered through it are effects of this
+    /// context's fiber.
+    pub fn events(&self) -> events::EventEmitter {
+        events::EventEmitter::from_bus(self, self.core.events.clone(), "ctx")
+    }
+
+    /// The event source for component-lifecycle events (`fiber`, `replace`,
+    /// `status`). Its listeners are effects of this context's fiber.
+    pub fn component_events(&self) -> events::EventEmitter {
+        events::EventEmitter::from_bus(self, self.core.registry_events.clone(), "ctx[components]")
+    }
+
+    /// The event source for service events (`service`). Its listeners are
+    /// effects of this context's fiber and keep the registering context's
+    /// isolation group.
+    pub fn service_events(&self) -> events::EventEmitter {
+        events::EventEmitter::from_bus(self, self.core.service_events.clone(), "ctx[services]")
+    }
+
+    /// The event source for this fiber's `update` middleware chain. Each
+    /// fiber owns a separate source, so one fiber's update handlers never
+    /// observe another fiber's updates. Its listeners and middleware are
+    /// effects of this context's fiber.
+    pub fn fiber_events(&self) -> events::EventEmitter {
+        let bus = self
+            .fiber
+            .upgrade()
+            .map(|fiber| fiber.events.clone())
+            .unwrap_or_default();
+        events::EventEmitter::from_bus(self, bus, "ctx.fiber")
+    }
 
     /// Register a listener; returns a handle that removes it when called.
     pub fn on<F>(&self, name: impl Into<String>, listener: F) -> Result<ListenerHandle, CordisError>
