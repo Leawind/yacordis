@@ -202,13 +202,30 @@ fn snapshot_reason_reports_config_rejection() {
 #[test]
 fn handles_keep_their_id_without_keeping_the_fiber_alive() {
     let ctx = Context::new();
-    let baseline = yacordis::test_support::live_objects();
+    let body_ctx: Arc<Mutex<Option<Context>>> = Arc::default();
+    let capture = body_ctx.clone();
     let handle = ctx
-        .component(|_: &Context, _: &Value| Ok(()), json!(null))
+        .component(
+            move |ctx: &Context, _: &Value| {
+                *capture.lock().unwrap() = Some(ctx.clone());
+                Ok(())
+            },
+            json!(null),
+        )
         .expect("install");
     let id = handle.id().expect("installed handle has an id");
+    let body_ctx = body_ctx.lock().unwrap().clone().expect("body context");
 
     assert!(handle.dispose());
+    assert!(
+        !body_ctx.fiber_alive(),
+        "the cached id must not keep the fiber alive"
+    );
+    assert_eq!(
+        body_ctx.fiber().id(),
+        Some(id),
+        "the captured context keeps the fiber id"
+    );
     assert_eq!(handle.id(), Some(id), "id survives disposal");
     assert_eq!(handle.state(), FiberState::Disposed);
     assert!(handle.is_disposed());
@@ -219,11 +236,6 @@ fn handles_keep_their_id_without_keeping_the_fiber_alive() {
     assert_eq!(snap.state, FiberState::Disposed);
     assert!(snap.is_settled());
     assert_eq!(handle.settle(Duration::from_millis(10)), snap);
-    assert_eq!(
-        yacordis::test_support::live_objects(),
-        baseline,
-        "the cached id must not keep the fiber alive"
-    );
 }
 
 #[test]
