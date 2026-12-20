@@ -29,8 +29,9 @@ pub enum FiberState {
     Pending,
     /// The component body ran and its effects are live.
     Active,
-    /// The component body failed; effects were rolled back. Recoverable
-    /// through `update()`, `restart()` or in-place component replacement.
+    /// The component body or config validation failed; effects were rolled
+    /// back. A valid `update()` or component replacement recovers it; body
+    /// failures are also recoverable through `restart()`.
     Failed,
     /// Disposed: effects reverted, deregistered from the registry.
     Disposed,
@@ -122,7 +123,17 @@ impl ServiceImpl {
 
 pub(crate) struct FiberInner {
     pub state: FiberState,
+    /// The raw config source retained for this fiber, after
+    /// `internal/update` transformation and before schema defaults.
     pub config: Value,
+    /// Config resolved through the current component's schema. `None` when
+    /// validation has not run or was rejected.
+    pub resolved_config: Option<Value>,
+    /// Validation rejection for `config` under the current component schema.
+    pub config_error: Option<ComponentError>,
+    /// Changes whenever `config` or the component is replaced, so a
+    /// validation result can detect that it went stale before committing.
+    pub config_revision: u64,
     /// Dependency signature: owner fiber ids of required deps in
     /// declaration order, or `None` when a required dep is missing.
     pub epoch: Option<Vec<u64>>,
@@ -267,6 +278,11 @@ impl LifecycleGate {
         }
     }
 
+    fn owner_is_current(&self) -> bool {
+        let status = self.status.lock().unwrap();
+        status.owner == Some(std::thread::current().id())
+    }
+
     fn yield_for_drain(&self) -> DrainGuard<'_> {
         let me = std::thread::current().id();
         let mut status = self.status.lock().unwrap();
@@ -274,8 +290,11 @@ impl LifecycleGate {
         // already runs inside a yielded gate. Never yield twice: the outer
         // drain owns the saved ownership and must restore it.
         if status.draining || status.owner != Some(me) {
-            debug_assert!(!status.draining, "nested drain yield on one gate");
-            debug_assert_eq!(status.owner, Some(me));
+            debug_assert_eq!(
+                status.owner,
+                Some(me),
+                "drain yield requires gate ownership"
+            );
             return DrainGuard {
                 gate: self,
                 saved: None,
@@ -376,9 +395,17 @@ fn fresh_inner(
     inject: Inject,
     provides: Vec<String>,
 ) -> FiberInner {
+    let resolved_config = if component.is_none() {
+        Some(config.clone())
+    } else {
+        None
+    };
     FiberInner {
         state,
         config,
+        resolved_config,
+        config_error: None,
+        config_revision: 0,
         epoch: if matches!(state, FiberState::Active) {
             Some(Vec::new())
         } else {
@@ -397,6 +424,25 @@ fn fresh_inner(
         loading: false,
         unloading: false,
         disposed: false,
+    }
+}
+
+fn update_superseded_error() -> CordisError {
+    CordisError::ComponentError(ComponentError(
+        "update superseded before it was accepted".into(),
+    ))
+}
+
+fn resolve_component_config(component: &Arc<dyn Component>, raw: &Value) -> Result<Value, String> {
+    match component.schema() {
+        Some(schema) => schema.resolve(raw).map_err(|diagnostics| {
+            diagnostics
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        }),
+        None => Ok(raw.clone()),
     }
 }
 
@@ -624,10 +670,94 @@ impl Fiber {
         changed
     }
 
+    fn lifecycle_blocked(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.disposed || inner.unloading
+    }
+
+    fn config_is_current(&self, revision: u64) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !inner.disposed && !inner.unloading && inner.config_revision == revision
+    }
+
+    /// Commit a validated config result if the fiber is still alive and the
+    /// config/component revision it was computed for is current.
+    fn record_config_valid(&self, revision: u64, resolved: Value, clear_error: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.disposed || inner.unloading || inner.config_revision != revision {
+            return false;
+        }
+        inner.resolved_config = Some(resolved);
+        inner.config_error = None;
+        if clear_error {
+            inner.error = None;
+        }
+        true
+    }
+
+    /// Report and record a schema rejection. Returns false without touching
+    /// the fiber when it was disposed or its config changed during reporting.
+    fn reject_config(&self, core: &Arc<Core>, revision: u64, message: &str) -> bool {
+        if !self.config_is_current(revision) {
+            return false;
+        }
+        let full = format!("config rejected: {message}");
+        crate::registry::report_error(core, &self.strong(), full.clone());
+        let needs_unload = {
+            let inner = self.inner.lock().unwrap();
+            if inner.disposed || inner.unloading || inner.config_revision != revision {
+                return false;
+            }
+            inner.state == FiberState::Active || !inner.batches.is_empty()
+        };
+        if needs_unload {
+            self.unload(core, true);
+        }
+        let old_state = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.disposed || inner.unloading || inner.config_revision != revision {
+                return false;
+            }
+            inner.resolved_config = None;
+            inner.config_error = Some(ComponentError::new(full));
+            inner.epoch = None;
+            let old = inner.state;
+            if old == FiberState::Failed {
+                None
+            } else {
+                inner.state = FiberState::Failed;
+                Some(old)
+            }
+        };
+        if let Some(old) = old_state {
+            events::emit_status(core, self, old);
+        }
+        true
+    }
+
+    /// Drain in-flight work before rollback, yielding this fiber's lifecycle
+    /// gate only when this thread owns it and there is work to drain.
+    fn drain_works(&self) {
+        let has_works = !self.inner.lock().unwrap().works.is_empty();
+        if !has_works {
+            return;
+        }
+        let _yield = if self.lifecycle.owner_is_current() {
+            Some(self.lifecycle.yield_for_drain())
+        } else {
+            None
+        };
+        crate::work::drain_fiber_works(self);
+    }
+
     /// Recompute the epoch; returns ops to drive when it changed.
     fn refresh(&self) -> Vec<(Arc<Fiber>, Op)> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.disposed || inner.error.is_some() {
+        if inner.disposed
+            || inner.error.is_some()
+            || inner.config_error.is_some()
+            || inner.resolved_config.is_none()
+        {
             return Vec::new();
         }
         let required: Vec<String> = inner.inject.required_names().map(str::to_owned).collect();
@@ -685,6 +815,30 @@ impl Fiber {
     /// when possible. The fiber must already be registered in its runtime.
     pub(crate) fn run_install_effect(&self, core: &Arc<Core>) {
         events::emit_fiber(core, self);
+        // Config validation belongs to the fiber lifecycle, not to an
+        // activation attempt: an invalid config fails even while required
+        // dependencies are still missing.
+        let (revision, component, raw) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.config_revision,
+                inner.component.clone(),
+                inner.config.clone(),
+            )
+        };
+        if let Some(component) = component {
+            match resolve_component_config(&component, &raw) {
+                Ok(resolved) => {
+                    if !self.record_config_valid(revision, resolved, true) {
+                        return;
+                    }
+                }
+                Err(message) => {
+                    self.reject_config(core, revision, &message);
+                    return;
+                }
+            }
+        }
         let names: Vec<String> = self.inject_names().iter().map(|(n, _)| n.clone()).collect();
         self.check_impls(core, &names);
         let ops = self.refresh();
@@ -712,51 +866,21 @@ impl Fiber {
         self.revalidate(core);
         let (component, config) = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.disposed || inner.unloading || inner.error.is_some() || inner.epoch.is_none() {
+            if inner.disposed
+                || inner.unloading
+                || inner.error.is_some()
+                || inner.config_error.is_some()
+                || inner.epoch.is_none()
+            {
                 return;
             }
+            let Some(config) = inner.resolved_config.clone() else {
+                return;
+            };
             inner.provided.clear();
-            (inner.component.clone(), inner.config.clone())
+            (inner.component.clone(), config)
         };
         let Some(component) = component else { return };
-        // Schema resolution runs before the body: a rejected config
-        // leaves the fiber Failed with no side effects, an accepted one
-        // is stored resolved (defaults filled) so restarts persist them.
-        let config = match component.schema() {
-            Some(schema) => match schema.resolve(&config) {
-                Ok(resolved) => {
-                    let mut inner = self.inner.lock().unwrap();
-                    if inner.disposed || inner.unloading {
-                        return;
-                    }
-                    inner.config = resolved.clone();
-                    resolved
-                }
-                Err(diagnostics) => {
-                    let message = diagnostics
-                        .iter()
-                        .map(|d| d.to_string())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    crate::registry::report_error(
-                        core,
-                        &self.strong(),
-                        format!("config rejected: {message}"),
-                    );
-                    {
-                        let mut inner = self.inner.lock().unwrap();
-                        inner.error =
-                            Some(ComponentError::new(format!("config rejected: {message}")));
-                        inner.epoch = None;
-                    }
-                    if let Some(old) = self.set_state(FiberState::Failed) {
-                        events::emit_status(core, self, old);
-                    }
-                    return;
-                }
-            },
-            None => config,
-        };
         lifecycle_trace::trace("reload-enter", self);
         {
             let mut inner = self.inner.lock().unwrap();
@@ -812,9 +936,7 @@ impl Fiber {
                 // Work units the body started are drained first, so their
                 // completion callbacks observe a live fiber and rollback
                 // runs without concurrent component code.
-                let _yield = self.lifecycle.yield_for_drain();
-                crate::work::drain_fiber_works(self);
-                drop(_yield);
+                self.drain_works();
                 batch.dispose();
                 crate::registry::report_error(
                     core,
@@ -871,9 +993,7 @@ impl Fiber {
         };
         // Drain-before-rollback (I1, single scheduling domain): no component code may run
         // concurrently with the disposers below.
-        let _yield = self.lifecycle.yield_for_drain();
-        crate::work::drain_fiber_works(self);
-        drop(_yield);
+        self.drain_works();
         lifecycle_trace::trace("unload-enter", self);
         // Global reverse-registration order: batches are appended over
         // time (body runs first, then out-of-scope registrations from
@@ -910,6 +1030,7 @@ impl Fiber {
             }
             inner.disposed = true;
             inner.error = None;
+            inner.config_error = None;
             let old = inner.state;
             inner.state = FiberState::Disposed;
             (inner.disposal.take(), old)
@@ -939,10 +1060,16 @@ impl Fiber {
 
     /// Force stop + start with the current config (v4 `fiber.restart`).
     /// The epoch is forced through an inactive round-trip so the body
-    /// re-runs even when the dependency set did not change.
+    /// re-runs even when the dependency set did not change. Validation is
+    /// cached per config/component revision, so restarts reuse it.
     pub(crate) fn restart(&self, core: &Arc<Core>) -> Result<(), CordisError> {
         let _lifecycle = self.lifecycle.enter();
-        {
+        enum RestartAction {
+            Blocked,
+            Unload,
+            LeavePending(Option<FiberState>),
+        }
+        let action = {
             let mut inner = self.inner.lock().unwrap();
             if inner.disposed || inner.unloading {
                 return Err(CordisError::InactiveContext {
@@ -952,8 +1079,27 @@ impl Fiber {
             }
             inner.error = None;
             inner.epoch = None;
+            if inner.config_error.is_some() || inner.resolved_config.is_none() {
+                RestartAction::Blocked
+            } else if inner.state == FiberState::Active || !inner.batches.is_empty() {
+                RestartAction::Unload
+            } else {
+                let old = (inner.state == FiberState::Failed).then_some(inner.state);
+                if old.is_some() {
+                    inner.state = FiberState::Pending;
+                }
+                RestartAction::LeavePending(old)
+            }
+        };
+        match action {
+            RestartAction::Blocked => return self.check_failed(),
+            RestartAction::Unload => self.unload(core, true),
+            RestartAction::LeavePending(old) => {
+                if let Some(old) = old {
+                    events::emit_status(core, self, old);
+                }
+            }
         }
-        self.unload(core, true);
         let names: Vec<String> = self.inject_names().iter().map(|(n, _)| n.clone()).collect();
         self.check_impls(core, &names);
         let ops = self.refresh();
@@ -968,6 +1114,26 @@ impl Fiber {
         PENDING_OPS.fetch_add(1, Ordering::SeqCst);
         let _op = OpGuard;
         let _lifecycle = self.lifecycle.enter();
+        let revision = {
+            let inner = self.inner.lock().unwrap();
+            if inner.disposed || inner.unloading {
+                return Err(CordisError::InactiveContext {
+                    action: "update a fiber",
+                    fiber: Some(self.name.clone()),
+                });
+            }
+            inner.config_revision
+        };
+        let ctx = self.ctx();
+        // Rust's `internal/update` chain is a pre-validation config
+        // transformation, not the upstream accepted-update notification.
+        let config = events::waterfall(
+            &ctx.core,
+            &ctx,
+            events::INTERNAL_UPDATE,
+            config,
+            Box::new(std::convert::identity),
+        )?;
         {
             let inner = self.inner.lock().unwrap();
             if inner.disposed || inner.unloading {
@@ -976,33 +1142,18 @@ impl Fiber {
                     fiber: Some(self.name.clone()),
                 });
             }
-        }
-        let ctx = self.ctx();
-        let config = events::waterfall(
-            &ctx.core,
-            &ctx,
-            events::INTERNAL_UPDATE,
-            config,
-            Box::new(std::convert::identity),
-        )?;
-        // Resolve through the component's schema before committing: a
-        // rejected update must not touch the running fiber.
-        let config = {
-            let component = self.inner.lock().unwrap().component.clone();
-            match component.and_then(|p| p.schema()) {
-                Some(schema) => schema.resolve(&config).map_err(|diagnostics| {
-                    CordisError::ComponentError(ComponentError(
-                        diagnostics
-                            .iter()
-                            .map(|d| d.to_string())
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                            .into(),
-                    ))
-                })?,
-                None => config,
+            if inner.config_revision != revision {
+                return Err(update_superseded_error());
             }
+        }
+        let component = self.inner.lock().unwrap().component.clone();
+        let resolved = match component {
+            Some(component) => resolve_component_config(&component, &config)
+                .map_err(|message| CordisError::ComponentError(ComponentError(message.into())))?,
+            None => config.clone(),
         };
+        // Commit only after validation succeeds; a rejected update leaves
+        // the previous raw/resolved config, failure and state untouched.
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.disposed || inner.unloading {
@@ -1011,8 +1162,15 @@ impl Fiber {
                     fiber: Some(self.name.clone()),
                 });
             }
+            if inner.config_revision != revision {
+                return Err(update_superseded_error());
+            }
             inner.config = config;
+            inner.resolved_config = Some(resolved);
+            inner.config_error = None;
             inner.error = None;
+            inner.epoch = None;
+            inner.config_revision = inner.config_revision.wrapping_add(1);
         }
         self.restart(&ctx.core)
     }
@@ -1030,18 +1188,32 @@ impl Fiber {
         new: Arc<dyn Component>,
     ) -> Result<(), CordisError> {
         let _lifecycle = self.lifecycle.enter();
+        if self.lifecycle_blocked() {
+            return Err(CordisError::InactiveContext {
+                action: "replace a disposed fiber",
+                fiber: Some(self.name.clone()),
+            });
+        }
+        // Move the runtime registration only after the fiber accepts the
+        // replacement, so rejected reentrant replacements leave the registry
+        // untouched.
+        crate::registry::move_fiber(
+            core,
+            self,
+            crate::registry::component_key(&new),
+            new.name().unwrap_or("anonymous").to_owned(),
+        );
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.disposed || inner.unloading {
-                return Err(CordisError::InactiveContext {
-                    action: "replace a disposed fiber",
-                    fiber: Some(self.name.clone()),
-                });
-            }
+            debug_assert!(!inner.disposed && !inner.unloading);
             inner.component = Some(new.clone());
             inner.inject = new.inject();
             inner.provides = new.provides();
             inner.error = None;
+            inner.config_error = None;
+            inner.resolved_config = None;
+            inner.epoch = None;
+            inner.config_revision = inner.config_revision.wrapping_add(1);
         }
         // The declared inject may have changed: re-index for targeted
         // notify.
@@ -1051,12 +1223,53 @@ impl Fiber {
             registry.register_injects(self);
         }
         events::emit_replace(core, self);
-        self.restart(core)
+        if self.lifecycle_blocked() {
+            return Err(CordisError::InactiveContext {
+                action: "replace a disposed fiber",
+                fiber: Some(self.name.clone()),
+            });
+        }
+        let (revision, component, raw) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.config_revision,
+                inner.component.clone(),
+                inner.config.clone(),
+            )
+        };
+        let Some(component) = component else {
+            return self.check_failed();
+        };
+        // Revalidate the retained raw config against the replacement's
+        // schema; resolved defaults from the old schema are never reused.
+        match resolve_component_config(&component, &raw) {
+            Ok(resolved) => {
+                if !self.record_config_valid(revision, resolved, true) {
+                    if self.lifecycle_blocked() {
+                        return Err(CordisError::InactiveContext {
+                            action: "replace a disposed fiber",
+                            fiber: Some(self.name.clone()),
+                        });
+                    }
+                    return self.check_failed();
+                }
+                self.restart(core)
+            }
+            Err(message) => {
+                if !self.reject_config(core, revision, &message) && self.lifecycle_blocked() {
+                    return Err(CordisError::InactiveContext {
+                        action: "replace a disposed fiber",
+                        fiber: Some(self.name.clone()),
+                    });
+                }
+                self.check_failed()
+            }
+        }
     }
 
     pub(crate) fn check_failed(&self) -> Result<(), CordisError> {
         let inner = self.inner.lock().unwrap();
-        match &inner.error {
+        match inner.error.as_ref().or(inner.config_error.as_ref()) {
             Some(e) => Err(CordisError::ComponentError(ComponentError(
                 format!("fiber `{}` failed: {}", self.name, e).into(),
             ))),

@@ -350,13 +350,9 @@ impl Context {
                 "replace_component: component is not installed".into(),
             ))
         })?;
-        let new_key = component_key(&new);
-        let new_name = new.name().unwrap_or("anonymous").to_owned();
-
         let mut handles = Vec::new();
         let mut first_error = None;
         for fiber in fibers {
-            crate::registry::move_fiber(&self.core, &fiber, new_key, new_name.clone());
             if let Err(err) = fiber.replace_component(&self.core, new.clone()) {
                 first_error.get_or_insert(err);
             }
@@ -819,16 +815,15 @@ impl FiberHandle {
     /// The failure message when the fiber is in `Failed` state.
     pub fn error(&self) -> Option<String> {
         let fiber = self.upgrade()?;
-        fiber
-            .inner
-            .lock()
-            .unwrap()
+        let inner = fiber.inner.lock().unwrap();
+        inner
             .error
             .as_ref()
+            .or(inner.config_error.as_ref())
             .map(|e| e.to_string())
     }
 
-    /// The fiber's current config.
+    /// The fiber's raw config, before schema default resolution.
     pub fn config(&self) -> Option<Value> {
         let fiber = self.upgrade()?;
         Some(fiber.inner.lock().unwrap().config.clone())
