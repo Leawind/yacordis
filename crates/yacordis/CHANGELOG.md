@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/Leawind/yacordis/compare/yacordis-v0.3.0...yacordis-v0.3.1) - 2026-12-25
+
+### Other
+
+- updated the following local packages: yacordis-macros
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
