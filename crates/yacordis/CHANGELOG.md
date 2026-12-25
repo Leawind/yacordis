@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
 ### Added
 
 - Fiber snapshots and waiting: `FiberHandle::snapshot` reports state, missing required services, failure reason and in-flight `FiberTransition`; `settle(timeout)` waits for lifecycle work and returns the current snapshot on timeout, with `is_settled()` distinguishing a settled view. `is_live`, `is_ready`, `is_disposed` and fiber ids that remain stable after disposal replace liveness guesses from id presence.
@@ -17,6 +19,7 @@
 
 ### Fixed
 
+- Lifecycle operations on one fiber are serialized across threads, disposal waits for an in-flight body or effect teardown, and pending, failed or unloading contexts reject new registrations.
 - Panicking effect disposers are reported through the component error event after the remaining disposers have run.
 - A panicking log sink is isolated so the remaining sinks still receive the record.
 - A config rejection reported through component-error listeners no longer overwrites a disposal requested from the callback; reentrant or superseded updates, replacements and restarts cannot overwrite a newer config or swap out a component during unload.

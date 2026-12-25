@@ -602,7 +602,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "yacordis"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "yacordis-component-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "yacordis-loader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libloading",
  "serde",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "yacordis-logger"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "yacordis",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "yacordis-timer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde_json",
  "yacordis",
