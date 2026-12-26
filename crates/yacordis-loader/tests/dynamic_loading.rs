@@ -26,6 +26,7 @@ fn full_binary_component_lifecycle() {
     assert_eq!(component.manifest.name.as_deref(), Some("demo-greeter"));
     assert_eq!(component.manifest.required, vec!["database".to_owned()]);
     assert!(component.manifest.optional.is_empty());
+    assert_eq!(component.manifest.provides, vec!["greeter".to_owned()]);
 
     let ctx = Context::new();
 

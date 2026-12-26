@@ -12,8 +12,9 @@ use std::os::raw::c_void;
 /// `cordis_component_*` (upstream cordis#307 terminology); v4 renamed
 /// them to `yacordis_component_*` when the project became yacordis; v5
 /// added the blob host functions: `blob_alloc`, `work_blob_alloc`,
-/// `blob_open`, `work_blob_open` and `blob_release`.
-pub const ABI_VERSION: u32 = 5;
+/// `blob_open`, `work_blob_open` and `blob_release`; v6 added the service
+/// intercept host function (`intercept`).
+pub const ABI_VERSION: u32 = 6;
 
 /// The JSON field that references a blob: `{"$blob": <handle>, "len": <bytes>}`.
 pub const BLOB_KEY: &str = "$blob";
@@ -134,6 +135,9 @@ pub struct HostVTable {
     pub provide: unsafe extern "C" fn(ctx: u64, name: RawBuffer, value: RawBuffer) -> i32,
     /// Replace the value of a service provided by the same fiber (0 on success).
     pub set: unsafe extern "C" fn(ctx: u64, name: RawBuffer, value: RawBuffer) -> i32,
+    /// Set an intercept override for a JSON service as an effect of the
+    /// context's fiber (0 on success).
+    pub intercept: unsafe extern "C" fn(ctx: u64, name: RawBuffer, value: RawBuffer) -> i32,
     /// Read a service as JSON; returns false when absent or not JSON.
     pub get: unsafe extern "C" fn(ctx: u64, name: RawBuffer, out: *mut RawBuffer) -> bool,
     /// Whether a service is resolvable from this context.

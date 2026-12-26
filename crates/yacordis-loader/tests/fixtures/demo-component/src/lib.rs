@@ -17,6 +17,10 @@ impl Component for DemoComponent {
         Inject::required(&["database"])
     }
 
+    fn provides(&self) -> Vec<String> {
+        vec!["greeter".to_owned()]
+    }
+
     fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
         let greeting = config["greeting"].as_str().unwrap_or("hello").to_owned();
         let log_path = config["log"].as_str().unwrap_or("").to_owned();
@@ -27,6 +31,17 @@ impl Component for DemoComponent {
 
         // A JSON service, visible to the host and to other components.
         ctx.provide("greeter", json!({ "greeting": greeting }))
+            .map_err(ComponentError::new)?;
+
+        // Optional service intercept layers: registered as effects of this
+        // fiber, so update/restart/dispose reverts them.
+        if let Some(intercept) = config["intercept"].as_object() {
+            for (name, value) in intercept {
+                ctx.intercept(name, value.clone())
+                    .map_err(ComponentError::new)?;
+            }
+        }
+        ctx.on("intercept/read", |ctx, _| ctx.get("cfg"))
             .map_err(ComponentError::new)?;
 
         // A listener that reads its config and a host-provided service.
@@ -100,6 +115,33 @@ impl Component for DemoComponent {
                 &json!(null),
             )
             .map_err(ComponentError::new)?;
+        }
+
+        // A child whose declared `inject` and `provides` form a cycle with
+        // itself: the host should see it through the ABI manifest path.
+        if config["child_cycle"].as_bool().unwrap_or(false) {
+            struct ChildCycle;
+
+            impl Component for ChildCycle {
+                fn name(&self) -> Option<&str> {
+                    Some("demo-greeter/child-cycle")
+                }
+
+                fn inject(&self) -> Inject {
+                    Inject::required(&["child-loop"])
+                }
+
+                fn provides(&self) -> Vec<String> {
+                    vec!["child-loop".to_owned()]
+                }
+
+                fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+                    Ok(())
+                }
+            }
+
+            ctx.component(ChildCycle, &json!(null))
+                .map_err(ComponentError::new)?;
         }
 
         Ok(())

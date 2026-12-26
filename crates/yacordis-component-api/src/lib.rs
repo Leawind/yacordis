@@ -147,22 +147,32 @@ pub mod prelude {
 /// Serialize a component's manifest for the boundary.
 #[must_use]
 pub fn __manifest(component: &dyn Component) -> RawBuffer {
-    context::build_manifest(component.name(), &component.inject())
+    context::build_manifest(component.name(), &component.inject(), &component.provides())
 }
 
 /// Build the apply callback for a component instance that lives for the
 /// whole process (`&'static`).
 #[must_use]
 pub fn __apply_callback(component: &'static dyn Component) -> Callback {
-    // Store the wide reference so the non-generic trampoline can
+    // Heap-allocate the wide reference so the non-generic trampoline can
     // reconstruct `&dyn Component` (raw pointers to unsized types cannot be
-    // cast back with `as`).
-    let storage: &'static &'static dyn Component = Box::leak(Box::new(component));
-    let user_data: *const &'static dyn Component = storage;
+    // cast back with `as`); `drop_fn` frees the allocation when the host
+    // drops the callback record.
+    let storage: Box<&'static dyn Component> = Box::new(component);
+    let user_data = Box::into_raw(storage).cast::<std::os::raw::c_void>();
     Callback {
-        user_data: user_data.cast::<std::os::raw::c_void>().cast_mut(),
+        user_data,
         invoke: Some(apply_trampoline_static),
-        drop_fn: None,
+        drop_fn: Some(drop_apply_static),
+    }
+}
+
+/// Free the heap-allocated wide reference owned by an apply callback.
+unsafe extern "C" fn drop_apply_static(user_data: *mut std::os::raw::c_void) {
+    // SAFETY: `user_data` is the pointer from `__apply_callback`; the host
+    // calls `drop_fn` exactly once for the callback record.
+    unsafe {
+        drop(Box::from_raw(user_data.cast::<&'static dyn Component>()));
     }
 }
 
@@ -193,5 +203,74 @@ extern "C" fn apply_trampoline_static(
             3
         }
         Err(_) => CODE_PANIC,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::buffer::{buffer_from_vec, buffer_to_json, free_buffer};
+
+    struct ManifestComponent;
+
+    impl Component for ManifestComponent {
+        fn name(&self) -> Option<&str> {
+            Some("manifest-demo")
+        }
+
+        fn inject(&self) -> Inject {
+            Inject::required(&["database"]).opt("cache")
+        }
+
+        fn provides(&self) -> Vec<String> {
+            vec!["greeter".into(), "greeter/extra".into()]
+        }
+
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn manifest_emits_provides_and_the_abi_version() {
+        let raw = __manifest(&ManifestComponent);
+        let doc = buffer_to_json(raw).expect("manifest json");
+        free_buffer(raw);
+        assert_eq!(doc["name"], json!("manifest-demo"));
+        assert_eq!(doc["inject"]["required"], json!(["database"]));
+        assert_eq!(doc["inject"]["optional"], json!(["cache"]));
+        assert_eq!(doc["provides"], json!(["greeter", "greeter/extra"]));
+        assert_eq!(doc["abi"], json!(ABI_VERSION));
+    }
+
+    #[test]
+    fn apply_callback_owns_its_state_through_drop_fn() {
+        static COMPONENT: ManifestComponent = ManifestComponent;
+        let callback = __apply_callback(&COMPONENT);
+        assert!(
+            callback.invoke.is_some(),
+            "apply callback has an entry point"
+        );
+        let drop_fn = callback.drop_fn.expect("apply callback has a drop_fn");
+
+        let mut out_json = RawBuffer::EMPTY;
+        let mut out_callbacks = RawCallbacks::EMPTY;
+        let invoke = callback.invoke.expect("entry point");
+        let code = unsafe {
+            (invoke)(
+                callback.user_data,
+                std::ptr::null(),
+                0,
+                buffer_from_vec(b"null".to_vec()),
+                &mut out_json,
+                &mut out_callbacks,
+            )
+        };
+        assert_eq!(code, 0);
+
+        // SAFETY: the callback record is dropped exactly once here.
+        unsafe { drop_fn(callback.user_data) };
     }
 }

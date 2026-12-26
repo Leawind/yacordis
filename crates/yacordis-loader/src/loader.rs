@@ -79,6 +79,9 @@ pub struct ComponentManifest {
     pub required: Vec<String>,
     /// Optional service names (they never gate activation).
     pub optional: Vec<String>,
+    /// Service names the component declares it will provide once active
+    /// (`Component::provides`); used for dependency-cycle diagnostics.
+    pub provides: Vec<String>,
 }
 
 /// A copy of a component artifact, ready to be mapped.
@@ -174,11 +177,7 @@ impl ComponentLibrary {
         yacordis_component_api::free_buffer(manifest_buffer);
         let doc: Value =
             manifest.ok_or_else(|| LoadError::Manifest("manifest is not JSON".to_owned()))?;
-        let parsed = ComponentManifest {
-            name: doc["name"].as_str().map(str::to_owned),
-            required: string_list(&doc["inject"]["required"]),
-            optional: string_list(&doc["inject"]["optional"]),
-        };
+        let parsed = parse_manifest(&doc);
 
         let apply = unsafe {
             library
@@ -192,6 +191,7 @@ impl ComponentLibrary {
         let adapter = FfiComponent::create(
             parsed.name.clone(),
             inject_of(&parsed),
+            parsed.provides.clone(),
             SendCallback::rooted(apply, lease.clone()),
             lease.clone(),
         );
@@ -236,6 +236,48 @@ impl ComponentLibrary {
             handle.name().or_else(|| self.manifest.name.clone()),
         );
         Ok(handle)
+    }
+
+    /// Replace every fiber installed from this library with `replacement`'s
+    /// component in place, transferring those fibers to the replacement's
+    /// unload ledger.
+    ///
+    /// Mirrors [`yacordis::Context::replace_component`]: the fibers keep
+    /// their identity — id, parent, raw config — and re-run the
+    /// replacement body through the normal unload/reload cascade, so
+    /// dependents observe the service change. Once the transfer lands,
+    /// `self` no longer owns the replaced fibers and its [`unload`] proof
+    /// can succeed while the replacement remains active and owns them.
+    ///
+    /// Both libraries must still be mapped; a closed lease is refused
+    /// before anything changes. A replacement body failure is reported as
+    /// the core reports it (the fiber records the failure); the ledger
+    /// transfer follows a successful return, so both unload proofs stay
+    /// conservatively refusing while affected fibers remain live.
+    ///
+    /// [`unload`]: ComponentLibrary::unload
+    pub fn replace_in(
+        &self,
+        ctx: &yacordis::Context,
+        replacement: &ComponentLibrary,
+    ) -> Result<Vec<yacordis::FiberHandle>, yacordis::CordisError> {
+        if self.lease.is_closed() {
+            return Err(yacordis::CordisError::InactiveContext {
+                action: "replace a component from an unloaded library",
+                fiber: self.manifest.name.clone(),
+            });
+        }
+        if replacement.lease.is_closed() {
+            return Err(yacordis::CordisError::InactiveContext {
+                action: "replace with a component from an unloaded library",
+                fiber: replacement.manifest.name.clone(),
+            });
+        }
+        let handles = ctx.replace_component(self.component(), replacement.component())?;
+        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
+            replacement.lease.adopt_fibers_from(&self.lease, &handles);
+        }
+        Ok(handles)
     }
 
     /// Unmap the component binary from this process.
@@ -323,7 +365,19 @@ impl ComponentLibrary {
     }
 }
 
-fn inject_of(parsed: &ComponentManifest) -> yacordis::Inject {
+/// Parse the JSON manifest shape emitted by
+/// [`yacordis_component_api::__manifest`]. Missing fields (including
+/// `provides` in older manifests) read as empty.
+pub(crate) fn parse_manifest(doc: &Value) -> ComponentManifest {
+    ComponentManifest {
+        name: doc["name"].as_str().map(str::to_owned),
+        required: string_list(&doc["inject"]["required"]),
+        optional: string_list(&doc["inject"]["optional"]),
+        provides: string_list(&doc["provides"]),
+    }
+}
+
+pub(crate) fn inject_of(parsed: &ComponentManifest) -> yacordis::Inject {
     let mut inject = yacordis::Inject::none();
     for name in &parsed.required {
         inject = inject.req(name.clone());
@@ -915,6 +969,29 @@ mod tests {
             assert!(root.join("rules").join(name).is_file(), "missing {name}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_manifest_reads_provides_and_defaults_older_manifests_to_empty() {
+        let full = parse_manifest(&serde_json::json!({
+            "name": "demo",
+            "inject": { "required": ["database"], "optional": ["cache"] },
+            "provides": ["greeter", "greeter/extra"],
+        }));
+        assert_eq!(full.name.as_deref(), Some("demo"));
+        assert_eq!(full.required, ["database"]);
+        assert_eq!(full.optional, ["cache"]);
+        assert_eq!(full.provides, ["greeter", "greeter/extra"]);
+
+        let older = parse_manifest(&serde_json::json!({
+            "name": "legacy",
+            "inject": { "required": [] },
+        }));
+        assert!(older.required.is_empty());
+        assert!(
+            older.provides.is_empty(),
+            "missing provides defaults to empty"
+        );
     }
 
     #[test]

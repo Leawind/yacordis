@@ -55,8 +55,14 @@ impl Drop for CurrentLeaseGuard {
 /// code lives in: invocation goes through the lease's gate (refused once
 /// the library is unloaded), and the state drop is skipped instead of
 /// running component code in unmapped memory.
+///
+/// The record sits behind a mutex only so the root apply state can be
+/// disarmed atomically before its mapping is unmapped ([`FfiComponent`]
+/// retains it after unload for inert installs); invocations copy the
+/// three-word record out and release the lock before any component code
+/// runs.
 pub(crate) struct SendCallback {
-    pub callback: Callback,
+    callback: Mutex<Callback>,
     /// The lease of the library this callback's code lives in. `None`
     /// only for callbacks produced outside any component invocation —
     /// none on current paths; untagged callbacks keep the ungated
@@ -68,30 +74,48 @@ unsafe impl Send for SendCallback {}
 unsafe impl Sync for SendCallback {}
 
 impl SendCallback {
+    fn from_raw(callback: Callback, lease: Option<Arc<LibraryLease>>) -> Self {
+        Self {
+            callback: Mutex::new(callback),
+            lease,
+        }
+    }
+
     /// Wrap a callback born during a component invocation on this thread;
     /// tagged with the lease that invocation belongs to.
     pub(crate) fn capture(callback: Callback) -> Self {
-        Self {
-            callback,
-            lease: current_lease(),
-        }
+        Self::from_raw(callback, current_lease())
     }
 
     /// Wrap the root apply callback at load time, where no invocation is
     /// in flight yet.
     pub(crate) fn rooted(callback: Callback, lease: Arc<LibraryLease>) -> Self {
-        Self {
-            callback,
-            lease: Some(lease),
-        }
+        Self::from_raw(callback, Some(lease))
+    }
+
+    /// Take the callback record out of the slot, leaving an inert
+    /// placeholder. The caller owns releasing its state while the
+    /// library's code is still mapped.
+    pub(crate) fn disarm(&self) -> Callback {
+        let mut slot = self.callback.lock().unwrap();
+        std::mem::replace(&mut *slot, Callback::NULL)
     }
 
     /// Invoke the component trampoline. `ctx_handle` identifies the context
     /// the component sees inside the callback; `kind` names the call site
     /// for the unload gate's in-flight accounting.
     pub(crate) fn invoke(&self, kind: &'static str, ctx_handle: u64, args: &Value) -> Invocation {
-        if self.callback.invoke.is_none() {
-            return Invocation::Failed("callback has no entry point".into());
+        if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
+            return Invocation::Failed("component library is unloaded".into());
+        }
+        let callback = *self.callback.lock().unwrap();
+        if callback.invoke.is_none() {
+            let message = if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
+                "component library is unloaded"
+            } else {
+                "callback has no entry point"
+            };
+            return Invocation::Failed(message.into());
         }
         let mut frame = RootFrame::enter();
         // Ownership: the trampoline frees `args_buf` (shared allocator);
@@ -106,7 +130,7 @@ impl SendCallback {
         let _current = CurrentLeaseGuard::set(self.lease.clone());
         let code = match &self.lease {
             None => Self::call(
-                &self.callback,
+                &callback,
                 ctx_handle,
                 args_buf,
                 &mut out_json,
@@ -123,7 +147,7 @@ impl SendCallback {
                 // after (buffer frees, callback copies) runs no component
                 // code, only the shared allocator.
                 Self::call(
-                    &self.callback,
+                    &callback,
                     ctx_handle,
                     args_buf,
                     &mut out_json,
@@ -185,28 +209,12 @@ impl SendCallback {
 
 impl Drop for SendCallback {
     fn drop(&mut self) {
-        let Some(drop_fn) = self.callback.drop_fn else {
+        let callback = self.disarm();
+        if callback.drop_fn.is_none() {
             return;
-        };
-        // SAFETY: user_data is owned by this callback record; moving
-        // the Callback out via mem::forget keeps it alive so the
-        // contract "dropped exactly once" holds even if a copy of
-        // the raw value lingers elsewhere.
-        let callback = std::mem::replace(
-            &mut self.callback,
-            Callback {
-                user_data: std::ptr::null_mut(),
-                invoke: None,
-                drop_fn: None,
-            },
-        );
+        }
         match &self.lease {
-            None => {
-                // The drop runs component code, so blob references it
-                // mints need a frame to be settled in.
-                let _frame = RootFrame::enter();
-                unsafe { drop_fn(callback.user_data) };
-            }
+            None => release_disarmed_state(callback),
             Some(lease) => {
                 // A closed gate skips the drop: the component-side state
                 // box leaks (shared-heap bytes) instead of running code in
@@ -214,12 +222,30 @@ impl Drop for SendCallback {
                 // still open here.
                 if let Some(_gate) = lease.enter("callback drop") {
                     let _current = CurrentLeaseGuard::set(self.lease.clone());
-                    let _frame = RootFrame::enter();
-                    unsafe { drop_fn(callback.user_data) };
+                    release_disarmed_state(callback);
                 }
             }
         }
     }
+}
+
+/// Release the component-side state of a disarmed callback.
+///
+/// The caller must still have the owning library mapped and must have
+/// removed the record from its slot, so this is the single drop of the
+/// state. Contexts that release through [`LibraryLease::close`] call this
+/// after closing the gate and before unmapping; ordinary callback drops
+/// call it inside the gate entry.
+pub(crate) fn release_disarmed_state(callback: Callback) {
+    let Some(drop_fn) = callback.drop_fn else {
+        return;
+    };
+    // The drop runs component code, so blob references it mints need a
+    // frame to be settled in.
+    let _frame = RootFrame::enter();
+    // SAFETY: user_data is owned by the disarmed callback record and this
+    // is its single `drop_fn` call.
+    unsafe { drop_fn(callback.user_data) };
 }
 
 /// What a component trampoline answered with.
@@ -238,10 +264,7 @@ fn copy_callbacks(raw: RawCallbacks) -> Vec<yacordis::Disposer> {
     callbacks
         .iter()
         .map(|callback| {
-            let this = SendCallback {
-                callback: *callback,
-                lease: current_lease(),
-            };
+            let this = SendCallback::from_raw(*callback, current_lease());
             Box::new(move || {
                 let _ = this.invoke("disposer", 0, &Value::Null);
             }) as yacordis::Disposer
@@ -266,6 +289,7 @@ fn callbacks_as_buffer(raw: RawCallbacks) -> RawBuffer {
 pub struct FfiComponent {
     name: Option<String>,
     inject: yacordis::Inject,
+    provides: Vec<String>,
     apply: SendCallback,
     /// Fiber id → context handle, so a stashed component-side context
     /// stays valid across reloads of the same fiber.
@@ -273,10 +297,16 @@ pub struct FfiComponent {
 }
 
 impl FfiComponent {
-    fn new(name: Option<String>, inject: yacordis::Inject, apply: SendCallback) -> Self {
+    fn new(
+        name: Option<String>,
+        inject: yacordis::Inject,
+        provides: Vec<String>,
+        apply: SendCallback,
+    ) -> Self {
         Self {
             name,
             inject,
+            provides,
             apply,
             ctx_handles: Mutex::new(HashMap::new()),
         }
@@ -289,13 +319,21 @@ impl FfiComponent {
     pub(crate) fn create(
         name: Option<String>,
         inject: yacordis::Inject,
+        provides: Vec<String>,
         apply: SendCallback,
         lease: Arc<LibraryLease>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak| {
             lease.register_adapter(weak.clone());
-            FfiComponent::new(name, inject, apply)
+            FfiComponent::new(name, inject, provides, apply)
         })
+    }
+
+    /// Disarm the root apply callback state so unload can release it while
+    /// the library is still mapped. The adapter stays usable after unload
+    /// as an inert component (`apply` fails with the unloaded error).
+    pub(crate) fn disarm_apply(&self) -> Callback {
+        self.apply.disarm()
     }
 
     pub(crate) fn context_handle(&self, ctx: &yacordis::Context, handles: &HandleTable) -> u64 {
@@ -324,6 +362,10 @@ impl yacordis::Component for FfiComponent {
         self.inject.clone()
     }
 
+    fn provides(&self) -> Vec<String> {
+        self.provides.clone()
+    }
+
     fn apply(&self, ctx: &yacordis::Context, config: &Value) -> yacordis::ComponentResult {
         let ctx_handle = self.context_handle(ctx, handles());
         // Runs inside the core's effect-collection scope, so every
@@ -341,5 +383,59 @@ impl yacordis::Component for FfiComponent {
             }
             Invocation::Failed(message) => Err(yacordis::ComponentError::new(message)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::json;
+    use yacordis_component_api::Context;
+
+    use super::*;
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn disarmed_callback_state_is_released_exactly_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = DropCounter(Arc::clone(&drops));
+        let callback = Callback::apply(move |_: &Context, _: &Value| {
+            let _ = &guard;
+            Ok(())
+        });
+        let send = SendCallback::capture(callback);
+        let invocation = send.invoke("apply", 0, &json!(null));
+        assert!(
+            matches!(invocation, Invocation::Ok(None)),
+            "the live callback runs"
+        );
+
+        let raw = send.disarm();
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "disarming defers the state release to the caller"
+        );
+        drop(send);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "the disarmed placeholder must not release the state again"
+        );
+        release_disarmed_state(raw);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "the controller releases the disarmed state exactly once"
+        );
     }
 }

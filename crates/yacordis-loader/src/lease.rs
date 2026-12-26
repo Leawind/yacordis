@@ -212,6 +212,46 @@ impl LibraryLease {
         fibers.push((handle, name.unwrap_or_else(|| "unnamed".to_owned())));
     }
 
+    /// Move the ledger entries for `handles` from `source` to this lease.
+    ///
+    /// Called after
+    /// [`ComponentLibrary::replace_in`](crate::ComponentLibrary::replace_in)
+    /// swapped the fibers to this library's component, so the unload proof
+    /// follows the fibers that now run this library's code. Handles absent
+    /// from the source ledger (installed outside the official paths) are
+    /// recorded here too, named from the fiber.
+    pub(crate) fn adopt_fibers_from(&self, source: &LibraryLease, handles: &[FiberHandle]) {
+        let fallback_names: Vec<String> = handles
+            .iter()
+            .map(|handle| handle.name().unwrap_or_else(|| "unnamed".to_owned()))
+            .collect();
+        let adopted: Vec<(FiberHandle, String)> = {
+            let mut source_fibers = source.fibers.lock().unwrap();
+            source_fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
+            handles
+                .iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    let id = handle.id();
+                    match source_fibers.iter().position(|(entry, _)| entry.id() == id) {
+                        Some(position) => source_fibers.remove(position),
+                        None => (handle.clone(), fallback_names[index].clone()),
+                    }
+                })
+                .collect()
+        };
+        let mut target_fibers = self.fibers.lock().unwrap();
+        target_fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
+        for entry in adopted {
+            if !target_fibers
+                .iter()
+                .any(|(existing, _)| existing.id() == entry.0.id())
+            {
+                target_fibers.push(entry);
+            }
+        }
+    }
+
     /// Fast pre-check: refuse while component code is in flight, without
     /// waiting for anything.
     pub(crate) fn check_in_flight(&self) -> Result<(), UnloadError> {
@@ -233,6 +273,10 @@ impl LibraryLease {
     /// violation.
     pub(crate) fn close(&self, root: &Arc<FfiComponent>) -> Result<(), UnloadError> {
         let mut gate = self.gate.lock().unwrap();
+        if gate.closed {
+            // Another close already sealed the gate and owns the mapping.
+            return Ok(());
+        }
         if !gate.in_flight.is_empty() {
             return Err(in_flight_error(&gate.in_flight));
         }
@@ -258,22 +302,28 @@ impl LibraryLease {
             return Err(UnloadError::ComponentsAlive { components: held });
         }
         gate.closed = true;
+        // Take the mapping and disarm the root apply state under the gate
+        // lock. The mapping stays held locally while the disarmed state is
+        // released, so its drop trampoline runs mapped and before unmap;
+        // a concurrent close observes the closed gate and returns above.
+        let library = self.library.lock().unwrap().take();
+        let Some(library) = library else {
+            // Unreachable while the gate-close invariant holds; fail closed
+            // without running code that may already be unmapped.
+            return Ok(());
+        };
+        let apply = root.disarm_apply();
         drop(gate);
-        match self.library.lock().unwrap().take() {
-            // A concurrent unload won the race; the outcome is the same.
-            None => Ok(()),
-            // On failure the gate stays closed (fail-closed): the mapping
-            // degrades to keep-mapped and every later entry is refused.
-            Some(library) => {
-                let result = library
-                    .close()
-                    .map_err(|error| UnloadError::System(error.to_string()));
-                if result.is_ok() {
-                    self.remove_copy();
-                }
-                result
-            }
+        crate::adapter::release_disarmed_state(apply);
+        // On failure the gate stays closed (fail-closed): the mapping
+        // degrades to keep-mapped and every later entry is refused.
+        let result = library
+            .close()
+            .map_err(|error| UnloadError::System(error.to_string()));
+        if result.is_ok() {
+            self.remove_copy();
         }
+        result
     }
 }
 

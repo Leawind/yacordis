@@ -117,6 +117,18 @@ pub trait Component: Send + Sync + 'static {
         Inject::none()
     }
 
+    /// Services this component declares it will provide once active.
+    ///
+    /// Purely declarative — the body is what actually provides. The host
+    /// uses the declaration for dependency-cycle diagnostics: pending
+    /// fibers whose required injects and declared provides close a loop
+    /// can never activate, and are reported (log + introspection).
+    /// Declare honestly: a declaration the body never fulfills can
+    /// produce a false cycle report.
+    fn provides(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The component body. Registrations made on the context during the
     /// call are tracked automatically and reverted on dispose.
     fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult;

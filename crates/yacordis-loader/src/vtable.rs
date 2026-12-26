@@ -165,6 +165,18 @@ unsafe extern "C" fn v_set(ctx_handle: u64, name: RawBuffer, value: RawBuffer) -
     }
 }
 
+unsafe extern "C" fn v_intercept(ctx_handle: u64, name: RawBuffer, value: RawBuffer) -> i32 {
+    let name = take_string(name);
+    let value: Value = take_json(value);
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        return -1;
+    };
+    match ctx.intercept(&name, value) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
 unsafe extern "C" fn v_get(ctx_handle: u64, name: RawBuffer, out: *mut RawBuffer) -> bool {
     let name = take_string(name);
     let Some(ctx) = handles().get_context(ctx_handle) else {
@@ -237,26 +249,10 @@ unsafe extern "C" fn v_component(
         return 0;
     }
     let doc = manifest;
-    let name = doc["name"].as_str().map(str::to_owned);
-    let mut inject = yacordis::Inject::none();
-    for entry in doc["inject"]["required"]
-        .as_array()
-        .unwrap_or(&Vec::new())
-        .clone()
-    {
-        if let Some(n) = entry.as_str() {
-            inject = inject.req(n);
-        }
-    }
-    for entry in doc["inject"]["optional"]
-        .as_array()
-        .unwrap_or(&Vec::new())
-        .clone()
-    {
-        if let Some(n) = entry.as_str() {
-            inject = inject.opt(n);
-        }
-    }
+    let parsed = crate::loader::parse_manifest(&doc);
+    let name = parsed.name.clone();
+    let inject = crate::loader::inject_of(&parsed);
+    let provides = parsed.provides.clone();
     // The child's apply callback points into the parent's library: the
     // child adapter joins the same lease's unload evidence.
     let Some(lease) = crate::adapter::current_lease() else {
@@ -265,6 +261,7 @@ unsafe extern "C" fn v_component(
     let child = crate::adapter::FfiComponent::create(
         name.clone(),
         inject,
+        provides,
         SendCallback::capture(apply),
         lease.clone(),
     );
@@ -487,6 +484,7 @@ pub(crate) static HOST_VTABLE: HostVTable = HostVTable {
     dispose_handle: v_dispose_handle,
     provide: v_provide,
     set: v_set,
+    intercept: v_intercept,
     get: v_get,
     has: v_has,
     emit: v_emit,

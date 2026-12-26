@@ -95,6 +95,23 @@ impl Context {
         }
     }
 
+    /// Set an intercept override for a JSON service: JSON values resolved
+    /// through this context are merged with the intercept layers along
+    /// the fiber chain, the nearest fiber winning (shallow object merge;
+    /// non-object layers replace). The entry is an effect of this fiber —
+    /// unload removes it — and never affects epochs or notifications.
+    pub fn intercept(&self, name: &str, value: impl Into<Value>) -> Result<(), String> {
+        let name_buf = Self::name_buf(name);
+        let value_buf =
+            buffer::buffer_from_vec(serde_json::to_vec(&value.into()).unwrap_or_default());
+        let code = unsafe { ((*self.env).intercept)(self.handle, name_buf, value_buf) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(format!("yacordis: intercept `{name}` failed (code {code})"))
+        }
+    }
+
     /// Read a service as JSON; `None` when absent or not JSON-typed.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -144,7 +161,7 @@ impl Context {
     /// Install a sub-component from inside this component; returns the child
     /// fiber handle (usable with [`Context::fiber_dispose`]).
     pub fn component<P: Component>(&self, component: P, config: &Value) -> Result<u64, String> {
-        let manifest = build_manifest(component.name(), &component.inject());
+        let manifest = build_manifest(component.name(), &component.inject(), &component.provides());
         let apply =
             Callback::apply(move |ctx, config| component.apply(ctx, config).map_err(|e| e.0));
         let config_buf = buffer::buffer_from_vec(serde_json::to_vec(config).unwrap_or_default());
@@ -386,12 +403,17 @@ impl EffectHandle {
 }
 
 /// Serialize a component manifest for the boundary.
-pub(crate) fn build_manifest(name: Option<&str>, inject: &Inject) -> RawBuffer {
+pub(crate) fn build_manifest(
+    name: Option<&str>,
+    inject: &Inject,
+    provides: &[String],
+) -> RawBuffer {
     let required: Vec<&str> = inject.required_names().collect();
     let optional: Vec<&str> = inject.optional_names().collect();
     let doc = json!({
         "name": name,
         "inject": { "required": required, "optional": optional },
+        "provides": provides,
         "abi": crate::ABI_VERSION,
     });
     buffer::buffer_from_vec(serde_json::to_vec(&doc).unwrap_or_default())
@@ -468,6 +490,12 @@ mod tests {
     }
 
     unsafe extern "C" fn provide(_ctx: u64, name: RawBuffer, value: RawBuffer) -> i32 {
+        take(name);
+        take(value);
+        0
+    }
+
+    unsafe extern "C" fn intercept(_ctx: u64, name: RawBuffer, value: RawBuffer) -> i32 {
         take(name);
         take(value);
         0
@@ -550,6 +578,7 @@ mod tests {
         dispose_handle: ok,
         provide,
         set: provide,
+        intercept,
         get,
         has,
         emit,
@@ -575,6 +604,7 @@ mod tests {
             .expect("register an effect");
         ctx.provide("svc", json!({ "a": 1 })).expect("provide");
         ctx.set("svc", json!({ "a": 2 })).expect("set");
+        ctx.intercept("svc", json!({ "a": 3 })).expect("intercept");
         assert_eq!(ctx.get("svc"), Some(json!({ "answer": 42 })));
         assert!(ctx.has("svc"));
         ctx.emit("evt", &json!([1, 2]));
