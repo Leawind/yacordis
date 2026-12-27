@@ -2,8 +2,8 @@ use std::io::Cursor;
 
 use serde_json::json;
 use yacordis_ipc::{
-    MAX_FRAME_BYTES, constant_time_eq, generate_token, inject_of, parse_manifest, read_frame,
-    write_frame,
+    MAX_FRAME_BYTES, constant_time_eq, generate_token, inject_of, parse_inject, parse_manifest,
+    parse_schema, read_frame, write_frame,
 };
 
 #[test]
@@ -78,4 +78,76 @@ fn parse_manifest_accepts_array_and_structured_inject() {
     assert!(parse_manifest(&json!("not-an-object")).is_err());
     assert!(parse_manifest(&json!({ "inject": 42 })).is_err());
     assert!(parse_manifest(&json!({ "provides": [123] })).is_err());
+}
+
+#[test]
+fn parse_inject_supports_null_array_and_object() {
+    let (req, opt) = parse_inject(&json!(null)).expect("null");
+    assert!(req.is_empty() && opt.is_empty());
+
+    let (req, opt) = parse_inject(&json!(["a", "b"])).expect("array");
+    assert_eq!(req, vec!["a", "b"]);
+    assert!(opt.is_empty());
+
+    let (req, opt) =
+        parse_inject(&json!({ "required": ["db"], "optional": ["cache"] })).expect("object");
+    assert_eq!(req, vec!["db"]);
+    assert_eq!(opt, vec!["cache"]);
+
+    assert!(parse_inject(&json!(123)).is_err());
+    assert!(parse_inject(&json!({ "required": "db" })).is_err());
+}
+
+#[test]
+fn parse_schema_covers_supported_types_bounds_defaults_and_errors() {
+    let schema = parse_schema(&json!({
+        "type": "object",
+        "required": ["name", "extra_req"],
+        "properties": {
+            "name": { "type": "string", "minLength": 2, "maxLength": 10 },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 8080 },
+            "ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "flag": { "type": "boolean" },
+            "mode": { "enum": ["fast", "safe"] },
+            "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 3 }
+        }
+    }))
+    .expect("parse full schema");
+
+    let resolved = schema
+        .resolve(&json!({
+            "name": "ok",
+            "extra_req": 123,
+            "ratio": 0.5,
+            "flag": true,
+            "mode": "fast",
+            "tags": ["a"]
+        }))
+        .expect("valid config");
+    assert_eq!(resolved["port"], json!(8080));
+
+    // Reject unknown field by default.
+    assert!(
+        !schema
+            .validate(&json!({ "name": "ok", "extra_req": 1, "unknown": true }))
+            .is_empty()
+    );
+    // Reject string too short, out-of-range integer, bad enum, bad array length.
+    assert!(
+        !schema
+            .validate(&json!({ "name": "x", "extra_req": 1, "port": 0, "mode": "bad", "tags": [] }))
+            .is_empty()
+    );
+
+    // additionalProperties: true allows unknown fields.
+    let open = parse_schema(&json!({ "type": "object", "additionalProperties": true }))
+        .expect("open schema");
+    assert!(open.validate(&json!({ "anything": 1 })).is_empty());
+
+    // Error paths.
+    assert!(parse_schema(&json!("bad")).is_err());
+    assert!(parse_schema(&json!({ "type": "unknown" })).is_err());
+    assert!(parse_schema(&json!({ "enum": "not-array" })).is_err());
+    assert!(parse_schema(&json!({ "type": "string", "minLength": -1 })).is_err());
+    assert!(parse_schema(&json!({ "type": "object", "required": [1] })).is_err());
 }

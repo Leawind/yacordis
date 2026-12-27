@@ -12,7 +12,7 @@ import {
   PROTOCOL_VERSION,
   writeFrame,
 } from './protocol.mjs'
-import { Context, normalizeComponent, validateConfig } from './sdk.mjs'
+import { Context, normalizeComponent, normalizeInject, validateConfig } from './sdk.mjs'
 
 const SDK_SPECIFIER = '@yacordis/sdk'
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -59,6 +59,7 @@ class GuestRuntime {
   #nextReqId = 1
   #nextHandleId = 1
   #nextCallbackId = 1
+  #nextRpcId = 1
   // Guest mints even context ids (2, 4, 6, ...); host mints odd (1, 3, 5, ...).
   #nextCtxId = 2
   #pendingReplies = new Map()
@@ -66,6 +67,7 @@ class GuestRuntime {
   #frameControllers = new Map()
   #ctxControllers = new Map()
   #ctxToRoot = new Map()
+  #ownCtxIds = new Set()
   #rootComponent
   #shuttingDown = false
 
@@ -76,6 +78,15 @@ class GuestRuntime {
 
   nextHandleId() {
     return this.#nextHandleId++
+  }
+
+  nextRpcId() {
+    return this.#nextRpcId++
+  }
+
+  currentCaller() {
+    const store = this.#als.getStore()
+    return store ? store.callerCtx : undefined
   }
 
   nextContextId() {
@@ -93,6 +104,7 @@ class GuestRuntime {
   inheritContextSignal(newCtxId, parentCtxId) {
     const rootId = this.#ctxToRoot.get(parentCtxId) ?? parentCtxId
     this.#ctxToRoot.set(newCtxId, rootId)
+    this.#ownCtxIds.add(newCtxId)
   }
 
   #getContextController(ctxId) {
@@ -105,9 +117,26 @@ class GuestRuntime {
     return controller
   }
 
-  #makeContext(ctxId) {
+  #makeContext(ctxId, { isTransient = false } = {}) {
     const controller = this.#getContextController(ctxId)
-    const fiber = Object.freeze({ signal: controller.signal })
+    const runtime = this
+    const fiber = Object.freeze({
+      signal: controller.signal,
+      middleware(name, handler, options = {}) {
+        const ctx = new Context(runtime, ctxId, fiber)
+        return ctx.middleware(name, handler, { ...options, scope: 'fiber' })
+      },
+      onUpdate(handler, options = {}) {
+        const ctx = new Context(runtime, ctxId, fiber)
+        return ctx.middleware('update', handler, { ...options, scope: 'fiber' })
+      },
+      setInject(deps) {
+        return runtime.setContextInject(ctxId, deps)
+      },
+    })
+    if (!isTransient) {
+      this.#ownCtxIds.add(ctxId)
+    }
     return new Context(this, ctxId, fiber)
   }
 
@@ -162,6 +191,14 @@ class GuestRuntime {
     await this.call('fiber_update', { handle_id: handleId, config }, 0)
   }
 
+  async setFiberInject(handleId, deps) {
+    await this.call('fiber_set_inject', { handle_id: handleId, inject: normalizeInject(deps) }, 0)
+  }
+
+  async setContextInject(ctxId, deps) {
+    await this.call('fiber_set_inject', { inject: normalizeInject(deps) }, ctxId)
+  }
+
   async fiberState(handleId) {
     const state = await this.call('fiber_state', { handle_id: handleId }, 0)
     return state ?? 'disposed'
@@ -213,14 +250,26 @@ class GuestRuntime {
   }
 
   async #handleInvoke(msg) {
-    const { frame_id: frameId, kind, callback_id: callbackId, ctx_id: ctxId, args } = msg
+    const {
+      frame_id: frameId,
+      kind,
+      callback_id: callbackId,
+      ctx_id: ctxId,
+      caller_ctx_id: callerCtxId,
+      args,
+    } = msg
     const frameController = new AbortController()
     this.#frameControllers.set(frameId, frameController)
     const pendingOps = []
+    const isTransientCaller = callerCtxId !== undefined && callerCtxId !== ctxId && !this.#ownCtxIds.has(callerCtxId)
+    const callerCtx = callerCtxId !== undefined
+      ? this.#makeContext(callerCtxId, { isTransient: isTransientCaller })
+      : undefined
     const store = {
       frameId,
       signal: frameController.signal,
       pendingOps,
+      callerCtx,
     }
 
     try {
@@ -259,12 +308,26 @@ class GuestRuntime {
           if (typeof listener !== 'function') {
             throw new Error(`unknown listener callback id ${callbackId}`)
           }
-          const ret = await listener(args)
+          const ret = await listener(args, callerCtx)
           await flushPending(pendingOps)
           if (ret !== undefined && ret !== null) {
             return { ok: true, bailed: true, value: ret }
           }
           return { ok: true, bailed: false }
+        }
+
+        if (kind === 'middleware') {
+          const handler = this.#callbacks.get(callbackId)
+          if (typeof handler !== 'function') {
+            throw new Error(`unknown middleware callback id ${callbackId}`)
+          }
+          const next = async (...nextArgs) => {
+            const nextValue = nextArgs.length > 0 ? nextArgs[0] : args
+            return await this.call('middleware_next', { value: nextValue }, ctxId)
+          }
+          const ret = await handler(args, next, callerCtx)
+          await flushPending(pendingOps)
+          return { ok: true, value: ret === undefined ? null : ret }
         }
 
         if (kind === 'disposer') {
@@ -303,6 +366,10 @@ class GuestRuntime {
       }
     } finally {
       this.#frameControllers.delete(frameId)
+      if (isTransientCaller) {
+        this.#ctxControllers.delete(callerCtxId)
+        this.#ctxToRoot.delete(callerCtxId)
+      }
     }
   }
 

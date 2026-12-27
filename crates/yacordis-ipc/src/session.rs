@@ -11,12 +11,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use yacordis::{Context, Disposer, EffectHandle, EffectOutcome, FiberHandle, FiberState};
+use yacordis::{
+    ComponentError, Context, CordisError, Disposer, EffectHandle, EffectOutcome, FiberHandle,
+    FiberState, Inject,
+};
 use yacordis_loader::blobs::{self, BlobFrame};
 
 use crate::component::IpcComponent;
 use crate::lease::SessionLease;
-use crate::protocol::{Frame, inject_of, parse_manifest, read_frame, write_frame};
+use crate::protocol::{Frame, inject_of, parse_inject, parse_manifest, read_frame, write_frame};
+use crate::schema::parse_schema;
 
 /// Optional sink receiving guest `log` calls and forwarded stdout/stderr lines.
 pub type LogSink = Arc<dyn Fn(i32, &str, &str) + Send + Sync>;
@@ -84,6 +88,19 @@ struct ActiveFrameGuard {
 impl Drop for ActiveFrameGuard {
     fn drop(&mut self) {
         self.active_frames.lock().unwrap().remove(&self.frame_id);
+    }
+}
+
+/// Removes a transient caller `Context` entry as soon as a listener or
+/// middleware invocation returns, avoiding strong reference leaks.
+struct CallerContextGuard {
+    session: Arc<IpcSession>,
+    exec_ctx_ids: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Drop for CallerContextGuard {
+    fn drop(&mut self) {
+        self.session.remove_execution_contexts(&self.exec_ctx_ids);
     }
 }
 
@@ -256,6 +273,19 @@ impl IpcSession {
         (ctx_id, exec_ctx_ids)
     }
 
+    /// Register a transient context id for the caller of a listener or
+    /// middleware invocation. The returned guard removes the entry on drop.
+    fn register_caller_context(self: &Arc<Self>, ctx: Context) -> (u64, CallerContextGuard) {
+        let (ctx_id, exec_ctx_ids) = self.register_execution_context(ctx);
+        (
+            ctx_id,
+            CallerContextGuard {
+                session: Arc::clone(self),
+                exec_ctx_ids,
+            },
+        )
+    }
+
     pub(crate) fn remove_execution_contexts(&self, exec_ctx_ids: &Arc<Mutex<Vec<u64>>>) {
         let ids: Vec<u64> = exec_ctx_ids.lock().unwrap().drain(..).collect();
         if ids.is_empty() {
@@ -347,6 +377,7 @@ impl IpcSession {
         kind: &'static str,
         callback_id: u64,
         ctx_id: u64,
+        caller_ctx_id: Option<u64>,
         args: &Value,
     ) -> Invocation {
         let Some(_gate) = self.lease.enter(kind) else {
@@ -365,7 +396,7 @@ impl IpcSession {
         };
 
         let mut blob_frame = BlobFrame::enter();
-        let request = json!({
+        let mut request = json!({
             "type": "invoke",
             "frame_id": frame_id,
             "kind": kind,
@@ -373,6 +404,9 @@ impl IpcSession {
             "ctx_id": ctx_id,
             "args": args,
         });
+        if let Some(cid) = caller_ctx_id {
+            request["caller_ctx_id"] = Value::from(cid);
+        }
         if let Err(err) = self.send_frame(&request, &[]) {
             return Invocation::Failed(format!("failed to send invoke frame: {err}"));
         }
@@ -397,8 +431,13 @@ impl IpcSession {
                                 let cb = GuestCallback::new(Arc::clone(self), disposer_id);
                                 let session = Arc::clone(self);
                                 Box::new(move || {
-                                    let _ =
-                                        session.invoke("disposer", cb.id(), ctx_id, &Value::Null);
+                                    let _ = session.invoke(
+                                        "disposer",
+                                        cb.id(),
+                                        ctx_id,
+                                        None,
+                                        &Value::Null,
+                                    );
                                 }) as Disposer
                             })
                             .collect();
@@ -417,6 +456,101 @@ impl IpcSession {
                 }
                 Err(_) => {
                     return Invocation::Failed("IPC frame channel closed".to_owned());
+                }
+            }
+        }
+    }
+
+    /// Invoke a guest middleware callback while keeping the borrowed `next`
+    /// continuation on the calling Rust stack frame.
+    pub(crate) fn invoke_middleware<N>(
+        self: &Arc<Self>,
+        callback_id: u64,
+        ctx_id: u64,
+        caller_ctx_id: u64,
+        value: Value,
+        next: N,
+    ) -> Result<Value, CordisError>
+    where
+        N: FnOnce(Value) -> Result<Value, CordisError>,
+    {
+        let Some(_gate) = self.lease.enter("middleware") else {
+            return Err(CordisError::ComponentError(ComponentError::new(
+                "component host is unloaded",
+            )));
+        };
+        if self.dead.load(Ordering::Acquire) {
+            return Err(CordisError::ComponentError(ComponentError::new(
+                "component process disconnected",
+            )));
+        }
+
+        let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel::<FrameEvent>();
+        self.active_frames.lock().unwrap().insert(frame_id, tx);
+        let _guard = ActiveFrameGuard {
+            active_frames: Arc::clone(&self.active_frames),
+            frame_id,
+        };
+
+        let mut blob_frame = BlobFrame::enter();
+        let request = json!({
+            "type": "invoke",
+            "frame_id": frame_id,
+            "kind": "middleware",
+            "callback_id": callback_id,
+            "ctx_id": ctx_id,
+            "caller_ctx_id": caller_ctx_id,
+            "args": value,
+        });
+        if let Err(err) = self.send_frame(&request, &[]) {
+            return Err(CordisError::ComponentError(ComponentError::new(format!(
+                "failed to send middleware invoke frame: {err}"
+            ))));
+        }
+
+        let mut next_slot = Some(next);
+        loop {
+            match rx.recv() {
+                Ok(FrameEvent::HostCall(call)) if call.op == "middleware_next" => {
+                    let req_id = call.req_id;
+                    let next_val = call.params.get("value").cloned().unwrap_or(Value::Null);
+                    match next_slot.take() {
+                        Some(next_fn) => match next_fn(next_val) {
+                            Ok(out) => self.send_reply(req_id, true, Some(out), None, &[]),
+                            Err(err) => {
+                                self.send_reply(req_id, false, None, Some(err.to_string()), &[])
+                            }
+                        },
+                        None => self.send_reply(
+                            req_id,
+                            false,
+                            None,
+                            Some("middleware next() may only be called once".to_owned()),
+                            &[],
+                        ),
+                    }
+                }
+                Ok(FrameEvent::HostCall(call)) => {
+                    self.handle_host_call(call);
+                }
+                Ok(FrameEvent::InvokeResult(result)) => {
+                    if result.ok {
+                        blob_frame.keep_returned(result.value.as_ref());
+                        return Ok(result.value.unwrap_or(Value::Null));
+                    }
+                    let message = result
+                        .error
+                        .unwrap_or_else(|| "guest middleware callback failed".to_owned());
+                    return Err(CordisError::ComponentError(ComponentError::new(message)));
+                }
+                Ok(FrameEvent::Disconnected(reason)) => {
+                    return Err(CordisError::ComponentError(ComponentError::new(reason)));
+                }
+                Err(_) => {
+                    return Err(CordisError::ComponentError(ComponentError::new(
+                        "IPC frame channel closed",
+                    )));
                 }
             }
         }
@@ -518,6 +652,42 @@ impl IpcSession {
             return Ok((Value::String(label.to_owned()), Vec::new()));
         }
 
+        if op == "fiber_set_inject" {
+            let inject_val = call.params.get("inject").cloned().unwrap_or(Value::Null);
+            let (required, optional) = parse_inject(&inject_val).map_err(|err| err.to_string())?;
+            let mut inject = Inject::none();
+            for name in required {
+                inject = inject.req(name);
+            }
+            for name in optional {
+                inject = inject.opt(name);
+            }
+            let handle_id = call.params.get("handle_id").and_then(Value::as_u64);
+            let fiber = match handle_id {
+                Some(id) if id != 0 => {
+                    let handles = self.handles.lock().unwrap();
+                    match handles.get(&id) {
+                        Some(LifecycleHandle::Fiber(fiber)) => fiber.clone(),
+                        _ => return Err(format!("unknown fiber handle `{id}`")),
+                    }
+                }
+                _ => {
+                    let entry = self.context_entry(call.ctx_id).ok_or_else(|| {
+                        format!("unknown or disposed context id `{}`", call.ctx_id)
+                    })?;
+                    entry.ctx.fiber()
+                }
+            };
+            fiber.set_inject(inject).map_err(|err| err.to_string())?;
+            return Ok((Value::Null, Vec::new()));
+        }
+
+        if op == "middleware_next" {
+            return Err(
+                "middleware_next called outside an active middleware invocation".to_owned(),
+            );
+        }
+
         let entry = self
             .context_entry(call.ctx_id)
             .ok_or_else(|| format!("unknown or disposed context id `{}`", call.ctx_id))?;
@@ -588,8 +758,16 @@ impl IpcSession {
                 let session = Arc::clone(self);
                 let listener_ctx_id = call.ctx_id;
                 let listener_name = name.clone();
-                let listener_fn = move |_event_ctx: &Context, args: &Value| -> Option<Value> {
-                    match session.invoke("listener", cb.id(), listener_ctx_id, args) {
+                let listener_fn = move |event_ctx: &Context, args: &Value| -> Option<Value> {
+                    let (caller_ctx_id, _caller_guard) =
+                        session.register_caller_context(event_ctx.clone());
+                    match session.invoke(
+                        "listener",
+                        cb.id(),
+                        listener_ctx_id,
+                        Some(caller_ctx_id),
+                        args,
+                    ) {
                         Invocation::Ok { bailed, value } => {
                             if bailed {
                                 value
@@ -636,6 +814,76 @@ impl IpcSession {
                     None => Ok((json!({ "bailed": false, "value": null }), Vec::new())),
                 }
             }
+            "middleware" => {
+                let scope = call.params["scope"].as_str().unwrap_or("global");
+                let name = required_str(&call.params, "name")?;
+                let callback_id = call.params["callback_id"]
+                    .as_u64()
+                    .ok_or_else(|| "middleware requires numeric `callback_id`".to_owned())?;
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| "middleware requires numeric `handle_id`".to_owned())?;
+                let prepend = call.params["prepend"].as_bool().unwrap_or(false);
+                let cb = GuestCallback::new(Arc::clone(self), callback_id);
+                let session = Arc::clone(self);
+                let mw_ctx_id = call.ctx_id;
+                let mw_fn =
+                    move |event_ctx: &Context,
+                          value: Value,
+                          next: Box<dyn FnOnce(Value) -> Result<Value, CordisError> + '_>|
+                          -> Result<Value, CordisError> {
+                        let (caller_ctx_id, _caller_guard) =
+                            session.register_caller_context(event_ctx.clone());
+                        session.invoke_middleware(cb.id(), mw_ctx_id, caller_ctx_id, value, next)
+                    };
+                let handle = if scope == "fiber" {
+                    let emitter = ctx.fiber_events();
+                    if prepend {
+                        emitter
+                            .middleware_prepend(name, mw_fn)
+                            .map_err(|err| err.to_string())?
+                    } else {
+                        emitter
+                            .middleware(name, mw_fn)
+                            .map_err(|err| err.to_string())?
+                    }
+                } else if prepend {
+                    ctx.middleware_prepend(name, mw_fn)
+                        .map_err(|err| err.to_string())?
+                } else {
+                    ctx.middleware(name, mw_fn).map_err(|err| err.to_string())?
+                };
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .insert(handle_id, LifecycleHandle::Effect(handle));
+                Ok((Value::Null, Vec::new()))
+            }
+            "waterfall" => {
+                let scope = call.params["scope"].as_str().unwrap_or("global");
+                let name = required_str(&call.params, "name")?;
+                let init = call.params.get("init").cloned().unwrap_or(Value::Null);
+                let result = if scope == "fiber" {
+                    ctx.fiber_events()
+                        .waterfall(&name, init, |v| v)
+                        .map_err(|err| err.to_string())?
+                } else {
+                    ctx.waterfall(&name, init, |v| v)
+                        .map_err(|err| err.to_string())?
+                };
+                Ok((result, Vec::new()))
+            }
+            "provide_schema" => {
+                let name = required_str(&call.params, "name")?;
+                let schema_val = call
+                    .params
+                    .get("schema")
+                    .ok_or_else(|| "provide_schema requires `schema`".to_owned())?;
+                let schema = parse_schema(schema_val).map_err(|err| err.to_string())?;
+                ctx.provide_schema(&name, schema)
+                    .map_err(|err| err.to_string())?;
+                Ok((Value::Null, Vec::new()))
+            }
             "effect" => {
                 let label = call.params["label"]
                     .as_str()
@@ -652,7 +900,7 @@ impl IpcSession {
                 let effect_ctx_id = call.ctx_id;
                 let handle = ctx
                     .effect(label, move |_| {
-                        match session.invoke("effect", cb.id(), effect_ctx_id, &Value::Null) {
+                        match session.invoke("effect", cb.id(), effect_ctx_id, None, &Value::Null) {
                             Invocation::Disposers(disposers) => Ok(EffectOutcome::Many(disposers)),
                             Invocation::Ok { .. } => Ok(EffectOutcome::None),
                             Invocation::Failed(message) => Err(message.into()),

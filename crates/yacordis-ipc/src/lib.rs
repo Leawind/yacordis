@@ -13,6 +13,7 @@ mod error;
 mod host;
 mod lease;
 mod protocol;
+mod schema;
 mod session;
 mod transport;
 
@@ -20,8 +21,10 @@ pub use error::IpcError;
 pub use host::{IpcComponentHost, IpcOptions};
 pub use protocol::{
     ENV_ENDPOINT, ENV_PROTOCOL, ENV_TOKEN, Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-    constant_time_eq, generate_token, inject_of, parse_manifest, read_frame, write_frame,
+    constant_time_eq, generate_token, inject_of, parse_inject, parse_manifest, read_frame,
+    write_frame,
 };
+pub use schema::parse_schema;
 pub use session::{LogSink, log_level};
 pub use transport::TransportKind;
 pub use yacordis_loader::{ComponentManifest, UnloadError};

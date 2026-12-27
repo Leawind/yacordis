@@ -823,3 +823,437 @@ process.exit(42)
         other => panic!("expected ProcessExited, got {other:?}"),
     }
 }
+
+#[test]
+fn middleware_waterfall_and_fiber_update_in_place() {
+    let dir = TempPluginDir::new("middleware");
+    let mw_path = dir.write(
+        "mw.mjs",
+        r#"
+export const name = 'mw-demo'
+export function apply(ctx, config) {
+  let runs = 0
+  ctx.provide('mw/stats', { runs, value: config.value, restarts: 0 })
+
+  // Global middleware + prepend ordering.
+  ctx.middleware('transform', async (val, next) => {
+    const out = await next(`${val}->append`)
+    return `${out}->append_after`
+  })
+  ctx.middleware(
+    'transform',
+    async (val, next) => {
+      const out = await next(`${val}->prepend`)
+      return `${out}->prepend_after`
+    },
+    { prepend: true },
+  )
+
+  // Calling next() twice must fail cleanly.
+  ctx.middleware('double-next', async (val, next) => {
+    await next(val)
+    return await next(val)
+  })
+
+  // Calling waterfall from Node traverses the full host chain.
+  ctx.on('run-waterfall', async (args) => {
+    return await ctx.waterfall('transform', args.init)
+  })
+
+  // Short-circuit accepted updates when `inPlace: true`; otherwise delegate to next().
+  ctx.fiber.onUpdate(async (nextConfig, next) => {
+    if (nextConfig && nextConfig.inPlace) {
+      runs += 1
+      ctx.set('mw/stats', { runs, value: nextConfig.value, restarts: 0 })
+      return nextConfig
+    }
+    return await next(nextConfig)
+  })
+
+  ctx.emit('mw/applied', { value: config.value })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let apply_count = Arc::new(Mutex::new(0usize));
+    let ac = Arc::clone(&apply_count);
+    ctx.on("mw/applied", move |_, _| {
+        *ac.lock().unwrap() += 1;
+        None
+    })
+    .unwrap();
+
+    let host = NodeLoader::load_file(&mw_path).unwrap();
+    let fiber = host.install(&ctx, json!({ "value": 1 })).unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(*apply_count.lock().unwrap(), 1);
+
+    // Verify prepend ordering and full round-trip through host waterfall.
+    let res = ctx
+        .bail("run-waterfall", &json!({ "init": "start" }))
+        .unwrap();
+    assert_eq!(
+        res,
+        json!("start->prepend->append->append_after->prepend_after")
+    );
+
+    // Verify host waterfall calls into Node middleware too.
+    let host_res = ctx
+        .waterfall("transform", json!("host"), |v| {
+            json!(format!("{}->tail", v.as_str().unwrap()))
+        })
+        .expect("host waterfall");
+    assert_eq!(
+        host_res,
+        json!("host->prepend->append->tail->append_after->prepend_after")
+    );
+
+    // Calling next() twice must return an error.
+    let double_err = ctx
+        .waterfall("double-next", json!("x"), |v| v)
+        .expect_err("double next must error");
+    assert!(
+        double_err.to_string().contains("only be called once"),
+        "unexpected error: {double_err}"
+    );
+
+    // In-place update short-circuits without re-running apply().
+    fiber
+        .update(json!({ "inPlace": true, "value": 42 }))
+        .unwrap();
+    assert_eq!(*apply_count.lock().unwrap(), 1, "must not restart");
+    assert_eq!(
+        *ctx.get::<Value>("mw/stats").unwrap(),
+        json!({ "runs": 1, "value": 42, "restarts": 0 })
+    );
+
+    // Delegating update calls next() and restarts the fiber.
+    fiber
+        .update(json!({ "inPlace": false, "value": 99 }))
+        .unwrap();
+    assert_eq!(*apply_count.lock().unwrap(), 2, "delegated update restarts");
+    assert_eq!(
+        *ctx.get::<Value>("mw/stats").unwrap(),
+        json!({ "runs": 0, "value": 99, "restarts": 0 })
+    );
+
+    fiber.dispose();
+    host.unload().unwrap();
+}
+
+#[test]
+fn dynamic_set_inject_on_self_and_child_fiber() {
+    let dir = TempPluginDir::new("set_inject");
+    let entry = dir.write(
+        "dyn_inject.mjs",
+        r#"
+export const name = 'dyn-inject'
+export function apply(ctx) {
+  ctx.provide('dyn/root-active', { ok: true })
+
+  const child = ctx.use({
+    name: 'dyn-child',
+    async apply(childCtx) {
+      const hasDep = await childCtx.has('extra-dep')
+      childCtx.provide('dyn/child-seen', { hasDep })
+    },
+  })
+
+  ctx.on('require-on-child', async () => {
+    await child.setInject(['extra-dep'])
+    return { state: await child.state() }
+  })
+
+  ctx.on('require-on-self', async () => {
+    await ctx.fiber.setInject(['self-dep'])
+    return { ok: true }
+  })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let host = NodeLoader::load_file(&entry).unwrap();
+    let fiber = host.install(&ctx, json!({})).unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(
+        *ctx.get::<Value>("dyn/child-seen").unwrap(),
+        json!({ "hasDep": false })
+    );
+
+    // Tightening child's inject moves child to Pending until extra-dep appears.
+    let res = ctx.bail("require-on-child", &json!(null)).unwrap();
+    assert_eq!(res["state"], json!("pending"));
+    assert!(!ctx.has("dyn/child-seen"));
+
+    let extra = ctx
+        .component(
+            |c: &Context, _: &Value| {
+                c.provide("extra-dep", Arc::new(json!(true)))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .unwrap();
+    assert_eq!(
+        *ctx.get::<Value>("dyn/child-seen").unwrap(),
+        json!({ "hasDep": true })
+    );
+
+    // Tightening self inject moves root fiber to Pending until self-dep appears.
+    let _ = ctx.bail("require-on-self", &json!(null)).unwrap();
+    assert_eq!(fiber.state(), FiberState::Pending);
+    assert!(!ctx.has("dyn/root-active"));
+
+    let self_dep = ctx
+        .component(
+            |c: &Context, _: &Value| {
+                c.provide("self-dep", Arc::new(json!(true)))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(
+        *ctx.get::<Value>("dyn/root-active").unwrap(),
+        json!({ "ok": true })
+    );
+
+    self_dep.dispose();
+    extra.dispose();
+    fiber.dispose();
+    host.unload().unwrap();
+}
+
+#[test]
+fn provide_schema_gates_json_services_and_reverts_on_dispose() {
+    let dir = TempPluginDir::new("provide_schema");
+    let entry = dir.write(
+        "schema_gate.mjs",
+        r#"
+export const name = 'schema-gate'
+export function apply(ctx) {
+  ctx.provideSchema('settings', {
+    type: 'object',
+    required: ['port'],
+    properties: {
+      port: { type: 'integer', minimum: 1, maximum: 65535 },
+      host: { type: 'string' },
+    },
+  })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let host = NodeLoader::load_file(&entry).unwrap();
+    let fiber = host.install(&ctx, json!({})).unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    // Invalid provide rejected by Node-registered schema.
+    assert!(
+        ctx.provide("settings", Arc::new(json!({ "port": 0 })))
+            .is_err()
+    );
+    // Valid provide accepted.
+    ctx.provide(
+        "settings",
+        Arc::new(json!({ "port": 8080, "host": "localhost" })),
+    )
+    .expect("valid settings");
+
+    // Disposing the gate reverts the schema effect so arbitrary values pass again.
+    fiber.dispose();
+    ctx.set("settings", Arc::new(json!({ "port": "anything" })))
+        .expect("schema removed after dispose");
+
+    host.unload().unwrap();
+}
+
+#[test]
+fn class_component_async_service_init_and_rollback() {
+    let dir = TempPluginDir::new("service_init");
+    let ok_path = dir.write(
+        "init_ok.mjs",
+        r#"
+import { Service } from '@yacordis/sdk'
+
+export default class InitOk {
+  static name = 'init-ok'
+  constructor(ctx, config) {
+    this.ctx = ctx
+    this.config = config
+  }
+  async [Service.init]() {
+    await new Promise((r) => setTimeout(r, 10))
+    const seed = await this.ctx.get('seed')
+    this.ctx.provide('init/value', { value: (seed?.n ?? 0) + this.config.add })
+    return () => {
+      this.ctx.emit('init/cleaned', true)
+    }
+  }
+}
+"#,
+    );
+    let fail_path = dir.write(
+        "init_fail.mjs",
+        r#"
+import { Service } from '@yacordis/sdk'
+
+export default class InitFail {
+  static name = 'init-fail'
+  constructor(ctx) {
+    this.ctx = ctx
+  }
+  async [Service.init]() {
+    this.ctx.provide('init/leaked', { bad: true })
+    await new Promise((r) => setTimeout(r, 5))
+    throw new Error('async init failed')
+  }
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    ctx.provide("seed", Arc::new(json!({ "n": 40 }))).unwrap();
+    let cleaned = Arc::new(Mutex::new(false));
+    let cleaned_clone = Arc::clone(&cleaned);
+    ctx.on("init/cleaned", move |_, _| {
+        *cleaned_clone.lock().unwrap() = true;
+        None
+    })
+    .unwrap();
+
+    let h_ok = NodeLoader::load_file(&ok_path).unwrap();
+    let f_ok = h_ok.install(&ctx, json!({ "add": 2 })).unwrap();
+    assert_eq!(f_ok.state(), FiberState::Active);
+    assert_eq!(
+        *ctx.get::<Value>("init/value").unwrap(),
+        json!({ "value": 42 })
+    );
+    f_ok.dispose();
+    assert!(
+        *cleaned.lock().unwrap(),
+        "init disposer should run on dispose"
+    );
+    h_ok.unload().unwrap();
+
+    let h_fail = NodeLoader::load_file(&fail_path).unwrap();
+    let f_fail = h_fail.install(&ctx, json!({})).unwrap();
+    assert_eq!(f_fail.state(), FiberState::Failed);
+    assert!(
+        f_fail
+            .error()
+            .unwrap_or_default()
+            .contains("async init failed")
+    );
+    assert!(!ctx.has("init/leaked"), "failed async init must roll back");
+    f_fail.dispose();
+    h_fail.unload().unwrap();
+}
+
+#[test]
+fn rpc_service_sugar_and_cross_process_caller_tracking() {
+    let dir = TempPluginDir::new("rpc_caller");
+    let provider_path = dir.write(
+        "provider.mjs",
+        r#"
+export const name = 'rpc-provider'
+export const provides = ['calc']
+export function apply(ctx) {
+  ctx.provideService(
+    'calc',
+    {
+      async add(a, b) {
+        return a + b
+      },
+      async fail(msg) {
+        throw new Error(`rpc-boom:${msg}`)
+      },
+      async track(tag) {
+        // Attach a resource directly to the remote caller's fiber!
+        if (!this.caller) {
+          throw new Error('missing caller context')
+        }
+        this.caller.provide(`tracked/${tag}`, { owner: tag })
+        return { attached: true }
+      },
+    },
+    { metadata: { version: 1 } },
+  )
+}
+"#,
+    );
+    let consumer_path = dir.write(
+        "consumer.mjs",
+        r#"
+export const name = 'rpc-consumer'
+export const inject = ['calc']
+export async function apply(ctx) {
+  const calc = ctx.service('calc')
+  const sum = await calc.add(19, 23)
+  let errMsg = null
+  try {
+    await calc.fail('bad-input')
+  } catch (err) {
+    errMsg = err.message
+  }
+  const tracked = await calc.track('alice')
+  ctx.provide('consumer/result', { sum, errMsg, tracked })
+}
+"#,
+    );
+
+    let (cores_before, fibers_before) = yacordis::test_support::live_objects();
+    {
+        let ctx = Context::new();
+        let provider = NodeLoader::load_file(&provider_path).unwrap();
+        let consumer = NodeLoader::load_file(&consumer_path).unwrap();
+
+        let f_provider = provider.install(&ctx, json!({})).unwrap();
+        let f_consumer = consumer.install(&ctx, json!({})).unwrap();
+        assert_eq!(f_provider.state(), FiberState::Active);
+        assert_eq!(f_consumer.state(), FiberState::Active);
+
+        assert_eq!(
+            *ctx.get::<Value>("consumer/result").unwrap(),
+            json!({
+                "sum": 42,
+                "errMsg": "rpc-boom:bad-input",
+                "tracked": { "attached": true },
+            })
+        );
+        // The resource attached via provider's `this.caller` lives on the consumer fiber.
+        assert_eq!(
+            *ctx.get::<Value>("tracked/alice").unwrap(),
+            json!({ "owner": "alice" })
+        );
+
+        // Verify isolation keeps separate RPC instances apart.
+        let iso = ctx.isolate("calc");
+        assert!(!iso.has("calc"));
+
+        // Disposing the consumer automatically withdraws the effect the provider attached to `this.caller`!
+        f_consumer.dispose();
+        assert!(
+            !ctx.has("tracked/alice"),
+            "caller-owned effect must revert when consumer fiber disposes"
+        );
+        assert!(ctx.has("calc"), "provider remains active");
+
+        f_provider.dispose();
+        consumer.unload().unwrap();
+        provider.unload().unwrap();
+    }
+    let (cores_after, fibers_after) = yacordis::test_support::live_objects();
+    assert_eq!(
+        cores_after, cores_before,
+        "no Core leaked across caller_ctx_id"
+    );
+    assert_eq!(
+        fibers_after, fibers_before,
+        "no Fiber leaked across caller_ctx_id"
+    );
+}

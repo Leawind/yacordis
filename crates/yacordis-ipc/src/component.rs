@@ -119,7 +119,7 @@ impl Component for IpcComponent {
             return Err(ComponentError::new(err.to_string()));
         }
 
-        match session.invoke("apply", self.apply_callback_id, ctx_id, config) {
+        match session.invoke("apply", self.apply_callback_id, ctx_id, None, config) {
             Invocation::Ok { .. } => {
                 // END bookend: runs FIRST in reverse teardown order, aborting
                 // `ctx.fiber.signal` on the guest immediately when unload starts.

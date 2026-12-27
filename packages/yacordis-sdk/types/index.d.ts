@@ -39,6 +39,17 @@ export interface EventOptions {
   prepend?: boolean
 }
 
+export interface MiddlewareOptions {
+  prepend?: boolean
+  scope?: 'global' | 'fiber'
+}
+
+export type MiddlewareHandler<Value = any, Ret = Value> = (
+  value: Value,
+  next: (nextValue?: Value) => Promise<Value>,
+  caller?: Context,
+) => Ret | Promise<Ret>
+
 export type Disposer = () => void | Promise<void>
 
 export interface AsyncDisposable<T = Disposer> extends PromiseLike<T> {
@@ -49,17 +60,64 @@ export interface FiberHandle extends PromiseLike<FiberHandle> {
   (): Promise<boolean>
   dispose(): Promise<boolean>
   update(config: unknown): Promise<void>
+  setInject(deps: InjectDeclaration): Promise<void>
   state(): Promise<'pending' | 'active' | 'failed' | 'disposed'>
 }
 
 export interface ContextFiber {
   readonly signal: AbortSignal
+  middleware<Value = any, Ret = Value>(
+    name: string,
+    handler: MiddlewareHandler<Value, Ret>,
+    options?: Omit<MiddlewareOptions, 'scope'>,
+  ): AsyncDisposable<AsyncDisposable>
+  onUpdate<Config = any, Ret = Config>(
+    handler: MiddlewareHandler<Config, Ret>,
+    options?: Omit<MiddlewareOptions, 'scope'>,
+  ): AsyncDisposable<AsyncDisposable>
+  setInject(deps: InjectDeclaration): Promise<void>
+}
+
+export interface JsonSchema {
+  type?: 'any' | 'boolean' | 'string' | 'number' | 'integer' | 'array' | 'object'
+  enum?: unknown[]
+  minLength?: number
+  maxLength?: number
+  minimum?: number
+  maximum?: number
+  items?: JsonSchema
+  minItems?: number
+  maxItems?: number
+  properties?: Record<string, JsonSchema>
+  required?: string[]
+  default?: unknown
+  additionalProperties?: boolean
+}
+
+export interface RpcServiceOptions {
+  metadata?: Record<string, unknown>
+  event?: string
+}
+
+export interface RpcMethodContext {
+  readonly ctx: Context
+  readonly caller?: Context
+  readonly signal: AbortSignal
+}
+
+export type RpcMethods = Record<string, (this: RpcMethodContext, ...args: any[]) => any>
+
+export type RpcProxy<T = Record<string, (...args: any[]) => Promise<any>>> = {
+  [K in keyof T]: T[K] extends (...args: infer A) => infer R
+    ? (...args: A) => Promise<Awaited<R>>
+    : (...args: any[]) => Promise<any>
 }
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | number
 
 export type EventListener<Args = any, Ret = any> = (
   args: Args,
+  caller?: Context,
 ) => Ret | Promise<Ret>
 
 export type EffectSetup = () =>
@@ -94,9 +152,17 @@ export type Component<Config = any> =
 
 export interface Context {
   readonly fiber: ContextFiber
+  readonly caller?: Context
   provide(name: string, value: unknown): AsyncDisposable<AsyncDisposable>
   set(name: string, value: unknown): AsyncDisposable<AsyncDisposable>
   intercept(name: string, patch: unknown): AsyncDisposable<AsyncDisposable>
+  provideSchema(name: string, schema: JsonSchema): AsyncDisposable<AsyncDisposable>
+  provideService(
+    name: string,
+    methods: RpcMethods,
+    options?: RpcServiceOptions,
+  ): AsyncDisposable<AsyncDisposable>
+  service<T = Record<string, (...args: any[]) => Promise<any>>>(name: string): RpcProxy<T>
   get<T = unknown>(name: string): Promise<T | undefined>
   has(name: string): Promise<boolean>
   on<Args = any, Ret = any>(
@@ -110,6 +176,12 @@ export interface Context {
   ): AsyncDisposable<AsyncDisposable>
   emit(name: string, args?: unknown): AsyncDisposable<AsyncDisposable>
   bail<T = unknown>(name: string, args?: unknown): Promise<T | undefined>
+  middleware<Value = any, Ret = Value>(
+    name: string,
+    handler: MiddlewareHandler<Value, Ret>,
+    options?: MiddlewareOptions,
+  ): AsyncDisposable<AsyncDisposable>
+  waterfall<Value = any>(name: string, init?: Value): Promise<Value>
   effect(setup: EffectSetup): AsyncDisposable<AsyncDisposable>
   effect(label: string, setup: EffectSetup): AsyncDisposable<AsyncDisposable>
   use<Config = any>(component: Component<Config>, config?: Config): FiberHandle
@@ -129,6 +201,10 @@ export function defineComponent<C extends ComponentObject>(component: C): C
 
 export const Component: {
   define: typeof defineComponent
+}
+
+export const Service: {
+  readonly init: unique symbol
 }
 
 export const logLevel: {

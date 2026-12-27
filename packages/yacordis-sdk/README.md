@@ -26,4 +26,6 @@ export function apply(ctx, config) {
 }
 ```
 
-Write/registration methods (`provide`, `set`, `intercept`, `on`, `once`, `emit`, `effect`, `use`, `inject`, `isolate`, `log`) execute optimistically over the FIFO channel and flush before the enclosing callback completes. Host query methods (`get`, `has`, `bail`, `writeBlob`, `readBlob`, `releaseBlob`) return promises.
+Write/registration methods (`provide`, `set`, `intercept`, `provideSchema`, `provideService`, `on`, `once`, `emit`, `middleware`, `effect`, `use`, `inject`, `isolate`, `log`) execute optimistically over the FIFO channel and flush before the enclosing callback completes. Host query methods (`get`, `has`, `bail`, `waterfall`, `writeBlob`, `readBlob`, `releaseBlob`) and dynamic inject updates (`ctx.fiber.setInject`, `fiber.setInject`) return promises.
+
+Class components may define an async `[Service.init]()` hook to perform asynchronous setup after construction and return cleanup disposers. Listeners and middleware receive the transient caller `Context` as their trailing argument (also readable via `ctx.caller`). `ctx.fiber.onUpdate(handler)` intercepts accepted config updates so a plugin can apply changes in place without restarting by skipping `next()`. `ctx.provideService(name, methods)` and `ctx.service(name)` wrap JSON metadata and `bail` events as an RPC proxy while preserving caller context tracking.

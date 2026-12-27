@@ -152,6 +152,40 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Parse an `inject` declaration into `(required, optional)` service name lists.
+///
+/// Accepts `null`, `string[]` (all required), or `{ "required": string[], "optional": string[] }`.
+pub fn parse_inject(value: &Value) -> Result<(Vec<String>, Vec<String>), IpcError> {
+    match value {
+        Value::Null => Ok((Vec::new(), Vec::new())),
+        Value::Array(arr) => Ok((parse_string_array(arr, "inject")?, Vec::new())),
+        Value::Object(map) => {
+            let req = match map.get("required") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => parse_string_array(arr, "inject.required")?,
+                Some(_) => {
+                    return Err(IpcError::Manifest(
+                        "manifest `inject.required` must be a string array".to_owned(),
+                    ));
+                }
+            };
+            let opt = match map.get("optional") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => parse_string_array(arr, "inject.optional")?,
+                Some(_) => {
+                    return Err(IpcError::Manifest(
+                        "manifest `inject.optional` must be a string array".to_owned(),
+                    ));
+                }
+            };
+            Ok((req, opt))
+        }
+        _ => Err(IpcError::Manifest(
+            "manifest `inject` must be an array or { required, optional } object".to_owned(),
+        )),
+    }
+}
+
 /// Parse a component manifest JSON value.
 ///
 /// Accepts `inject` as:
@@ -173,34 +207,8 @@ pub fn parse_manifest(doc: &Value) -> Result<ComponentManifest, IpcError> {
     };
 
     let (required, optional) = match obj.get("inject") {
-        None | Some(Value::Null) => (Vec::new(), Vec::new()),
-        Some(Value::Array(arr)) => (parse_string_array(arr, "inject")?, Vec::new()),
-        Some(Value::Object(map)) => {
-            let req = match map.get("required") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(arr)) => parse_string_array(arr, "inject.required")?,
-                Some(_) => {
-                    return Err(IpcError::Manifest(
-                        "manifest `inject.required` must be a string array".to_owned(),
-                    ));
-                }
-            };
-            let opt = match map.get("optional") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(arr)) => parse_string_array(arr, "inject.optional")?,
-                Some(_) => {
-                    return Err(IpcError::Manifest(
-                        "manifest `inject.optional` must be a string array".to_owned(),
-                    ));
-                }
-            };
-            (req, opt)
-        }
-        Some(_) => {
-            return Err(IpcError::Manifest(
-                "manifest `inject` must be an array or { required, optional } object".to_owned(),
-            ));
-        }
+        None => (Vec::new(), Vec::new()),
+        Some(inject_val) => parse_inject(inject_val)?,
     };
 
     let provides = match obj.get("provides") {

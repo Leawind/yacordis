@@ -22,6 +22,10 @@ export const Component = Object.freeze({
   define: defineComponent,
 })
 
+export const Service = Object.freeze({
+  init: Symbol.for('yacordis.service.init'),
+})
+
 export function normalizeInject(inject) {
   if (inject == null) {
     return { required: [], optional: [] }
@@ -82,7 +86,13 @@ export function normalizeComponent(input) {
   let applyFn
   if (typeof target === 'function') {
     if (isClassConstructor(target)) {
-      applyFn = (ctx, config) => new target(ctx, config)
+      applyFn = async (ctx, config) => {
+        const instance = new target(ctx, config)
+        if (instance && typeof instance[Service.init] === 'function') {
+          return await instance[Service.init]()
+        }
+        return undefined
+      }
     } else {
       applyFn = (ctx, config) => target(ctx, config)
     }
@@ -157,6 +167,7 @@ function makeFiberHandle(ackPromise, ops) {
   const settled = attachNoopCatch(ackPromise.then(() => handle))
   handle.dispose = dispose
   handle.update = (config) => ops.update(config)
+  handle.setInject = (deps) => ops.setInject(deps)
   handle.state = () => ops.state()
   handle.then = (onFulfilled, onRejected) => settled.then(onFulfilled, onRejected)
   handle.catch = (onRejected) => settled.catch(onRejected)
@@ -179,6 +190,10 @@ export class Context {
     return this.#fiber
   }
 
+  get caller() {
+    return this.#runtime.currentCaller()
+  }
+
   #optimistic(op, params, disposeFn) {
     const promise = this.#runtime.callOptimistic(op, params, this.#ctxId)
     return makeAsyncDisposable(promise, disposeFn ?? (() => Promise.resolve(false)))
@@ -194,6 +209,78 @@ export class Context {
 
   intercept(name, patch) {
     return this.#optimistic('intercept', { name: String(name), value: patch ?? null })
+  }
+
+  provideSchema(name, schema) {
+    return this.#optimistic('provide_schema', { name: String(name), schema })
+  }
+
+  provideService(name, methods, options = {}) {
+    if (!methods || typeof methods !== 'object') {
+      throw new TypeError('provideService methods must be an object')
+    }
+    const serviceName = String(name)
+    const eventName = typeof options.event === 'string' && options.event.length > 0
+      ? options.event
+      : `rpc/${serviceName}#${this.#runtime.nextRpcId()}`
+    const methodNames = Object.keys(methods).filter((key) => typeof methods[key] === 'function')
+    const off = this.on(eventName, async (call, caller) => {
+      if (!call || typeof call.method !== 'string') {
+        return { ok: false, error: `invalid RPC call for service "${serviceName}"` }
+      }
+      const fn = methods[call.method]
+      if (typeof fn !== 'function') {
+        return { ok: false, error: `unknown method "${call.method}" on service "${serviceName}"` }
+      }
+      const args = Array.isArray(call.args) ? call.args : []
+      try {
+        const value = await fn.apply(
+          { ctx: this, caller, signal: this.#fiber.signal },
+          args,
+        )
+        return { ok: true, value: value === undefined ? null : value }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    })
+    const provided = this.provide(serviceName, {
+      ...(options.metadata && typeof options.metadata === 'object' ? options.metadata : {}),
+      $rpc: { event: eventName, methods: methodNames },
+    })
+    const ready = Promise.all([off, provided])
+    return makeAsyncDisposable(ready, () => off())
+  }
+
+  service(name) {
+    const serviceName = String(name)
+    const ctx = this
+    return new Proxy(Object.create(null), {
+      get(_target, prop) {
+        if (
+          typeof prop !== 'string' ||
+          prop === 'then' ||
+          prop === 'catch' ||
+          prop === 'finally' ||
+          prop === 'toJSON'
+        ) {
+          return undefined
+        }
+        return async (...args) => {
+          const meta = await ctx.get(serviceName)
+          if (!meta || !meta.$rpc || typeof meta.$rpc.event !== 'string') {
+            throw new Error(`service "${serviceName}" is not available or does not expose RPC`)
+          }
+          const reply = await ctx.bail(meta.$rpc.event, { method: prop, args })
+          if (!reply || typeof reply !== 'object') {
+            throw new Error(`service "${serviceName}" did not respond to "${prop}"`)
+          }
+          if (!reply.ok) {
+            throw new Error(reply.error || `RPC call "${serviceName}.${prop}" failed`)
+          }
+          return reply.value
+        }
+      },
+    })
   }
 
   async get(name) {
@@ -251,6 +338,34 @@ export class Context {
     return result && result.bailed ? result.value : undefined
   }
 
+  middleware(name, handler, options = {}) {
+    if (typeof handler !== 'function') {
+      throw new TypeError('middleware handler must be a function')
+    }
+    const callbackId = this.#runtime.registerCallback(handler)
+    const handleId = this.#runtime.nextHandleId()
+    const promise = this.#runtime.callOptimistic(
+      'middleware',
+      {
+        scope: options && options.scope === 'fiber' ? 'fiber' : 'global',
+        name: String(name),
+        callback_id: callbackId,
+        handle_id: handleId,
+        prepend: Boolean(options && options.prepend),
+      },
+      this.#ctxId,
+    )
+    return makeAsyncDisposable(promise, () => this.#runtime.disposeHandle(handleId))
+  }
+
+  async waterfall(name, init = null) {
+    return await this.#runtime.call(
+      'waterfall',
+      { scope: 'global', name: String(name), init: init ?? null },
+      this.#ctxId,
+    )
+  }
+
   effect(labelOrSetup, maybeSetup) {
     let label = 'effect'
     let setup = labelOrSetup
@@ -295,6 +410,7 @@ export class Context {
     return makeFiberHandle(promise, {
       dispose: () => this.#runtime.disposeFiber(handleId),
       update: (nextConfig) => this.#runtime.updateFiber(handleId, nextConfig ?? null),
+      setInject: (deps) => this.#runtime.setFiberInject(handleId, deps),
       state: () => this.#runtime.fiberState(handleId),
     })
   }
