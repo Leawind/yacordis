@@ -66,9 +66,13 @@ thread_local! {
 struct Task {
     id: u64,
     cancelled: AtomicBool,
+    finished: AtomicBool,
     callback: Mutex<Option<Box<dyn FnMut() + Send>>>,
     interval: Option<Duration>,
     done: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// Scope effect handle, retired when the task finishes or is cancelled
+    /// so long-lived fibers do not accumulate spent batches.
+    effect: Mutex<Option<yacordis::EffectHandle>>,
     /// Whether the callback is executing on the wheel thread right now.
     /// Unload waits for it to return before rolling back
     /// (drain-before-rollback), so component code never runs
@@ -83,6 +87,13 @@ impl Task {
         if let Some(sender) = self.done.lock().unwrap().take() {
             // Dropping the sender wakes a `sleep` waiting on this task.
             drop(sender);
+        }
+    }
+
+    fn retire_effect(&self) {
+        let effect = self.effect.lock().unwrap().take();
+        if let Some(effect) = effect {
+            effect.dispose();
         }
     }
 
@@ -136,6 +147,7 @@ struct WheelState {
 pub struct TimerWheel {
     state: Mutex<WheelState>,
     signal: Condvar,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl TimerWheel {
@@ -147,12 +159,14 @@ impl TimerWheel {
                 shutdown: false,
             }),
             signal: Condvar::new(),
+            thread: Mutex::new(None),
         });
         let thread_wheel = wheel.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("yacordis-timer".into())
             .spawn(move || thread_wheel.drive())
             .expect("yacordis-timer: spawn wheel thread");
+        *wheel.thread.lock().unwrap() = Some(handle);
         wheel
     }
 
@@ -189,17 +203,6 @@ impl TimerWheel {
                     if entry.task.cancelled.load(Ordering::SeqCst) {
                         continue;
                     }
-                    if let Some(period) = entry.task.interval {
-                        // Re-arm before running so the callback can
-                        // observe periodicity even when it is slow.
-                        let next = Entry {
-                            deadline: Instant::now() + period,
-                            seq: state.seq,
-                            task: entry.task.clone(),
-                        };
-                        state.seq += 1;
-                        state.heap.push(next);
-                    }
                     due.push(entry.task.clone());
                 }
             }
@@ -235,9 +238,27 @@ impl TimerWheel {
                     task.cancelled.store(true, Ordering::SeqCst);
                 }
                 // Interval timers keep their callback for the next tick;
-                // one-shot timers hand it to the `done` waiter below.
-                if task.interval.is_some() && !panicked {
-                    *task.callback.lock().unwrap() = callback;
+                // one-shot timers mark finished and hand off to `done`.
+                if let Some(period) = task.interval {
+                    if !panicked {
+                        *task.callback.lock().unwrap() = callback;
+                        // Re-arm after the callback runs so a zero-duration
+                        // interval cannot livelock inside the state lock.
+                        if !task.cancelled.load(Ordering::SeqCst) {
+                            let mut state = self.state.lock().unwrap();
+                            if !state.shutdown && !task.cancelled.load(Ordering::SeqCst) {
+                                let seq = state.seq;
+                                state.seq += 1;
+                                state.heap.push(Entry {
+                                    deadline: Instant::now() + period,
+                                    seq,
+                                    task: task.clone(),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    task.finished.store(true, Ordering::SeqCst);
                 }
                 // Unconditional: a stuck in-flight flag would block the
                 // unload drain forever.
@@ -251,6 +272,9 @@ impl TimerWheel {
                     if let Some(sender) = task.done.lock().unwrap().take() {
                         let _ = sender.send(());
                     }
+                    task.retire_effect();
+                } else if panicked {
+                    task.retire_effect();
                 }
             }
         }
@@ -275,13 +299,21 @@ impl TimerWheel {
     }
 
     fn shutdown(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.shutdown = true;
-        // Cancel every pending task (wakes sleepers), then wake the thread.
-        while let Some(entry) = state.heap.pop() {
-            entry.task.cancel();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.shutdown = true;
+            // Cancel every pending task (wakes sleepers), then wake the thread.
+            while let Some(entry) = state.heap.pop() {
+                entry.task.cancel();
+            }
+            self.signal.notify_all();
         }
-        self.signal.notify_all();
+        let handle = self.thread.lock().unwrap().take();
+        if let Some(handle) = handle {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -301,12 +333,13 @@ impl CancelHandle {
     /// Cancel the timer. Already-fired or cancelled timers ignore this.
     pub fn cancel(&self) {
         self.task.cancel();
+        self.task.retire_effect();
     }
 
     /// Whether the timer has not fired and was not cancelled.
     #[must_use]
     pub fn is_pending(&self) -> bool {
-        !self.task.cancelled.load(Ordering::SeqCst)
+        !self.task.cancelled.load(Ordering::SeqCst) && !self.task.finished.load(Ordering::SeqCst)
     }
 }
 
@@ -371,6 +404,7 @@ impl TimerContextExt for Context {
         let task = Arc::new(Task {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             callback: Mutex::new(Some(Box::new(move || {
                 if let Some(callback) = callback.take() {
                     callback();
@@ -378,6 +412,7 @@ impl TimerContextExt for Context {
             }))),
             interval: None,
             done: Mutex::new(None),
+            effect: Mutex::new(None),
             inflight: Mutex::new(false),
             inflight_signal: Condvar::new(),
         });
@@ -387,15 +422,21 @@ impl TimerContextExt for Context {
         // rollback continues — no component code runs concurrently with
         // disposers.
         let effect_task = task.clone();
-        self.effect("timer/timeout", move |_| {
-            let disposer: Disposer = Box::new(move || {
-                effect_task.cancel();
-                effect_task.drain();
-            });
-            Ok(Some(disposer))
-        })
-        .map_err(|e| e.to_string())?;
+        let handle = self
+            .effect("timer/timeout", move |_| {
+                let disposer: Disposer = Box::new(move || {
+                    effect_task.cancel();
+                    effect_task.drain();
+                    let _ = effect_task.effect.lock().unwrap().take();
+                });
+                Ok(Some(disposer))
+            })
+            .map_err(|e| e.to_string())?;
+        *task.effect.lock().unwrap() = Some(handle);
         wheel.schedule(delay, task.clone());
+        if task.cancelled.load(Ordering::SeqCst) || task.finished.load(Ordering::SeqCst) {
+            task.retire_effect();
+        }
         Ok(CancelHandle { task })
     }
 
@@ -410,23 +451,31 @@ impl TimerContextExt for Context {
         let task = Arc::new(Task {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             callback: Mutex::new(Some(Box::new(callback))),
             interval: Some(period),
             done: Mutex::new(None),
+            effect: Mutex::new(None),
             inflight: Mutex::new(false),
             inflight_signal: Condvar::new(),
         });
         // Same discipline as `set_timeout`: effect first, schedule after.
         let effect_task = task.clone();
-        self.effect("timer/interval", move |_| {
-            let disposer: Disposer = Box::new(move || {
-                effect_task.cancel();
-                effect_task.drain();
-            });
-            Ok(Some(disposer))
-        })
-        .map_err(|e| e.to_string())?;
+        let handle = self
+            .effect("timer/interval", move |_| {
+                let disposer: Disposer = Box::new(move || {
+                    effect_task.cancel();
+                    effect_task.drain();
+                    let _ = effect_task.effect.lock().unwrap().take();
+                });
+                Ok(Some(disposer))
+            })
+            .map_err(|e| e.to_string())?;
+        *task.effect.lock().unwrap() = Some(handle);
         wheel.schedule(period, task.clone());
+        if task.cancelled.load(Ordering::SeqCst) || task.finished.load(Ordering::SeqCst) {
+            task.retire_effect();
+        }
         Ok(CancelHandle { task })
     }
 
@@ -438,9 +487,11 @@ impl TimerContextExt for Context {
         let task = Arc::new(Task {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             callback: Mutex::new(None),
             interval: None,
             done: Mutex::new(Some(sender)),
+            effect: Mutex::new(None),
             inflight: Mutex::new(false),
             inflight_signal: Condvar::new(),
         });
@@ -450,17 +501,19 @@ impl TimerContextExt for Context {
         // other two forms: effect first, schedule after, so a failing
         // registration leaves nothing pending on the wheel.
         let effect_task = task.clone();
-        self.effect("timer/sleep", move |_| {
-            let effect_task = effect_task.clone();
-            let disposer: Disposer = Box::new(move || effect_task.cancel());
-            Ok(Some(disposer))
-        })
-        .map_err(|e| e.to_string())?;
+        let handle = self
+            .effect("timer/sleep", move |_| {
+                let effect_task = effect_task.clone();
+                let disposer: Disposer = Box::new(move || effect_task.cancel());
+                Ok(Some(disposer))
+            })
+            .map_err(|e| e.to_string())?;
         wheel.schedule(delay, task.clone());
         let outcome = receiver
             .recv()
             .map(|_| SleepOutcome::Elapsed)
             .unwrap_or(SleepOutcome::Cancelled);
+        handle.dispose();
         Ok(outcome)
     }
 }

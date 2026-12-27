@@ -360,3 +360,108 @@ fn a_panicking_callback_neither_kills_the_wheel_nor_wedges_unload() {
     );
     timer_fiber.dispose();
 }
+
+#[test]
+fn fired_timeout_is_no_longer_pending_and_leaves_no_batch_residue() {
+    let (ctx, timer_fiber) = install_timer();
+    let slot: Arc<Mutex<Option<Context>>> = Arc::default();
+    let slot_for_body = slot.clone();
+    let worker = ctx
+        .component(
+            move |ctx: &Context, _: &Value| -> ComponentResult {
+                *slot_for_body.lock().unwrap() = Some(ctx.clone());
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install worker");
+    let worker_ctx = slot.lock().unwrap().clone().expect("worker ctx");
+
+    let (tx, rx) = mpsc::channel();
+    let handle = worker_ctx
+        .set_timeout(Duration::from_millis(10), move || {
+            let _ = tx.send(());
+        })
+        .expect("set_timeout");
+    rx.recv_timeout(Duration::from_secs(2)).expect("fired");
+    assert!(
+        wait_until(Duration::from_secs(1), || !handle.is_pending()),
+        "a fired one-shot timeout must not report pending"
+    );
+
+    for _ in 0..20 {
+        let (tx, rx) = mpsc::channel();
+        worker_ctx
+            .set_timeout(Duration::from_millis(5), move || {
+                let _ = tx.send(());
+            })
+            .expect("set_timeout");
+        rx.recv_timeout(Duration::from_secs(2)).expect("fired");
+    }
+    for _ in 0..10 {
+        assert_eq!(
+            worker_ctx.sleep(Duration::from_millis(5)).expect("sleep"),
+            SleepOutcome::Elapsed
+        );
+    }
+
+    // The fiber retains its body batch plus at most one spent slot until the
+    // next `push_effect_batch` lazily prunes it (O(1) across all 31 timers).
+    assert!(
+        wait_until(Duration::from_secs(1), || {
+            yacordis::test_support::fiber_residue(&worker).0 <= 2
+        }),
+        "fired timeouts and finished sleeps must not accumulate batches: {:?}",
+        yacordis::test_support::fiber_residue(&worker)
+    );
+    drop(worker_ctx);
+    worker.dispose();
+    timer_fiber.dispose();
+}
+
+#[test]
+fn zero_period_interval_cancels_and_shuts_down_without_livelock() {
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (ctx, timer_fiber) = install_timer();
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tick_tx, tick_rx) = mpsc::channel();
+        let slot: Arc<Mutex<Option<CancelHandle>>> = Arc::default();
+        let worker = ctx
+            .component(
+                {
+                    let ticks = ticks.clone();
+                    let slot = slot.clone();
+                    move |ctx: &Context, _: &Value| -> ComponentResult {
+                        let ticks = ticks.clone();
+                        let tick_tx = tick_tx.clone();
+                        let slot_cb = slot.clone();
+                        let handle = ctx
+                            .set_interval(Duration::ZERO, move || {
+                                let n = ticks.fetch_add(1, Ordering::SeqCst) + 1;
+                                if n >= 3 {
+                                    if let Some(stopper) = slot_cb.lock().unwrap().as_ref() {
+                                        stopper.cancel();
+                                    }
+                                    let _ = tick_tx.send(n);
+                                }
+                            })
+                            .map_err(ComponentError::new)?;
+                        *slot.lock().unwrap() = Some(handle);
+                        Ok(())
+                    }
+                },
+                json!(null),
+            )
+            .expect("install worker");
+        let _ = tick_rx.recv_timeout(Duration::from_secs(2));
+        worker.dispose();
+        timer_fiber.dispose();
+        let _ = done_tx.send(());
+    });
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(()),
+        "zero-period interval livelocked the timer wheel"
+    );
+}
