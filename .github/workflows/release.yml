@@ -2,6 +2,15 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Which release-plz step to run'
+        type: choice
+        default: all
+        options:
+          - all
+          - release-pr
+          - release
 
 concurrency:
   group: release-plz
@@ -33,14 +42,17 @@ jobs:
       - run: npm --prefix crates/yacordis-node/sdk run build
       - uses: dtolnay/rust-toolchain@stable
       - id: crates-io-auth
+        if: ${{ inputs.mode == 'all' || inputs.mode == 'release' || inputs.mode == '' }}
         uses: rust-lang/crates-io-auth-action@v1
       - uses: release-plz/action@v0.5
+        if: ${{ inputs.mode == 'all' || inputs.mode == 'release' || inputs.mode == '' }}
         with:
           command: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
       - uses: release-plz/action@v0.5
+        if: ${{ inputs.mode == 'all' || inputs.mode == 'release-pr' || inputs.mode == '' }}
         with:
           command: release-pr
         env:
