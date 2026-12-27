@@ -183,3 +183,48 @@ fn binary_component_blocking_work() {
     assert!(log.contains("work-cancelled"), "{log}");
     assert!(!log.contains("work-done"), "{log}");
 }
+
+#[test]
+fn cdylib_host_errors_preserve_diagnostic_details() {
+    let component =
+        Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
+
+    let ctx = Context::new();
+    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
+        .expect("provide");
+    ctx.provide_schema(
+        "greeter",
+        Schema::object()
+            .req("greeting", Schema::string().min(10))
+            .build(),
+    )
+    .expect("register service schema");
+
+    let handle = component
+        .install(&ctx, json!({ "greeting": "hi" }))
+        .expect("install");
+    assert_eq!(handle.state(), FiberState::Failed);
+    let error = handle.error().expect("failure message");
+    assert!(
+        error.contains("greeter") && error.contains("at least 10 characters"),
+        "expected schema diagnostic across ABI, got: {error}"
+    );
+    handle.dispose();
+
+    let ctx2 = Context::new();
+    ctx2.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
+        .expect("provide");
+    ctx2.provide("greeter", Arc::new(json!({ "greeting": "taken" })))
+        .expect("pre-provide conflicting service");
+
+    let handle2 = component
+        .install(&ctx2, json!({ "greeting": "hi" }))
+        .expect("install conflicting");
+    assert_eq!(handle2.state(), FiberState::Failed);
+    let error2 = handle2.error().expect("conflict message");
+    assert!(
+        error2.contains("has been registered"),
+        "expected service conflict diagnostic across ABI, got: {error2}"
+    );
+    handle2.dispose();
+}

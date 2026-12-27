@@ -147,7 +147,12 @@ pub mod prelude {
 /// Serialize a component's manifest for the boundary.
 #[must_use]
 pub fn __manifest(component: &dyn Component) -> RawBuffer {
-    context::build_manifest(component.name(), &component.inject(), &component.provides())
+    context::build_manifest_with(
+        std::ptr::null(),
+        component.name(),
+        &component.inject(),
+        &component.provides(),
+    )
 }
 
 /// Build the apply callback for a component instance that lives for the
@@ -188,7 +193,7 @@ extern "C" fn apply_trampoline_static(
     // `__apply_callback`; env is the host vtable.
     let component = unsafe { &*user_data.cast::<&'static dyn Component>() };
     let config = buffer::buffer_to_json(args).unwrap_or(Value::Null);
-    buffer::free_buffer(args);
+    buffer::free_buffer_with(env, args);
     let context = Context::from_raw(env, ctx);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         component.apply(&context, &config)
@@ -198,7 +203,7 @@ extern "C" fn apply_trampoline_static(
         Ok(Err(err)) => {
             // SAFETY: valid out-pointer from the host.
             unsafe {
-                *out_json = buffer::buffer_from_slice(err.to_string().as_bytes());
+                *out_json = buffer::buffer_from_slice_with(env, err.to_string().as_bytes());
             }
             3
         }

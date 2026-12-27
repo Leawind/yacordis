@@ -172,9 +172,16 @@ impl ComponentLibrary {
                 .get::<extern "C" fn() -> RawBuffer>(b"yacordis_component_manifest\0")
                 .map_err(|e| LoadError::Symbol("yacordis_component_manifest", e))?
         };
+        let free_manifest_buffer = unsafe {
+            library
+                .get::<unsafe extern "C" fn(RawBuffer)>(b"yacordis_component_free_buffer\0")
+                .map_err(|e| LoadError::Symbol("yacordis_component_free_buffer", e))?
+        };
         let manifest_buffer = manifest();
         let manifest = yacordis_component_api::buffer_to_json(manifest_buffer);
-        yacordis_component_api::free_buffer(manifest_buffer);
+        // Free through the component's own export: the manifest was
+        // allocated before any `HostVTable` existed.
+        unsafe { free_manifest_buffer(manifest_buffer) };
         let doc: Value =
             manifest.ok_or_else(|| LoadError::Manifest("manifest is not JSON".to_owned()))?;
         let parsed = parse_manifest(&doc);

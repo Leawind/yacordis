@@ -26,13 +26,34 @@ impl Context {
         self.handle
     }
 
-    fn name_buf(name: &str) -> RawBuffer {
-        buffer::buffer_from_slice(name.as_bytes())
+    fn alloc_slice(&self, bytes: &[u8]) -> RawBuffer {
+        buffer::buffer_from_slice_with(self.env, bytes)
+    }
+
+    fn alloc_json(&self, value: &Value) -> RawBuffer {
+        buffer::buffer_from_vec_with(self.env, serde_json::to_vec(value).unwrap_or_default())
+    }
+
+    fn name_buf(&self, name: &str) -> RawBuffer {
+        self.alloc_slice(name.as_bytes())
     }
 
     fn free(&self, buffer: RawBuffer) {
+        buffer::free_buffer_with(self.env, buffer);
+    }
+
+    fn last_error(&self, fallback: impl Into<String>) -> String {
+        let mut out = RawBuffer::EMPTY;
         // SAFETY: env is a valid host vtable provided at callback entry.
-        unsafe { ((*self.env).free_buffer)(buffer) };
+        let filled = unsafe { ((*self.env).take_last_error)(&mut out) };
+        if filled {
+            let message = buffer::buffer_to_string(out);
+            self.free(out);
+            if !message.is_empty() {
+                return message;
+            }
+        }
+        fallback.into()
     }
 
     /// Register a listener. Returns a handle that removes it when
@@ -42,9 +63,9 @@ impl Context {
         F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
     {
         // The host frees `name_buf` inside the call (callee frees inputs).
-        let name_buf = Self::name_buf(name);
+        let name_buf = self.name_buf(name);
         let id = unsafe { ((*self.env).on)(self.handle, name_buf, Callback::listener(listener)) };
-        ListenerHandle::new(self.env, id).ok_or_else(|| "yacordis: ctx.on failed".into())
+        ListenerHandle::new(self.env, id).ok_or_else(|| self.last_error("yacordis: ctx.on failed"))
     }
 
     /// Register a one-shot listener.
@@ -52,9 +73,10 @@ impl Context {
     where
         F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
     {
-        let name_buf = Self::name_buf(name);
+        let name_buf = self.name_buf(name);
         let id = unsafe { ((*self.env).once)(self.handle, name_buf, Callback::listener(listener)) };
-        ListenerHandle::new(self.env, id).ok_or_else(|| "yacordis: ctx.once failed".into())
+        ListenerHandle::new(self.env, id)
+            .ok_or_else(|| self.last_error("yacordis: ctx.once failed"))
     }
 
     /// Register a revertible effect; returned disposers run in reverse
@@ -65,33 +87,34 @@ impl Context {
             + Send
             + 'static,
     {
-        let label_buf = Self::name_buf(label);
+        let label_buf = self.name_buf(label);
         let id =
             unsafe { ((*self.env).effect)(self.handle, label_buf, Callback::effect_setup(setup)) };
-        EffectHandle::new(self.env, id).ok_or_else(|| "yacordis: ctx.effect failed".into())
+        EffectHandle::new(self.env, id)
+            .ok_or_else(|| self.last_error("yacordis: ctx.effect failed"))
     }
 
     /// Provide a JSON service from this context's fiber.
     pub fn provide(&self, name: &str, value: Value) -> Result<(), String> {
-        let name_buf = Self::name_buf(name);
-        let value_buf = buffer::buffer_from_vec(serde_json::to_vec(&value).unwrap_or_default());
+        let name_buf = self.name_buf(name);
+        let value_buf = self.alloc_json(&value);
         let code = unsafe { ((*self.env).provide)(self.handle, name_buf, value_buf) };
         if code == 0 {
             Ok(())
         } else {
-            Err(format!("yacordis: provide `{name}` failed (code {code})"))
+            Err(self.last_error(format!("yacordis: provide `{name}` failed (code {code})")))
         }
     }
 
     /// Replace the value of a service provided by the same fiber.
     pub fn set(&self, name: &str, value: Value) -> Result<(), String> {
-        let name_buf = Self::name_buf(name);
-        let value_buf = buffer::buffer_from_vec(serde_json::to_vec(&value).unwrap_or_default());
+        let name_buf = self.name_buf(name);
+        let value_buf = self.alloc_json(&value);
         let code = unsafe { ((*self.env).set)(self.handle, name_buf, value_buf) };
         if code == 0 {
             Ok(())
         } else {
-            Err(format!("yacordis: set `{name}` failed (code {code})"))
+            Err(self.last_error(format!("yacordis: set `{name}` failed (code {code})")))
         }
     }
 
@@ -101,21 +124,20 @@ impl Context {
     /// non-object layers replace). The entry is an effect of this fiber —
     /// unload removes it — and never affects epochs or notifications.
     pub fn intercept(&self, name: &str, value: impl Into<Value>) -> Result<(), String> {
-        let name_buf = Self::name_buf(name);
-        let value_buf =
-            buffer::buffer_from_vec(serde_json::to_vec(&value.into()).unwrap_or_default());
+        let name_buf = self.name_buf(name);
+        let value_buf = self.alloc_json(&value.into());
         let code = unsafe { ((*self.env).intercept)(self.handle, name_buf, value_buf) };
         if code == 0 {
             Ok(())
         } else {
-            Err(format!("yacordis: intercept `{name}` failed (code {code})"))
+            Err(self.last_error(format!("yacordis: intercept `{name}` failed (code {code})")))
         }
     }
 
     /// Read a service as JSON; `None` when absent or not JSON-typed.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Value> {
-        let name_buf = Self::name_buf(name);
+        let name_buf = self.name_buf(name);
         let mut out = RawBuffer::EMPTY;
         let found = unsafe { ((*self.env).get)(self.handle, name_buf, &mut out) };
         if found {
@@ -131,22 +153,22 @@ impl Context {
     #[must_use]
     pub fn has(&self, name: &str) -> bool {
         // The host frees `name_buf` inside the call (callee frees inputs).
-        let name_buf = Self::name_buf(name);
+        let name_buf = self.name_buf(name);
         unsafe { ((*self.env).has)(self.handle, name_buf) }
     }
 
     /// Dispatch an event.
     pub fn emit(&self, name: &str, args: &Value) {
-        let name_buf = Self::name_buf(name);
-        let args_buf = buffer::buffer_from_vec(serde_json::to_vec(args).unwrap_or_default());
+        let name_buf = self.name_buf(name);
+        let args_buf = self.alloc_json(args);
         unsafe { ((*self.env).emit)(self.handle, name_buf, args_buf) };
     }
 
     /// Dispatch with bail semantics: first non-null listener result wins.
     #[must_use]
     pub fn bail(&self, name: &str, args: &Value) -> Option<Value> {
-        let name_buf = Self::name_buf(name);
-        let args_buf = buffer::buffer_from_vec(serde_json::to_vec(args).unwrap_or_default());
+        let name_buf = self.name_buf(name);
+        let args_buf = self.alloc_json(args);
         let mut out = RawBuffer::EMPTY;
         let filled = unsafe { ((*self.env).bail)(self.handle, name_buf, args_buf, &mut out) };
         if filled {
@@ -161,13 +183,18 @@ impl Context {
     /// Install a sub-component from inside this component; returns the child
     /// fiber handle (usable with [`Context::fiber_dispose`]).
     pub fn component<P: Component>(&self, component: P, config: &Value) -> Result<u64, String> {
-        let manifest = build_manifest(component.name(), &component.inject(), &component.provides());
+        let manifest = build_manifest_with(
+            self.env,
+            component.name(),
+            &component.inject(),
+            &component.provides(),
+        );
         let apply =
             Callback::apply(move |ctx, config| component.apply(ctx, config).map_err(|e| e.0));
-        let config_buf = buffer::buffer_from_vec(serde_json::to_vec(config).unwrap_or_default());
+        let config_buf = self.alloc_json(config);
         let fiber = unsafe { ((*self.env).component)(self.handle, manifest, apply, config_buf) };
         if fiber == 0 {
-            Err("yacordis: child component install failed".into())
+            Err(self.last_error("yacordis: child component install failed"))
         } else {
             Ok(fiber)
         }
@@ -185,9 +212,9 @@ impl Context {
 
     /// Write a log line into the host's logger.
     pub fn log(&self, level: LogLevel, message: &str) {
-        let target = Self::name_buf("component");
-        let message_buf = Self::name_buf(message);
-        unsafe { ((*self.env).log)(level as i32, target, message_buf) };
+        let target = self.name_buf("component");
+        let message_buf = self.name_buf(message);
+        unsafe { ((*self.env).log)(self.handle, level as i32, target, message_buf) };
     }
 
     /// Run blocking work on a framework thread (I1, single scheduling domain: work is
@@ -204,7 +231,7 @@ impl Context {
         // SAFETY: env is the process-static host vtable handed to every
         // component callback.
         let env: &'static HostVTable = unsafe { &*self.env };
-        let label_buf = Self::name_buf(label);
+        let label_buf = self.name_buf(label);
         let work_cb = Callback::work_fn(move |token_raw, env| {
             work(&WorkToken {
                 raw: token_raw,
@@ -235,7 +262,7 @@ impl Context {
         });
         let handle = unsafe { (env.run_blocking)(self.handle, label_buf, work_cb, on_done_cb) };
         if handle == 0 {
-            Err("yacordis: run_blocking failed".into())
+            Err(self.last_error("yacordis: run_blocking failed"))
         } else {
             Ok(handle)
         }
@@ -402,8 +429,10 @@ impl EffectHandle {
     }
 }
 
-/// Serialize a component manifest for the boundary.
-pub(crate) fn build_manifest(
+/// Serialize a component manifest for the boundary using `env`'s allocator
+/// (or the local allocator when `env` is null).
+pub(crate) fn build_manifest_with(
+    env: *const HostVTable,
     name: Option<&str>,
     inject: &Inject,
     provides: &[String],
@@ -416,7 +445,7 @@ pub(crate) fn build_manifest(
         "provides": provides,
         "abi": crate::ABI_VERSION,
     });
-    buffer::buffer_from_vec(serde_json::to_vec(&doc).unwrap_or_default())
+    buffer::buffer_from_vec_with(env, serde_json::to_vec(&doc).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -431,12 +460,28 @@ mod tests {
     use crate::component::ComponentResult;
 
     thread_local! {
+        // Addresses of the buffers allocated through the host vtable not freed yet.
+        static HOST_ALLOCS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         // Addresses of the output buffers not handed back yet.
         static OUTPUTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "C" fn host_alloc(len: usize) -> *mut u8 {
+        let ptr = buffer::alloc_buffer(len);
+        HOST_ALLOCS.with_borrow_mut(|allocs| allocs.push(ptr as usize));
+        ptr
     }
 
     /// The host's half of the buffer rule: the callee frees its inputs.
     fn take(buffer: RawBuffer) {
+        let address = buffer.ptr as usize;
+        HOST_ALLOCS.with_borrow_mut(|allocs| {
+            let Some(at) = allocs.iter().position(|alloc| *alloc == address) else {
+                panic!("the host received a buffer not allocated through HostVTable::alloc_buffer ({address:#x})");
+            };
+            allocs.swap_remove(at);
+        });
         buffer::free_buffer(buffer);
     }
 
@@ -449,15 +494,45 @@ mod tests {
             };
             outputs.swap_remove(at);
         });
+        HOST_ALLOCS.with_borrow_mut(|allocs| {
+            if let Some(at) = allocs.iter().position(|alloc| *alloc == address) {
+                allocs.swap_remove(at);
+            }
+        });
         buffer::free_buffer(buffer);
     }
 
     /// An output buffer the host fills an out-pointer with.
     unsafe fn answer(out: *mut RawBuffer, value: &Value) {
-        let buffer = buffer::buffer_from_vec(serde_json::to_vec(value).unwrap());
+        let bytes = serde_json::to_vec(value).unwrap();
+        let buffer = RawBuffer {
+            // SAFETY: mock host allocator tracks the returned pointer.
+            ptr: unsafe { host_alloc(bytes.len()) },
+            len: bytes.len(),
+        };
+        // SAFETY: `ptr` holds `bytes.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.ptr, bytes.len()) };
         OUTPUTS.with_borrow_mut(|outputs| outputs.push(buffer.ptr as usize));
         // SAFETY: the component side always passes a valid out-pointer.
         unsafe { *out = buffer };
+    }
+
+    unsafe extern "C" fn take_last_error(out: *mut RawBuffer) -> bool {
+        let Some(message) = LAST_ERROR.with_borrow_mut(Option::take) else {
+            return false;
+        };
+        let bytes = message.as_bytes();
+        let buffer = RawBuffer {
+            // SAFETY: mock host allocator tracks the returned pointer.
+            ptr: unsafe { host_alloc(bytes.len()) },
+            len: bytes.len(),
+        };
+        // SAFETY: `ptr` holds `bytes.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.ptr, bytes.len()) };
+        OUTPUTS.with_borrow_mut(|outputs| outputs.push(buffer.ptr as usize));
+        // SAFETY: the component side always passes a valid out-pointer.
+        unsafe { *out = buffer };
+        true
     }
 
     /// Release the state of a callback the component side registered.
@@ -469,7 +544,7 @@ mod tests {
         unsafe { drop_fn(callback.user_data) };
     }
 
-    unsafe extern "C" fn log(_level: i32, target: RawBuffer, message: RawBuffer) {
+    unsafe extern "C" fn log(_ctx: u64, _level: i32, target: RawBuffer, message: RawBuffer) {
         take(target);
         take(message);
     }
@@ -570,7 +645,9 @@ mod tests {
     /// A stand-in for the host vtable that follows the buffer rule.
     static HOST: HostVTable = HostVTable {
         abi_version: ABI_VERSION,
+        alloc_buffer: host_alloc,
         free_buffer: release,
+        take_last_error,
         log,
         effect: register,
         on: register,
@@ -627,5 +704,23 @@ mod tests {
                 "output buffers the wrappers read must be freed"
             );
         });
+        HOST_ALLOCS.with_borrow(|allocs| {
+            assert!(
+                allocs.is_empty(),
+                "every buffer allocated through HostVTable::alloc_buffer must be freed"
+            );
+        });
+    }
+
+    #[test]
+    fn wrappers_propagate_host_last_error_and_free_its_buffer() {
+        let ctx = Context::from_raw(&HOST, 7);
+        LAST_ERROR.with_borrow_mut(|slot| *slot = Some("detailed host failure".to_owned()));
+        let err = ctx
+            .run_blocking("work", |_| Ok(json!(null)), |_, _| {})
+            .expect_err("mock run_blocking returns 0");
+        assert_eq!(err, "detailed host failure");
+        OUTPUTS.with_borrow(|outputs| assert!(outputs.is_empty()));
+        HOST_ALLOCS.with_borrow(|allocs| assert!(allocs.is_empty()));
     }
 }

@@ -136,26 +136,25 @@ unsafe fn take_oneshot<F>(state_ptr: *mut c_void, run: impl FnOnce(F) -> i32) ->
     }
 }
 
-fn write_json(out: *mut RawBuffer, value: &Value) {
+fn write_json(env: *const HostVTable, out: *mut RawBuffer, value: &Value) {
     let bytes = serde_json::to_vec(value).unwrap_or_default();
     // SAFETY: the host always passes a valid out-pointer.
     unsafe {
-        *out = buffer::buffer_from_vec(bytes);
+        *out = buffer::buffer_from_vec_with(env, bytes);
     }
 }
 
-fn write_error_message(out: *mut RawBuffer, message: &str) {
+fn write_error_message(env: *const HostVTable, out: *mut RawBuffer, message: &str) {
     // SAFETY: the host always passes a valid out-pointer.
     unsafe {
-        *out = buffer::buffer_from_slice(message.as_bytes());
+        *out = buffer::buffer_from_slice_with(env, message.as_bytes());
     }
 }
 
-/// Free the `args` buffer the host handed to us. Boundary buffers use
-/// the shared `malloc`/`free`, so freeing from the component side is always
-/// correct regardless of allocator.
-fn release_args(args: RawBuffer) {
-    buffer::free_buffer(args);
+/// Free the `args` buffer the host handed to us, through the host's
+/// allocator when available.
+fn release_args(env: *const HostVTable, args: RawBuffer) {
+    buffer::free_buffer_with(env, args);
 }
 
 impl Callback {
@@ -214,7 +213,7 @@ impl Callback {
 
 extern "C" fn disposer_trampoline<F>(
     user_data: *mut c_void,
-    _env: *const HostVTable,
+    env: *const HostVTable,
     _ctx: u64,
     args: RawBuffer,
     _out_json: *mut RawBuffer,
@@ -230,7 +229,7 @@ where
             0
         })
     };
-    release_args(args);
+    release_args(env, args);
     code
 }
 
@@ -252,14 +251,14 @@ where
             let context = Context::from_raw(env, ctx);
             match f(&context, &payload) {
                 Some(value) => {
-                    write_json(out_json, &value);
+                    write_json(env, out_json, &value);
                     1
                 }
                 None => 0,
             }
         })
     };
-    release_args(args);
+    release_args(env, args);
     code
 }
 
@@ -285,13 +284,13 @@ where
             match f(&context, &config) {
                 Ok(()) => 0,
                 Err(err) => {
-                    write_error_message(out_json, &err.to_string());
+                    write_error_message(env, out_json, &err.to_string());
                     3
                 }
             }
         })
     };
-    release_args(args);
+    release_args(env, args);
     code
 }
 
@@ -317,7 +316,7 @@ where
                     let callbacks: Vec<Callback> =
                         disposers.into_iter().map(Disposable::into_raw).collect();
                     let len = callbacks.len();
-                    let ptr = buffer::alloc_buffer(len * std::mem::size_of::<Callback>())
+                    let ptr = buffer::alloc_buffer_with(env, len * std::mem::size_of::<Callback>())
                         as *mut Callback;
                     if len > 0 {
                         std::ptr::copy_nonoverlapping(callbacks.as_ptr(), ptr, len);
@@ -327,13 +326,13 @@ where
                     2
                 }
                 Err(err) => {
-                    write_error_message(out_json, &err.to_string());
+                    write_error_message(env, out_json, &err.to_string());
                     3
                 }
             }
         })
     };
-    release_args(args);
+    release_args(env, args);
     code
 }
 
@@ -353,16 +352,16 @@ where
     let code = unsafe {
         with_shared::<F>(user_data, |f| match f(ctx, env_ref) {
             Ok(value) => {
-                write_json(out_json, &value);
+                write_json(env, out_json, &value);
                 1
             }
             Err(message) => {
-                write_error_message(out_json, &message);
+                write_error_message(env, out_json, &message);
                 3
             }
         })
     };
-    release_args(args);
+    release_args(env, args);
     code
 }
 

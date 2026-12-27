@@ -10,7 +10,7 @@ use std::os::raw::c_void;
 
 use serde_json::Value;
 
-use crate::abi::RawBuffer;
+use crate::abi::{HostVTable, RawBuffer};
 
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
@@ -59,6 +59,54 @@ pub fn buffer_from_slice(data: &[u8]) -> RawBuffer {
         ptr,
         len: data.len(),
     }
+}
+
+/// Allocate a boundary buffer using the host allocator when `env` is set,
+/// falling back to the local allocator for standalone calls (manifests and
+/// unit tests without a host vtable).
+#[must_use]
+pub(crate) fn alloc_buffer_with(env: *const HostVTable, len: usize) -> *mut u8 {
+    if env.is_null() {
+        alloc_buffer(len)
+    } else {
+        // SAFETY: non-null host vtable handed to the callback by the host.
+        unsafe { ((*env).alloc_buffer)(len) }
+    }
+}
+
+/// Free a boundary buffer using the host allocator when `env` is set.
+pub(crate) fn free_buffer_with(env: *const HostVTable, buffer: RawBuffer) {
+    if buffer.ptr.is_null() {
+        return;
+    }
+    if env.is_null() {
+        free_buffer(buffer);
+    } else {
+        // SAFETY: non-null host vtable handed to the callback by the host.
+        unsafe { ((*env).free_buffer)(buffer) };
+    }
+}
+
+/// Copy `data` into a boundary buffer owned by `env`'s allocator (or the
+/// local allocator when `env` is null).
+#[must_use]
+pub(crate) fn buffer_from_slice_with(env: *const HostVTable, data: &[u8]) -> RawBuffer {
+    let ptr = alloc_buffer_with(env, data.len());
+    // SAFETY: `ptr` is valid for `data.len()` bytes, which `data` initializes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+    }
+    RawBuffer {
+        ptr,
+        len: data.len(),
+    }
+}
+
+/// Copy `data` into a boundary buffer owned by `env`'s allocator (or the
+/// local allocator when `env` is null).
+#[must_use]
+pub(crate) fn buffer_from_vec_with(env: *const HostVTable, data: Vec<u8>) -> RawBuffer {
+    buffer_from_slice_with(env, &data)
 }
 
 /// Parse a boundary buffer as JSON without copying it. Does **not** free

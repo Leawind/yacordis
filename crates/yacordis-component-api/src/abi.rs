@@ -13,8 +13,9 @@ use std::os::raw::c_void;
 /// them to `yacordis_component_*` when the project became yacordis; v5
 /// added the blob host functions: `blob_alloc`, `work_blob_alloc`,
 /// `blob_open`, `work_blob_open` and `blob_release`; v6 added the service
-/// intercept host function (`intercept`).
-pub const ABI_VERSION: u32 = 6;
+/// intercept host function (`intercept`); v7 added `alloc_buffer`,
+/// `take_last_error`, and the `ctx` argument on `log`.
+pub const ABI_VERSION: u32 = 7;
 
 /// The JSON field that references a blob: `{"$blob": <handle>, "len": <bytes>}`.
 pub const BLOB_KEY: &str = "$blob";
@@ -117,11 +118,17 @@ pub type RawInvoke = unsafe extern "C" fn(
 pub struct HostVTable {
     /// Must equal [`ABI_VERSION`].
     pub abi_version: u32,
-    /// Free any boundary buffer (allocated by either side; backed by the
-    /// process `malloc`/`free`, which both binaries share).
+    /// Allocate a boundary buffer from the host's allocator so both sides
+    /// share one heap even if a component links a static CRT.
+    pub alloc_buffer: unsafe extern "C" fn(len: usize) -> *mut u8,
+    /// Free any boundary buffer allocated through the host allocator.
     pub free_buffer: unsafe extern "C" fn(RawBuffer),
+    /// Take the diagnostic message recorded by the most recent failing
+    /// host call on the current thread; returns `true` when `out` was
+    /// filled (caller frees `out` through `free_buffer`).
+    pub take_last_error: unsafe extern "C" fn(out: *mut RawBuffer) -> bool,
     /// Forward a component log line into the host's logger.
-    pub log: unsafe extern "C" fn(level: i32, target: RawBuffer, message: RawBuffer),
+    pub log: unsafe extern "C" fn(ctx: u64, level: i32, target: RawBuffer, message: RawBuffer),
     /// Register a revertible effect on the context's fiber; returns the
     /// effect handle id (0 on failure).
     pub effect: unsafe extern "C" fn(ctx: u64, label: RawBuffer, setup: Callback) -> u64,
