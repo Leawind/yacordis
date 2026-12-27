@@ -216,3 +216,65 @@ fn healthy_and_merely_missing_dependencies_are_not_cycles() {
     assert!(ctx.dependency_cycles().is_empty());
     provider.dispose();
 }
+
+#[test]
+fn isolated_services_do_not_form_cross_group_cycles() {
+    let ctx = Context::new();
+    let iso_a = ctx.isolate("a");
+    let a = iso_a
+        .component(
+            Declared {
+                name: "A",
+                inject: Inject::required(&["a"]),
+                provides: vec!["b"],
+            },
+            json!(null),
+        )
+        .expect("install A in isolated group");
+    let b = ctx
+        .component(
+            Declared {
+                name: "B",
+                inject: Inject::required(&["b"]),
+                provides: vec!["a"],
+            },
+            json!(null),
+        )
+        .expect("install B in default group");
+    assert_eq!(a.state(), FiberState::Pending);
+    assert_eq!(b.state(), FiberState::Pending);
+    assert!(
+        ctx.dependency_cycles().is_empty(),
+        "isolated `a` and default `a` must not form a cycle: {:?}",
+        ctx.dependency_cycles()
+    );
+
+    a.dispose();
+    b.dispose();
+
+    // Within the same isolation group, the cycle IS reported.
+    let same_iso = ctx.isolate("a");
+    let _a2 = same_iso
+        .component(
+            Declared {
+                name: "A2",
+                inject: Inject::required(&["a"]),
+                provides: vec!["b"],
+            },
+            json!(null),
+        )
+        .expect("install A2");
+    let _b2 = same_iso
+        .component(
+            Declared {
+                name: "B2",
+                inject: Inject::required(&["b"]),
+                provides: vec!["a"],
+            },
+            json!(null),
+        )
+        .expect("install B2");
+    let cycles = ctx.dependency_cycles();
+    assert_eq!(cycles.len(), 1, "{cycles:?}");
+    assert_eq!(cycles[0].len(), 2, "{cycles:?}");
+}

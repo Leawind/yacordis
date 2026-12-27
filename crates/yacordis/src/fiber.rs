@@ -1006,6 +1006,11 @@ impl Fiber {
         }
     }
 
+    pub(crate) fn prune_finished_batches(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.batches.retain(|batched| !batched.is_finished());
+    }
+
     /// All declared inject names (required and optional), in order.
     /// Cached at install time and re-cached by `replace_component` or
     /// `set_inject`; `Component::inject` is never re-queried outside those
@@ -1486,20 +1491,41 @@ impl Fiber {
                 // completion callbacks observe a live fiber and rollback
                 // runs without concurrent component code.
                 self.drain_works();
+                // Effects registered on other threads while the body was
+                // loading bypass the thread-local scope batch and land in
+                // `inner.batches` / `inner.provisions`; withdraw and revert
+                // them before the fiber is published as Failed.
+                let (provisions, extra_batches) = {
+                    let mut inner = self.inner.lock().unwrap();
+                    (inner.provisions.clone(), std::mem::take(&mut inner.batches))
+                };
+                let touched = crate::reflect::withdraw_provisions(core, &provisions);
+                if !touched.is_empty() {
+                    crate::reflect::notify(core, &touched);
+                }
+                let active_on_thread = active_fiber_lifecycles();
+                for provision in &provisions {
+                    provision.wait_for_dependents(&active_on_thread);
+                }
+                for extra in extra_batches.into_iter().rev() {
+                    extra.dispose();
+                }
                 batch.dispose();
                 crate::registry::report_error(
                     core,
                     &self.strong(),
                     format!("component failed: {err}"),
                 );
+                let mut deferred_provisions: Vec<Arc<ServiceImpl>> = Vec::new();
                 let mut deferred = Vec::new();
                 let old_state = {
                     let mut inner = self.inner.lock().unwrap();
                     inner.finishing = false;
                     inner.epoch = None;
                     inner.unloading = false;
+                    deferred_provisions.append(&mut inner.provisions);
+                    inner.provided.clear();
                     let old = if inner.is_disposing() {
-                        inner.provided.clear();
                         None
                     } else {
                         inner.error = Some(err);
@@ -1512,6 +1538,7 @@ impl Fiber {
                     }
                     old
                 };
+                drop(deferred_provisions);
                 drop(deferred);
                 finish_guard.disarm();
                 self.settle_signal.notify_all();

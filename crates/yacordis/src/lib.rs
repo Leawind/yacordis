@@ -217,6 +217,17 @@ pub mod test_support {
         let root = &ctx.core.root;
         root.inner.lock().unwrap().batches.len()
     }
+
+    /// `(effect_batches, in_flight_works)` currently retained on `handle`'s fiber.
+    pub fn fiber_residue(handle: &crate::FiberHandle) -> (usize, usize) {
+        match handle.upgrade() {
+            Some(fiber) => {
+                let inner = fiber.inner.lock().unwrap();
+                (inner.batches.len(), inner.works.len())
+            }
+            None => (0, 0),
+        }
+    }
 }
 
 /// Ergonomic imports for typical hosts and components.

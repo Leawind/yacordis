@@ -416,3 +416,127 @@ fn abort_before_first_poll_never_runs_the_future() {
     );
     worker.dispose();
 }
+
+#[test]
+fn panicking_future_does_not_kill_executor_or_deadlock_unload() {
+    let ctx = Context::new();
+    let (panic_tx, panic_rx) = mpsc::channel::<Result<String, &'static str>>();
+    let (alive_tx, alive_rx) = mpsc::channel::<String>();
+
+    let worker = ctx
+        .component(
+            move |ctx: &Context, _: &Value| -> ComponentResult {
+                let panic_tx = panic_tx.clone();
+                let bad = std::future::poll_fn(
+                    |_: &mut TaskContext<'_>| -> Poll<Result<Value, ComponentError>> {
+                        panic!("future boom")
+                    },
+                );
+                ctx.spawn_future("panicking", bad, move |_, outcome| {
+                    let msg = match outcome {
+                        WorkOutcome::Panicked(message) => Ok(message),
+                        other => Err(outcome_tag(&other)),
+                    };
+                    let _ = panic_tx.send(msg);
+                })?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install panicking future worker");
+
+    let reported = panic_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("panicking future must deliver completion instead of killing executor")
+        .expect("expected WorkOutcome::Panicked");
+    assert!(reported.contains("future boom"), "{reported}");
+
+    let survivor = ctx
+        .component(
+            move |ctx: &Context, _: &Value| -> ComponentResult {
+                let alive_tx = alive_tx.clone();
+                ctx.spawn_future(
+                    "survivor",
+                    async { Ok(json!("alive")) },
+                    move |_, outcome| {
+                        let msg = match outcome {
+                            WorkOutcome::Done(value) => value.to_string(),
+                            other => outcome_tag(&other).to_owned(),
+                        };
+                        let _ = alive_tx.send(msg);
+                    },
+                )?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install survivor worker");
+
+    assert_eq!(
+        alive_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(json!("alive").to_string()),
+        "executor must keep serving futures after one panicked"
+    );
+
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        survivor.dispose();
+        worker.dispose();
+        let _ = done_tx.send(());
+    });
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(()),
+        "disposing fibers after a panicking future must not deadlock"
+    );
+}
+
+#[test]
+fn failed_body_rolls_back_effects_registered_by_completed_work() {
+    let ctx = Context::new();
+    let disposed = Arc::new(AtomicUsize::new(0));
+    let disposed_for_body = disposed.clone();
+
+    let handle = ctx
+        .component(
+            move |ctx: &Context, _: &Value| -> ComponentResult {
+                let (tx, rx) = mpsc::channel();
+                let disposed = disposed_for_body.clone();
+                ctx.run_blocking(
+                    "side-effects",
+                    |_| Ok(json!(null)),
+                    move |ctx, _| {
+                        let _ = ctx.provide("leaked-svc", Arc::new(json!(true)));
+                        let _ = ctx.on("leaked-evt", |_, _| Some(json!(1)));
+                        let disposed = disposed.clone();
+                        let _ = ctx.effect("leaked-effect", move |_| {
+                            Ok(Some(Box::new(move || {
+                                disposed.fetch_add(1, Ordering::SeqCst);
+                            }) as Disposer))
+                        });
+                        let _ = tx.send(());
+                    },
+                )?;
+                rx.recv_timeout(Duration::from_secs(2))
+                    .map_err(|e| ComponentError::new(e.to_string()))?;
+                Err(ComponentError::new("body fails"))
+            },
+            json!(null),
+        )
+        .expect("install failing component");
+
+    assert_eq!(handle.state(), FiberState::Failed);
+    assert!(
+        !ctx.has("leaked-svc"),
+        "failed fiber must not keep service provided by its work completion"
+    );
+    assert!(
+        ctx.bail("leaked-evt", &json!(null)).is_none(),
+        "failed fiber must not keep listener registered by its work completion"
+    );
+    assert_eq!(
+        disposed.load(Ordering::SeqCst),
+        1,
+        "failed fiber must revert effect registered by its work completion"
+    );
+}

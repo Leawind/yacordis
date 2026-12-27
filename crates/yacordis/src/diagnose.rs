@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::context::Core;
+use crate::context::{Core, IsolateLabel};
 use crate::fiber::Fiber;
 
 /// Groups of installed fibers that mutually wait for each other's
@@ -47,22 +47,24 @@ fn cycle_groups(core: &Arc<Core>) -> (Vec<Arc<Fiber>>, Vec<Vec<usize>>) {
         registry.all_fibers()
     };
 
-    // Service name → fibers claiming it in `Component::provides`.
-    let mut claims: HashMap<String, Vec<usize>> = HashMap::new();
+    // Service (name, isolate label) → fibers claiming it in `Component::provides`.
+    let mut claims: HashMap<(String, IsolateLabel), Vec<usize>> = HashMap::new();
     for (i, fiber) in fibers.iter().enumerate() {
         for name in fiber.declared_provides() {
-            claims.entry(name).or_default().push(i);
+            let label = fiber.isolate.label(&name);
+            claims.entry((name, label)).or_default().push(i);
         }
     }
 
-    // Edge i → j for every missing required dependency of i claimed by j.
+    // Edge i → j for every missing required dependency of i claimed by j
+    // in the same isolation group.
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); fibers.len()];
     for (i, fiber) in fibers.iter().enumerate() {
         for (name, required) in fiber.inject_names() {
             if !required {
                 continue;
             }
-            let label = fiber.ctx().isolate_label(&name);
+            let label = fiber.isolate.label(&name);
             let satisfied = core
                 .store_impl(&name, &label)
                 .and_then(|impl_| impl_.owner.upgrade())
@@ -71,7 +73,7 @@ fn cycle_groups(core: &Arc<Core>) -> (Vec<Arc<Fiber>>, Vec<Vec<usize>>) {
             if satisfied {
                 continue;
             }
-            for &j in claims.get(name.as_str()).into_iter().flatten() {
+            for &j in claims.get(&(name, label)).into_iter().flatten() {
                 edges[i].push(j);
             }
         }
@@ -147,24 +149,26 @@ fn cycle_groups(core: &Arc<Core>) -> (Vec<Arc<Fiber>>, Vec<Vec<usize>>) {
 pub(crate) fn report_cycles(core: &Arc<Core>) {
     let (fibers, groups) = cycle_groups(core);
     if groups.is_empty() {
+        core.reported_cycles.lock().unwrap().clear();
         return;
     }
     let fresh: Vec<(usize, Vec<String>)> = {
         let mut seen = core.reported_cycles.lock().unwrap();
-        groups
-            .into_iter()
-            .filter_map(|group| {
-                let labels: Vec<String> = group
-                    .iter()
-                    .map(|&i| format!("{}#{}", fibers[i].name, fibers[i].id))
-                    .collect();
-                if seen.insert(labels.join("|")) {
-                    Some((group[0], labels))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        let mut active = std::collections::HashSet::with_capacity(groups.len());
+        let mut fresh = Vec::new();
+        for group in groups {
+            let labels: Vec<String> = group
+                .iter()
+                .map(|&i| format!("{}#{}", fibers[i].name, fibers[i].id))
+                .collect();
+            let key = labels.join("|");
+            active.insert(key.clone());
+            if seen.insert(key) {
+                fresh.push((group[0], labels));
+            }
+        }
+        seen.retain(|key| active.contains(key));
+        fresh
     };
     for (first, labels) in fresh {
         crate::registry::report_error(

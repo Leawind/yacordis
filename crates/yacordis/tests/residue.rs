@@ -68,3 +68,88 @@ fn the_lifecycle_returns_to_its_baseline() {
         "a disposed child retires its cascade entry on the parent"
     );
 }
+
+#[test]
+fn completed_work_and_dropped_pending_future_leave_no_residue() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    let ctx = Context::new();
+    let slot: Arc<Mutex<Option<Context>>> = Arc::default();
+    let slot_for_body = slot.clone();
+    let handle = ctx
+        .component(
+            move |ctx: &Context, _: &Value| -> ComponentResult {
+                *slot_for_body.lock().unwrap() = Some(ctx.clone());
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install worker host");
+    let worker_ctx = slot.lock().unwrap().clone().expect("worker ctx");
+
+    for _ in 0..50 {
+        let (tx, rx) = mpsc::channel();
+        worker_ctx
+            .run_blocking(
+                "short",
+                |_| Ok(json!(1)),
+                move |_, _| {
+                    let _ = tx.send(());
+                },
+            )
+            .expect("run_blocking");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("blocking done");
+    }
+    for _ in 0..50 {
+        let (tx, rx) = mpsc::channel();
+        worker_ctx
+            .spawn_future("short-fut", async { Ok(json!(1)) }, move |_, _| {
+                let _ = tx.send(());
+            })
+            .expect("spawn_future");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("future done");
+    }
+
+    // Give the last completion callback a moment to retire its batch/work entry.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (batches, works) = yacordis::test_support::fiber_residue(&handle);
+        if works == 0 && batches <= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "completed work left residue on fiber: batches={batches}, works={works}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(worker_ctx);
+    handle.dispose();
+    drop(ctx);
+
+    let (cores_before, _) = yacordis::test_support::live_objects();
+    let parked_ctx = Context::new();
+    parked_ctx
+        .spawn_future(
+            "parked",
+            std::future::pending::<Result<Value, ComponentError>>(),
+            |_, _| {},
+        )
+        .expect("spawn pending future");
+    drop(parked_ctx);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if yacordis::test_support::live_objects().0 == cores_before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dropped runtime with pending future leaked its Core"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

@@ -195,7 +195,7 @@ impl Schema {
             return Err(diagnostics);
         }
         let mut resolved = config.clone();
-        apply_defaults(self, &mut resolved, "");
+        apply_defaults(self, &mut resolved);
         Ok(resolved)
     }
 }
@@ -412,19 +412,32 @@ fn check_range(checks: &NumberChecks, value: Option<f64>, path: &str, out: &mut 
     }
 }
 
-/// Fill declared defaults for absent optional object fields, in place.
-fn apply_defaults(schema: &Schema, value: &mut Value, _path: &str) {
-    if let (Node::Object { fields, .. }, Value::Object(map)) = (schema.node.as_ref(), value) {
-        for field in fields {
-            if let Some(default) = &field.default {
-                match map.get(&field.name) {
-                    None | Some(Value::Null) => {
-                        map.insert(field.name.clone(), default.clone());
+/// Fill declared defaults for absent optional object fields, recursively
+/// through nested objects and arrays.
+fn apply_defaults(schema: &Schema, value: &mut Value) {
+    match (schema.node.as_ref(), value) {
+        (Node::Object { fields, .. }, Value::Object(map)) => {
+            for field in fields {
+                match map.get_mut(&field.name) {
+                    Some(Value::Null) | None => {
+                        if let Some(default) = &field.default {
+                            let mut resolved_default = default.clone();
+                            apply_defaults(&field.schema, &mut resolved_default);
+                            map.insert(field.name.clone(), resolved_default);
+                        }
                     }
-                    Some(_) => {}
+                    Some(present) => {
+                        apply_defaults(&field.schema, present);
+                    }
                 }
             }
         }
+        (Node::Array { item, .. }, Value::Array(items)) => {
+            for element in items {
+                apply_defaults(item, element);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -475,3 +475,21 @@ fn failed_replacement_after_reentrant_update_keeps_the_original_runtime_identity
     assert_eq!(handle.state(), FiberState::Active);
     assert_eq!(read_svc(&ctx), Some(json!("after-update")));
 }
+
+#[test]
+fn replacing_component_with_itself_does_not_duplicate_fiber() {
+    let ctx = Context::new();
+    let comp: Arc<dyn Component> = provider("self");
+    let handle = ctx
+        .component_dyn(comp.clone(), json!(null))
+        .expect("install component");
+    let handles = ctx
+        .replace_component(comp.clone(), comp)
+        .expect("replace with self");
+    assert_eq!(handles.len(), 1);
+    assert_eq!(handles[0].id(), handle.id());
+
+    let summaries = ctx.installed_components();
+    assert_eq!(summaries.len(), 1, "{summaries:?}");
+    assert_eq!(summaries[0].fibers.len(), 1, "{summaries:?}");
+}

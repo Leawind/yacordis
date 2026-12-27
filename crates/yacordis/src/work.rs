@@ -30,7 +30,7 @@ use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread;
 use std::time::Duration;
@@ -121,7 +121,7 @@ pub(crate) struct WorkUnit {
     pub id: u64,
     label: String,
     fiber: Weak<Fiber>,
-    core: Arc<Core>,
+    core: Weak<Core>,
     isolate: Arc<IsolateMap>,
     cancelled: Arc<AtomicBool>,
     /// `join` waits for `Done`, which is set only after the completion
@@ -129,14 +129,22 @@ pub(crate) struct WorkUnit {
     done: Mutex<DoneState>,
     signal: Condvar,
     on_done: Mutex<Option<CompletionCallback>>,
-    /// Executor plumbing for futures: the shared queue state.
-    exec: Option<Arc<ExecInner>>,
+    /// The scope effect tracking this unit, retired on completion so
+    /// long-lived fibers do not accumulate spent batches.
+    effect: Mutex<Option<EffectHandle>>,
+    /// Executor plumbing for futures: weakly held so `Executor` owns the
+    /// sole strong reference and dropping `Core` breaks any cycle.
+    exec: Option<Weak<ExecInner>>,
 }
 
 impl WorkUnit {
+    pub(crate) fn is_finished(&self) -> bool {
+        *self.done.lock().unwrap() == DoneState::Done
+    }
+
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let Some(exec) = &self.exec {
+        if let Some(exec) = self.exec.as_ref().and_then(Weak::upgrade) {
             exec.abort();
         }
     }
@@ -146,6 +154,8 @@ impl WorkUnit {
     fn finish_without_delivery(&self) {
         let callback = self.on_done.lock().unwrap().take();
         drop(callback);
+        let effect = self.effect.lock().unwrap().take();
+        drop(effect);
         let mut done = self.done.lock().unwrap();
         if *done == DoneState::Pending {
             *done = DoneState::Done;
@@ -224,10 +234,10 @@ fn deliver(unit: &Arc<WorkUnit>, outcome: WorkOutcome) {
     }
     let callback = unit.on_done.lock().unwrap().take();
     let mut report = None;
-    if let Some(fiber) = unit.fiber.upgrade() {
+    if let (Some(fiber), Some(core)) = (unit.fiber.upgrade(), unit.core.upgrade()) {
         if let Some(callback) = callback {
             let ctx = Context {
-                core: unit.core.clone(),
+                core: core.clone(),
                 fiber: unit.fiber.clone(),
                 fiber_id: fiber.id,
                 isolate: unit.isolate.clone(),
@@ -242,15 +252,27 @@ fn deliver(unit: &Arc<WorkUnit>, outcome: WorkOutcome) {
                 ));
             }
             if let Some((fiber, message)) = report.take() {
-                crate::registry::report_error(&unit.core, &fiber, message);
+                crate::registry::report_error(&core, &fiber, message);
             }
             // Keep the fiber alive until the callback has finished.
             drop(fiber);
         }
     }
-    let mut done = unit.done.lock().unwrap();
-    *done = DoneState::Done;
-    unit.signal.notify_all();
+    {
+        let mut done = unit.done.lock().unwrap();
+        *done = DoneState::Done;
+        unit.signal.notify_all();
+    }
+    // Retire the finished unit and its scope effect so long-lived fibers
+    // do not retain completed work entries or spent batches.
+    fiber_remove_work(unit);
+    let effect = unit.effect.lock().unwrap().take();
+    if let Some(effect) = effect {
+        effect.dispose();
+    }
+    if let Some(fiber) = unit.fiber.upgrade() {
+        fiber.prune_finished_batches();
+    }
 }
 
 fn run_worker(unit: Arc<WorkUnit>, work: WorkClosure) {
@@ -348,14 +370,8 @@ impl Context {
         Fut: Future<Output = Result<Value, ComponentError>> + Send + 'static,
         D: FnOnce(&Context, WorkOutcome) + Send + 'static,
     {
-        let exec = self
-            .core
-            .work
-            .exec
-            .get_or_init(Executor::start)
-            .inner
-            .clone();
-        let unit = self.new_work_unit(label, &fiber, on_done, Some(exec.clone()));
+        let exec = self.core.work.executor()?;
+        let unit = self.new_work_unit(label, &fiber, on_done, Some(Arc::downgrade(&exec)));
         self.register_work(&fiber, &unit, "spawn a future")?;
         let task = ExecTask::new(future, unit.clone());
         exec.submit(task);
@@ -368,7 +384,7 @@ impl Context {
         label: String,
         fiber: &Arc<Fiber>,
         on_done: D,
-        exec: Option<Arc<ExecInner>>,
+        exec: Option<Weak<ExecInner>>,
     ) -> Arc<WorkUnit>
     where
         D: FnOnce(&Context, WorkOutcome) + Send + 'static,
@@ -377,12 +393,13 @@ impl Context {
             id: self.core.work.next_work_id(),
             label,
             fiber: Arc::downgrade(fiber),
-            core: self.core.clone(),
+            core: Arc::downgrade(&self.core),
             isolate: self.isolate.clone(),
             cancelled: Arc::new(AtomicBool::new(false)),
             done: Mutex::new(DoneState::Pending),
             signal: Condvar::new(),
             on_done: Mutex::new(Some(Box::new(on_done))),
+            effect: Mutex::new(None),
             exec,
         })
     }
@@ -411,23 +428,28 @@ impl Context {
     /// worker/task started, so an unload disposing the effect synchronously
     /// can join a unit that actually starts.
     fn attach_work_effect(&self, fiber: &Arc<Fiber>, unit: Arc<WorkUnit>) {
-        if unit.cancelled.load(Ordering::Acquire) {
-            // Unload already drained and cancelled the unit; no effect is
-            // needed.
+        if unit.is_finished() || unit.cancelled.load(Ordering::Acquire) {
+            // Unload already drained and cancelled the unit, or it finished
+            // before attachment; no effect is needed.
             return;
         }
         let handle = EffectHandle::new(format!("work/{}", unit.label), fiber);
         let dispose_unit = unit.clone();
         handle.push(Box::new(move || {
-            dispose_unit.cancel();
-            dispose_unit.join();
+            if !dispose_unit.is_finished() {
+                dispose_unit.cancel();
+                dispose_unit.join();
+            }
             fiber_remove_work(&dispose_unit);
+            let _ = dispose_unit.effect.lock().unwrap().take();
         }));
+        *unit.effect.lock().unwrap() = Some(handle.clone());
         attach_effect(fiber, handle.clone());
-        if unit.cancelled.load(Ordering::Acquire) {
-            // Unload raced attachment and drained/cancelled the unit; an
-            // effect attached after that unload finished is retired.
-            handle.dispose();
+        if unit.is_finished() || unit.cancelled.load(Ordering::Acquire) {
+            // Unload or completion raced attachment; retire the effect now.
+            let target = unit.effect.lock().unwrap().take().unwrap_or(handle);
+            target.dispose();
+            fiber.prune_finished_batches();
         }
     }
 }
@@ -464,6 +486,7 @@ type FutureBox = Pin<Box<dyn Future<Output = Result<Value, ComponentError>> + Se
 
 struct ExecTask {
     future: Mutex<Option<FutureBox>>,
+    queued: AtomicBool,
     unit: Arc<WorkUnit>,
 }
 
@@ -474,6 +497,7 @@ impl ExecTask {
     ) -> Arc<ExecTask> {
         Arc::new(ExecTask {
             future: Mutex::new(Some(Box::pin(future))),
+            queued: AtomicBool::new(false),
             unit,
         })
     }
@@ -485,11 +509,12 @@ impl Wake for ExecTask {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        let exec = self
-            .unit
-            .exec
-            .as_ref()
-            .expect("executor task carries its executor");
+        let Some(exec) = self.unit.exec.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        if self.queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let mut g = exec.ready.lock().unwrap();
         g.queue.push_back(self.clone());
         exec.signal.notify_all();
@@ -512,6 +537,9 @@ struct ExecState {
 
 impl ExecInner {
     fn submit(&self, task: Arc<ExecTask>) {
+        if task.queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let mut g = self.ready.lock().unwrap();
         g.queue.push_back(task);
         self.signal.notify_all();
@@ -529,12 +557,19 @@ pub(crate) struct Executor {
     inner: Arc<ExecInner>,
 }
 
+impl Drop for Executor {
+    fn drop(&mut self) {
+        // Wake the executor thread so it notices the sole strong owner is
+        // going away instead of waiting for the idle timeout.
+        self.inner.abort();
+    }
+}
+
 impl Executor {
     /// Start the executor thread. It holds the executor state weakly: a
-    /// runtime that is dropped (with no work unit left to keep the state
-    /// alive) lets the thread retire instead of pinning the core until
-    /// process exit.
-    fn start() -> Executor {
+    /// runtime that is dropped lets the thread retire immediately instead
+    /// of pinning the core until process exit.
+    fn start() -> Result<Executor, std::io::Error> {
         let inner = Arc::new(ExecInner {
             ready: Mutex::new(ExecState {
                 queue: VecDeque::new(),
@@ -545,17 +580,21 @@ impl Executor {
         let thread_inner = Arc::downgrade(&inner);
         thread::Builder::new()
             .name("yacordis-executor".into())
-            .spawn(move || executor_loop(thread_inner))
-            .expect("start executor thread");
-        Executor { inner }
+            .spawn(move || executor_loop(thread_inner))?;
+        Ok(Executor { inner })
+    }
+}
+
+fn drop_future(future: Option<FutureBox>) {
+    if let Some(future) = future {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(future)));
     }
 }
 
 fn executor_loop(exec: Weak<ExecInner>) {
     loop {
-        // The state dies with the last owner (the runtime's registry, or
-        // the final in-flight work unit). Nothing can ever submit again
-        // once it is gone, so the thread retires.
+        // The state dies with the runtime's executor. Nothing can submit
+        // again once it is gone, so the thread retires.
         let Some(exec) = exec.upgrade() else {
             return;
         };
@@ -582,24 +621,24 @@ fn executor_loop(exec: Weak<ExecInner>) {
             g.queue.pop_front()
         };
         if let Some(task) = task {
+            task.queued.store(false, Ordering::Release);
             if task.unit.cancelled.load(Ordering::Acquire) {
+                {
+                    let mut g = exec.ready.lock().unwrap();
+                    g.inflight.remove(&task.unit.id);
+                }
                 finish_aborted(&task);
                 continue;
             }
+            let Some(mut future) = task.future.lock().unwrap().take() else {
+                continue;
+            };
             let waker = Waker::from(task.clone());
             let mut cx = TaskContext::from_waker(&waker);
-            let poll = {
-                let mut guard = task.future.lock().unwrap();
-                match guard.as_mut() {
-                    Some(future) => future.as_mut().poll(&mut cx),
-                    None => Poll::Ready(Err(ComponentError::new("future already consumed"))),
-                }
-            };
+            let poll = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut cx)));
             match poll {
-                Poll::Ready(outcome) => {
-                    // Consume the future: a stray duplicate re-poll
-                    // (multiple wakes) must not resume it.
-                    *task.future.lock().unwrap() = None;
+                Ok(Poll::Ready(outcome)) => {
+                    drop_future(Some(future));
                     {
                         let mut g = exec.ready.lock().unwrap();
                         g.inflight.remove(&task.unit.id);
@@ -614,9 +653,32 @@ fn executor_loop(exec: Weak<ExecInner>) {
                     };
                     deliver(&task.unit, outcome);
                 }
-                Poll::Pending => {
-                    let mut g = exec.ready.lock().unwrap();
-                    g.inflight.insert(task.unit.id, task);
+                Ok(Poll::Pending) => {
+                    if task.unit.cancelled.load(Ordering::Acquire) {
+                        drop_future(Some(future));
+                        {
+                            let mut g = exec.ready.lock().unwrap();
+                            g.inflight.remove(&task.unit.id);
+                        }
+                        deliver(&task.unit, WorkOutcome::Cancelled);
+                    } else {
+                        *task.future.lock().unwrap() = Some(future);
+                        let mut g = exec.ready.lock().unwrap();
+                        g.inflight.insert(task.unit.id, task);
+                    }
+                }
+                Err(payload) => {
+                    drop_future(Some(future));
+                    {
+                        let mut g = exec.ready.lock().unwrap();
+                        g.inflight.remove(&task.unit.id);
+                    }
+                    let outcome = if task.unit.cancelled.load(Ordering::Acquire) {
+                        WorkOutcome::Cancelled
+                    } else {
+                        WorkOutcome::Panicked(crate::effect::panic_message(&payload))
+                    };
+                    deliver(&task.unit, outcome);
                 }
             }
             continue;
@@ -643,9 +705,10 @@ fn executor_loop(exec: Weak<ExecInner>) {
 }
 
 fn finish_aborted(task: &Arc<ExecTask>) {
-    // Dropping the future releases its resources; the unit's completion
-    // callback observes the cancellation.
-    *task.future.lock().unwrap() = None;
+    // Dropping the future releases its resources outside locks; the unit's
+    // completion callback observes the cancellation.
+    let future = task.future.lock().unwrap().take();
+    drop_future(future);
     deliver(&task.unit, WorkOutcome::Cancelled);
 }
 
@@ -656,12 +719,24 @@ fn finish_aborted(task: &Arc<ExecTask>) {
 #[derive(Default)]
 pub(crate) struct WorkRegistry {
     pub sn: AtomicU64,
-    pub exec: OnceLock<Executor>,
+    exec: Mutex<Option<Executor>>,
 }
 
 impl WorkRegistry {
     pub fn next_work_id(&self) -> u64 {
         self.sn.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn executor(&self) -> Result<Arc<ExecInner>, CordisError> {
+        let mut slot = self.exec.lock().unwrap();
+        if let Some(exec) = slot.as_ref() {
+            return Ok(exec.inner.clone());
+        }
+        let exec = Executor::start()
+            .map_err(|err| CordisError::ComponentError(ComponentError::new(err)))?;
+        let inner = exec.inner.clone();
+        *slot = Some(exec);
+        Ok(inner)
     }
 }
 
@@ -839,13 +914,7 @@ mod tests {
         let (_ctx, handle, slot) = active_context();
         let ctx = slot.lock().unwrap().clone().expect("ctx");
         let fiber = ctx.fiber().upgrade().expect("fiber");
-        let exec = ctx
-            .core
-            .work
-            .exec
-            .get_or_init(Executor::start)
-            .inner
-            .clone();
+        let exec = ctx.core.work.executor().expect("start executor");
         let (tx, rx) = mpsc::channel::<&'static str>();
         let unit = ctx.new_work_unit(
             "raced-future".into(),
@@ -856,7 +925,7 @@ mod tests {
                     _ => "other",
                 });
             },
-            Some(exec.clone()),
+            Some(Arc::downgrade(&exec)),
         );
         let polls = Arc::new(AtomicUsize::new(0));
         let polls_future = polls.clone();

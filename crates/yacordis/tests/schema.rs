@@ -131,6 +131,44 @@ fn components_without_schema_are_unaffected() {
     assert!(handle.is_active());
 }
 
+#[test]
+fn schema_resolves_defaults_recursively_for_nested_objects_and_arrays() {
+    let cache_schema = Schema::object()
+        .opt_default("ttl", Schema::integer().at_least(1.0), json!(60))
+        .build();
+    let peer_schema = Schema::object()
+        .req("host", Schema::string())
+        .opt_default("weight", Schema::integer().at_least(1.0), json!(1))
+        .build();
+    let db_schema = Schema::object()
+        .req("host", Schema::string())
+        .opt_default("port", Schema::integer().at_least(1.0), json!(5432))
+        .build();
+    let root_schema = Schema::object()
+        .req("db", db_schema)
+        .opt_default("cache", cache_schema, json!({}))
+        .opt("peers", Schema::array(peer_schema))
+        .build();
+
+    let resolved = root_schema
+        .resolve(&json!({
+            "db": { "host": "localhost" },
+            "peers": [{ "host": "a" }, { "host": "b", "weight": 3 }]
+        }))
+        .expect("valid nested config");
+    assert_eq!(
+        resolved,
+        json!({
+            "db": { "host": "localhost", "port": 5432 },
+            "cache": { "ttl": 60 },
+            "peers": [
+                { "host": "a", "weight": 1 },
+                { "host": "b", "weight": 3 }
+            ]
+        })
+    );
+}
+
 /// Wrapper pairing a schema with a plain body function (closures have no
 /// schema support of their own).
 struct WithSchema(Schema);

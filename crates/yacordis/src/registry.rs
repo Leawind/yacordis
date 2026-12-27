@@ -218,6 +218,9 @@ pub(crate) fn move_fiber(
     new_key: ComponentKey,
     new_name: String,
 ) {
+    if fiber.runtime().is_some_and(|old| old.key == new_key) {
+        return;
+    }
     let new_runtime = {
         let mut registry = core.registry.lock().unwrap();
         registry.entry(new_key, new_name)
@@ -240,7 +243,10 @@ pub(crate) fn move_fiber(
         }
     }
     *fiber.runtime.write().unwrap() = Some(new_runtime.clone());
-    new_runtime.fibers.lock().unwrap().push(fiber.clone());
+    let mut fibers = new_runtime.fibers.lock().unwrap();
+    if !fibers.iter().any(|f| Arc::ptr_eq(f, fiber)) {
+        fibers.push(fiber.clone());
+    }
 }
 
 /// Register an error listener owned by `fiber`. The listener is removed
@@ -267,8 +273,17 @@ pub(crate) fn on_error(
         let Some(core) = core2.upgrade() else {
             return;
         };
-        let mut registry = core.registry.lock().unwrap();
-        registry.error_hooks.retain(|hook| hook.id != id);
+        let removed = {
+            let mut registry = core.registry.lock().unwrap();
+            registry
+                .error_hooks
+                .iter()
+                .position(|hook| hook.id == id)
+                .map(|index| registry.error_hooks.remove(index))
+        };
+        // Drop the user closure outside the registry lock so its
+        // destructor may re-enter the runtime without deadlocking.
+        drop(removed);
     }));
     attach_effect(fiber, handle.clone());
     handle

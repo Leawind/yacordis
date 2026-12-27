@@ -274,3 +274,35 @@ fn panicking_disposers_are_reported_as_component_errors() {
         "{events:?}"
     );
 }
+
+#[test]
+fn dropping_error_listener_may_reenter_registry_without_deadlocking() {
+    struct ReenterOnDrop {
+        ctx: Context,
+    }
+
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            let _ = self.ctx.installed_components();
+        }
+    }
+
+    let ctx = Context::new();
+    let guard = ReenterOnDrop { ctx: ctx.clone() };
+    let handle = ctx
+        .on_component_error(move |_, _, _| {
+            let _ = &guard;
+        })
+        .expect("register error listener");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        handle.dispose();
+        let _ = done_tx.send(());
+    });
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(()),
+        "dropping a removed error listener must not deadlock on registry lock"
+    );
+}
