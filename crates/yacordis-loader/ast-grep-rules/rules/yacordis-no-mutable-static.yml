@@ -9,5 +9,10 @@ rule:
   any:
     - pattern: "static mut $NAME: $TYPE = $INIT"
     - pattern: "static $NAME: std::sync::Mutex<$T> = $INIT"
+    - pattern: "static $NAME: Mutex<$T> = $INIT"
+    - pattern: "static $NAME: std::sync::RwLock<$T> = $INIT"
+    - pattern: "static $NAME: RwLock<$T> = $INIT"
     - pattern: "static $NAME: std::sync::OnceLock<$T> = $INIT"
+    - pattern: "static $NAME: OnceLock<$T> = $INIT"
     - pattern: "static $NAME: std::sync::LazyLock<$T> = $INIT"
+    - pattern: "static $NAME: LazyLock<$T> = $INIT"

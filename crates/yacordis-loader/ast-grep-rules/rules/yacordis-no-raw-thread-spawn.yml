@@ -10,3 +10,8 @@ rule:
   any:
     - pattern: std::thread::spawn($$$ARGS)
     - pattern: thread::spawn($$$ARGS)
+    - pattern: std::thread::Builder::new()
+    - pattern: thread::Builder::new()
+    - pattern: std::thread::scope($$$ARGS)
+    - pattern: thread::scope($$$ARGS)
+    - pattern: rayon::spawn($$$ARGS)
