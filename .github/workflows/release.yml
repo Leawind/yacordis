@@ -45,3 +45,37 @@ jobs:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-sdk:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: crates/yacordis-node/sdk/package-lock.json
+      - run: npm --prefix crates/yacordis-node/sdk ci
+      - name: Check if @yacordis/sdk version is already published
+        id: check-version
+        working-directory: crates/yacordis-node/sdk
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if npm view "@yacordis/sdk@$version" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "@yacordis/sdk@$version is already published; skipping."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish @yacordis/sdk to npm
+        if: steps.check-version.outputs.published != 'true'
+        working-directory: crates/yacordis-node/sdk
+        run: npm publish --provenance --access public
