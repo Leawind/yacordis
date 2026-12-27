@@ -11,6 +11,10 @@ on:
           - all
           - release-pr
           - release
+      skip_checks:
+        description: 'Skip CI checks (use only when checks already passed on this commit)'
+        type: boolean
+        default: false
 
 concurrency:
   group: release-plz
@@ -18,10 +22,12 @@ concurrency:
 
 jobs:
   checks:
+    if: ${{ !inputs.skip_checks }}
     uses: ./.github/workflows/checks.yml
 
   release-plz:
     needs: checks
+    if: ${{ !cancelled() && (needs.checks.result == 'success' || needs.checks.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -60,6 +66,7 @@ jobs:
 
   publish-sdk:
     needs: checks
+    if: ${{ !cancelled() && (needs.checks.result == 'success' || needs.checks.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
