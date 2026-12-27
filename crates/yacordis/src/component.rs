@@ -8,16 +8,33 @@
 //! native (statically linked) components and for dynamically loaded cdylib
 //! components (the loader adapts the latter into this trait).
 
-use std::any::Any;
+use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::async_rt::{BoxFuture, MaybeAsync};
 use crate::context::Context;
 use crate::error::ComponentResult;
 use crate::service::ServiceSpec;
+
+/// Identity key used by the runtime registry to group fibers belonging to
+/// the same logical component.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ComponentIdentity {
+    /// Identify by the `Arc<dyn Component>` data pointer (default for
+    /// closures and stateful structs).
+    Instance,
+    /// Identify by concrete Rust type (`TypeId`), appropriate for stateless
+    /// unit-struct components such as `#[component]` adapters.
+    Type(TypeId),
+    /// Identify by an explicit string key (for example content digest or
+    /// user-supplied component key).
+    Key(Cow<'static, str>),
+}
 
 /// Declared coeffects: which services this component requires to activate.
 ///
@@ -89,12 +106,22 @@ impl Inject {
     }
 }
 
+/// Outcome of config resolution: normalized JSON config plus optional cached
+/// typed value handed to `Component::apply_async`.
+pub type ResolvedConfig = (Value, Option<Arc<dyn Any + Send + Sync>>);
+
 /// The unified component form. Both closures and dynamically loaded components
 /// are normalized into `Arc<dyn Component>`.
 pub trait Component: Send + Sync + 'static {
     /// Human-readable name used in logs and error messages.
     fn name(&self) -> Option<&str> {
         None
+    }
+
+    /// Registry identity for this component. Defaults to
+    /// [`ComponentIdentity::Instance`] (`Arc` data pointer).
+    fn identity(&self) -> ComponentIdentity {
+        ComponentIdentity::Instance
     }
 
     /// Declared service dependencies. Required dependencies gate
@@ -144,10 +171,25 @@ pub trait Component: Send + Sync + 'static {
         Ok((resolved, None))
     }
 
+    /// Async-capable config validation and resolution (Cordis v4 `Validating`).
+    ///
+    /// Defaults to running [`Component::resolve_config`] synchronously with
+    /// zero heap allocation.
+    fn resolve_config_async(
+        &self,
+        raw: &Value,
+    ) -> MaybeAsync<'static, Result<ResolvedConfig, String>> {
+        MaybeAsync::Ready(self.resolve_config(raw))
+    }
+
     /// The component body. Called with a context scoped to this fiber and
     /// the component config. Registrations made on the context during the
     /// call are tracked automatically and reverted on dispose.
-    fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult;
+    ///
+    /// Async-only components may omit this and override [`Component::apply_async`].
+    fn apply(&self, _ctx: &Context, _config: &Value) -> ComponentResult {
+        Ok(())
+    }
 
     /// Invoke the body with the cached parsed config returned by
     /// [`Component::resolve_config`], when available.
@@ -158,6 +200,19 @@ pub trait Component: Send + Sync + 'static {
         _parsed: Option<&(dyn Any + Send + Sync)>,
     ) -> ComponentResult {
         self.apply(ctx, config)
+    }
+
+    /// Async-capable component body (Cordis v4 `Loading`).
+    ///
+    /// Defaults to running [`Component::apply_resolved`] synchronously with
+    /// zero heap allocation.
+    fn apply_async(
+        &self,
+        ctx: Context,
+        config: Value,
+        parsed: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> MaybeAsync<'static, ComponentResult> {
+        MaybeAsync::Ready(self.apply_resolved(&ctx, &config, parsed.as_deref()))
     }
 }
 
@@ -179,6 +234,12 @@ pub trait TypedComponent: Send + Sync + 'static {
     /// Human-readable name used in logs and error messages.
     fn name(&self) -> Option<&str> {
         None
+    }
+
+    /// Registry identity for this component. Defaults to
+    /// [`ComponentIdentity::Instance`] (`Arc` data pointer).
+    fn identity(&self) -> ComponentIdentity {
+        ComponentIdentity::Instance
     }
 
     /// Declared service dependencies.
@@ -289,5 +350,217 @@ where
 
     fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
         (self.f)(ctx)
+    }
+}
+
+/// An asynchronous component whose body returns a `Future` polled on the
+/// runtime's [`WorkExecutor`](crate::WorkExecutor).
+pub trait AsyncComponent: Send + Sync + 'static {
+    /// Human-readable name used in logs and error messages.
+    fn name(&self) -> Option<&str> {
+        None
+    }
+
+    /// Registry identity for this component.
+    fn identity(&self) -> ComponentIdentity {
+        ComponentIdentity::Instance
+    }
+
+    /// Declared service dependencies.
+    fn inject(&self) -> Inject {
+        Inject::none()
+    }
+
+    /// Services this component declares it will provide once active.
+    fn provides(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Optional JSON schema validated before running the body.
+    fn schema(&self) -> Option<crate::schema::Schema> {
+        None
+    }
+
+    /// Optional async config validation hook. Defaults to synchronous schema
+    /// validation.
+    fn validate_async(&self, raw: Value) -> MaybeAsync<'static, Result<Value, String>> {
+        let resolved = match self.schema() {
+            Some(schema) => schema.resolve(&raw).map_err(|diagnostics| {
+                diagnostics
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }),
+            None => Ok(raw),
+        };
+        MaybeAsync::Ready(resolved)
+    }
+
+    /// Asynchronous component body.
+    fn apply(&self, ctx: Context, config: Value) -> BoxFuture<'static, ComponentResult>;
+}
+
+/// Adapter normalizing an [`AsyncComponent`] into a [`Component`].
+pub struct AsyncAdapter<C: AsyncComponent> {
+    inner: C,
+}
+
+impl<C: AsyncComponent> AsyncAdapter<C> {
+    /// Wrap an async component for installation through [`Component`].
+    pub fn new(inner: C) -> Self {
+        Self { inner }
+    }
+}
+
+impl<C: AsyncComponent> Component for AsyncAdapter<C> {
+    fn name(&self) -> Option<&str> {
+        self.inner.name()
+    }
+
+    fn identity(&self) -> ComponentIdentity {
+        self.inner.identity()
+    }
+
+    fn inject(&self) -> Inject {
+        self.inner.inject()
+    }
+
+    fn provides(&self) -> Vec<String> {
+        self.inner.provides()
+    }
+
+    fn schema(&self) -> Option<crate::schema::Schema> {
+        self.inner.schema()
+    }
+
+    fn resolve_config_async(
+        &self,
+        raw: &Value,
+    ) -> MaybeAsync<'static, Result<ResolvedConfig, String>> {
+        self.inner
+            .validate_async(raw.clone())
+            .map(|res| res.map(|v| (v, None)))
+    }
+
+    fn apply_async(
+        &self,
+        ctx: Context,
+        config: Value,
+        _parsed: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> MaybeAsync<'static, ComponentResult> {
+        MaybeAsync::Pending(self.inner.apply(ctx, config))
+    }
+}
+
+/// An asynchronous component with strongly-typed, cached configuration.
+pub trait TypedAsyncComponent: Send + Sync + 'static {
+    /// Strongly-typed config parsed once per install/update/replacement.
+    type Config: DeserializeOwned + Send + Sync + 'static;
+
+    /// Human-readable name used in logs and error messages.
+    fn name(&self) -> Option<&str> {
+        None
+    }
+
+    /// Registry identity for this component.
+    fn identity(&self) -> ComponentIdentity {
+        ComponentIdentity::Instance
+    }
+
+    /// Declared service dependencies.
+    fn inject(&self) -> Inject {
+        Inject::none()
+    }
+
+    /// Services this component declares it will provide once active.
+    fn provides(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Optional JSON schema applied before deserializing [`Self::Config`].
+    fn schema(&self) -> Option<crate::schema::Schema> {
+        None
+    }
+
+    /// Asynchronous component body receiving the validated, typed config.
+    fn apply(&self, ctx: Context, config: Arc<Self::Config>)
+    -> BoxFuture<'static, ComponentResult>;
+}
+
+/// Adapter normalizing a [`TypedAsyncComponent`] into a [`Component`].
+pub struct TypedAsyncAdapter<C: TypedAsyncComponent> {
+    inner: C,
+    _marker: PhantomData<fn() -> C::Config>,
+}
+
+impl<C: TypedAsyncComponent> TypedAsyncAdapter<C> {
+    /// Wrap a typed async component for installation through [`Component`].
+    pub fn new(inner: C) -> Self {
+        Self {
+            inner,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<C: TypedAsyncComponent> Component for TypedAsyncAdapter<C> {
+    fn name(&self) -> Option<&str> {
+        self.inner.name()
+    }
+
+    fn identity(&self) -> ComponentIdentity {
+        self.inner.identity()
+    }
+
+    fn inject(&self) -> Inject {
+        self.inner.inject()
+    }
+
+    fn provides(&self) -> Vec<String> {
+        self.inner.provides()
+    }
+
+    fn schema(&self) -> Option<crate::schema::Schema> {
+        self.inner.schema()
+    }
+
+    fn resolve_config(
+        &self,
+        raw: &Value,
+    ) -> Result<(Value, Option<Arc<dyn Any + Send + Sync>>), String> {
+        let resolved = match self.inner.schema() {
+            Some(schema) => schema.resolve(raw).map_err(|diagnostics| {
+                diagnostics
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?,
+            None => raw.clone(),
+        };
+        let typed = serde_json::from_value::<C::Config>(resolved.clone())
+            .map_err(|err| format!("failed to parse config: {err}"))?;
+        Ok((resolved, Some(Arc::new(typed))))
+    }
+
+    fn apply_async(
+        &self,
+        ctx: Context,
+        config: Value,
+        parsed: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> MaybeAsync<'static, ComponentResult> {
+        let typed = match parsed.and_then(|any| any.downcast::<C::Config>().ok()) {
+            Some(typed) => typed,
+            None => match serde_json::from_value::<C::Config>(config) {
+                Ok(typed) => Arc::new(typed),
+                Err(err) => {
+                    return MaybeAsync::Ready(Err(crate::error::ComponentError::new(format!(
+                        "invalid config: {err}"
+                    ))));
+                }
+            },
+        };
+        MaybeAsync::Pending(self.inner.apply(ctx, typed))
     }
 }

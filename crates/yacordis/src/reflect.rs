@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex, Weak};
 use arc_swap::ArcSwap;
 use serde_json::Value;
 
+use crate::async_rt::AsyncSignal;
 use crate::context::{Context, Core, IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup};
-use crate::effect::{EffectHandle, attach_effect};
+use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::CordisError;
 use crate::events;
 use crate::fiber::{Fiber, FiberState, InterceptValue, ServiceImpl, drive_ops};
@@ -41,7 +42,7 @@ pub(crate) fn provide(
         owner_name: fiber.name.clone(),
         label,
         dependents: Mutex::new(std::collections::HashSet::new()),
-        dependents_signal: std::sync::Condvar::new(),
+        dependents_signal: AsyncSignal::new(),
     });
     let key = ServiceKey::new(name_arc, label);
 
@@ -70,7 +71,7 @@ pub(crate) fn provide(
         })
     };
     handle.push(disposer);
-    attach_effect(fiber, handle);
+    attach_effect_ctx(ctx, fiber, handle);
 
     // Providing while already active (e.g. from an event listener) takes
     // effect immediately; during a body run, activation notifies instead.
@@ -218,7 +219,7 @@ pub(crate) fn resolve_value(
     if core.active_intercept_entries.load(Ordering::Acquire) == 0 || !base.is::<Value>() {
         return Some(base);
     }
-    apply_intercepts(ctx, name, base)
+    apply_intercepts(core, ctx, name, base)
 }
 
 /// Register a JSON intercept override on the current fiber. The entry is an
@@ -226,12 +227,14 @@ pub(crate) fn resolve_value(
 /// earlier override on the same fiber. Only JSON services observe this channel.
 pub(crate) fn set_intercept(
     core: &Arc<Core>,
+    ctx: &Context,
     fiber: &Arc<Fiber>,
     name: String,
     value: Value,
 ) -> Result<(), CordisError> {
     push_intercept_entry(
         core,
+        ctx,
         fiber,
         Arc::from(name.as_str()),
         InterceptValue::Json(value),
@@ -243,11 +246,13 @@ pub(crate) fn set_intercept(
 /// [`InterceptableService`].
 pub(crate) fn set_service_intercept<S: InterceptableService>(
     core: &Arc<Core>,
+    ctx: &Context,
     fiber: &Arc<Fiber>,
     value: S::Intercept,
 ) -> Result<(), CordisError> {
     push_intercept_entry(
         core,
+        ctx,
         fiber,
         Arc::from(S::NAME),
         InterceptValue::Typed(Arc::new(value)),
@@ -257,6 +262,7 @@ pub(crate) fn set_service_intercept<S: InterceptableService>(
 
 fn push_intercept_entry(
     core: &Arc<Core>,
+    ctx: &Context,
     fiber: &Arc<Fiber>,
     name: Arc<str>,
     value: InterceptValue,
@@ -272,7 +278,7 @@ fn push_intercept_entry(
             fiber.remove_intercept(cleanup_core.upgrade().as_deref(), &name, id);
         }
     }));
-    attach_effect(fiber, handle);
+    attach_effect_ctx(ctx, fiber, handle);
     Ok(())
 }
 
@@ -340,7 +346,7 @@ pub(crate) fn provide_schema(
             }
         });
     }));
-    attach_effect(fiber, handle);
+    attach_effect_ctx(ctx, fiber, handle);
     Ok(())
 }
 
@@ -405,11 +411,12 @@ fn collect_intercepts(ctx: &Context, name: &str) -> Vec<Value> {
     values
 }
 
-/// Intercept view (upstream PR #90/#206 adapted): JSON services
-/// are merged with the intercept layers along the fiber chain, nearest
-/// fiber winning. Objects merge shallowly (Object.assign semantics);
-/// a non-object layer replaces the result entirely.
+/// Intercept view (upstream PR #90/#206 + `Config.merge` parity): JSON
+/// services are merged with the intercept layers along the fiber chain,
+/// nearest fiber winning. Nested objects merge recursively (using a
+/// registered `provide_schema` when present); non-object layers replace.
 fn apply_intercepts(
+    core: &Arc<Core>,
     ctx: &Context,
     name: &str,
     base: Arc<dyn Any + Send + Sync>,
@@ -421,17 +428,22 @@ fn apply_intercepts(
     let Ok(base_value) = base.clone().downcast::<Value>() else {
         return Some(base);
     };
+    let schema = if core.service_schemas.is_empty() {
+        None
+    } else {
+        let lookup = ServiceLookup(name, ctx.isolate_label(name));
+        core.service_schemas
+            .load()
+            .get(&lookup as &dyn ServiceKeyRef)
+            .and_then(|stack| stack.last().map(|(_, s)| s.clone()))
+    };
     // Fold farthest → nearest so the nearest fiber wins.
     let mut merged = (*base_value).clone();
     for layer in layers.iter().rev() {
-        match (&mut merged, layer) {
-            (Value::Object(map), Value::Object(layer_map)) => {
-                for (key, value) in layer_map {
-                    map.insert(key.clone(), value.clone());
-                }
-            }
-            _ => merged = layer.clone(),
-        }
+        merged = match &schema {
+            Some(s) => s.merge(&merged, layer),
+            None => crate::schema::merge_config(&merged, layer),
+        };
     }
     Some(Arc::new(merged))
 }

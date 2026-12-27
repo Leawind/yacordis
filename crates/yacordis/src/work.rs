@@ -38,8 +38,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::async_rt::AsyncSignal;
 use crate::context::{Context, Core, IsolateMap};
-use crate::effect::{EffectHandle, attach_effect};
+use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::{ComponentError, CordisError};
 use crate::fiber::Fiber;
 
@@ -73,6 +74,13 @@ pub trait WorkExecutor: Send + Sync + 'static {
 
     /// Hint that future `id` has been cancelled.
     fn abort_future(&self, _id: u64) {}
+
+    /// Whether the calling OS thread is currently executing a future on this
+    /// executor. Blocking APIs (`quiesce`, `settle`) skip blocking waits on
+    /// executor threads to prevent self-deadlock.
+    fn is_executor_thread(&self) -> bool {
+        false
+    }
 }
 
 /// Cooperative cancellation token handed to a blocking work unit and
@@ -154,7 +162,7 @@ pub(crate) struct WorkUnit {
     /// `join` waits for `Done`, which is set only after the completion
     /// callback (and any error reporting it triggered) returned.
     done: Mutex<DoneState>,
-    signal: Condvar,
+    signal: AsyncSignal,
     /// The scope effect tracking this unit, retired on completion so
     /// long-lived fibers do not accumulate spent batches.
     effect: Mutex<Option<EffectHandle>>,
@@ -195,10 +203,28 @@ impl WorkUnit {
         if WORK_CURRENT.with(|c| c.get()) == Some(self.id) {
             return;
         }
-        let mut done = self.done.lock().unwrap();
-        while *done != DoneState::Done {
-            done = self.signal.wait(done).unwrap();
+        if self
+            .core
+            .upgrade()
+            .is_some_and(|core| core.is_executor_thread())
+        {
+            return;
         }
+        let _ = self.signal.wait_sync_until(
+            || (*self.done.lock().unwrap() == DoneState::Done).then_some(()),
+            Duration::from_secs(3600),
+        );
+    }
+
+    /// Asynchronously wait until this unit has finished (completion callback
+    /// included).
+    pub(crate) async fn join_async(&self) {
+        if WORK_CURRENT.with(|c| c.get()) == Some(self.id) {
+            return;
+        }
+        self.signal
+            .wait_async_until(|| (*self.done.lock().unwrap() == DoneState::Done).then_some(()))
+            .await;
     }
 }
 
@@ -262,6 +288,8 @@ fn deliver<T>(unit: &Arc<WorkUnit>, callback: CompletionCallback<T>, outcome: Wo
             fiber: unit.fiber.clone(),
             fiber_id: fiber.id,
             isolate: unit.isolate.clone(),
+            scope: None,
+            caller: None,
         };
         let _current = WorkCurrentGuard::enter(unit.id, fiber.id);
         let result = catch_unwind(AssertUnwindSafe(|| callback(&ctx, outcome)));
@@ -386,6 +414,34 @@ impl Context {
     {
         let fiber = self.active_fiber("start blocking work")?;
         self.start_blocking_work(fiber, label.into(), work, on_done)
+    }
+
+    /// Access the runtime's pluggable [`WorkExecutor`].
+    #[must_use]
+    pub fn work_executor(&self) -> Arc<dyn WorkExecutor> {
+        self.core.work.executor()
+    }
+
+    /// Spawn a fiber-scoped async task on the runtime's [`WorkExecutor`].
+    ///
+    /// The future is cancelled and dropped when this fiber unloads or the
+    /// returned [`WorkHandle`] is cancelled.
+    pub fn spawn<Fut>(
+        &self,
+        label: impl Into<String>,
+        future: Fut,
+    ) -> Result<WorkHandle, CordisError>
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_future_typed(
+            label,
+            async move {
+                future.await;
+                Ok(())
+            },
+            |_, _| {},
+        )
     }
 
     /// Spawn a future on the framework's [`WorkExecutor`]. The unit is an
@@ -513,7 +569,7 @@ impl Context {
             isolate: self.isolate.clone(),
             cancelled: Arc::new(AtomicBool::new(false)),
             done: Mutex::new(DoneState::Pending),
-            signal: Condvar::new(),
+            signal: AsyncSignal::new(),
             effect: Mutex::new(None),
             abort_target,
         })
@@ -557,7 +613,7 @@ impl Context {
             let _ = dispose_unit.effect.lock().unwrap().take();
         }));
         *unit.effect.lock().unwrap() = Some(handle.clone());
-        attach_effect(fiber, handle.clone());
+        attach_effect_ctx(self, fiber, handle.clone());
         if unit.is_finished() || unit.cancelled.load(Ordering::Acquire) {
             let target = unit.effect.lock().unwrap().take().unwrap_or(handle);
             target.dispose();
@@ -587,6 +643,21 @@ pub(crate) fn drain_fiber_works(fiber: &Fiber) {
     for unit in units {
         unit.cancel();
         unit.join();
+    }
+}
+
+/// Asynchronous drain-before-rollback: cancel and await every in-flight work
+/// unit of the fiber without blocking the calling thread.
+pub(crate) async fn drain_fiber_works_async(fiber: &Fiber) {
+    let units: Vec<Arc<WorkUnit>> = {
+        let mut inner = fiber.lock_inner();
+        std::mem::take(&mut inner.works)
+    };
+    for unit in &units {
+        unit.cancel();
+    }
+    for unit in units {
+        unit.join_async().await;
     }
 }
 
@@ -800,7 +871,26 @@ fn drop_future(future: Option<FutureBox>) {
     }
 }
 
+thread_local! {
+    static IN_DEFAULT_EXECUTOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ExecutorThreadGuard(bool);
+
+impl ExecutorThreadGuard {
+    fn enter() -> Self {
+        Self(IN_DEFAULT_EXECUTOR.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for ExecutorThreadGuard {
+    fn drop(&mut self) {
+        IN_DEFAULT_EXECUTOR.with(|c| c.set(self.0));
+    }
+}
+
 fn executor_loop(exec: Weak<FutureExecInner>) {
+    let _exec_guard = ExecutorThreadGuard::enter();
     loop {
         let Some(exec) = exec.upgrade() else {
             return;
@@ -931,6 +1021,10 @@ impl WorkExecutor for DefaultWorkExecutor {
     fn abort_future(&self, id: u64) {
         self.futures.abort(id);
     }
+
+    fn is_executor_thread(&self) -> bool {
+        IN_DEFAULT_EXECUTOR.with(|c| c.get())
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -971,6 +1065,13 @@ impl WorkRegistry {
         let exec: Arc<dyn WorkExecutor> = Arc::new(DefaultWorkExecutor::new());
         *slot = Some(exec.clone());
         exec
+    }
+
+    /// Check whether the current thread is an executor thread without lazily
+    /// starting the default executor.
+    pub(crate) fn is_executor_thread(&self) -> bool {
+        let slot = self.exec.lock().unwrap();
+        slot.as_ref().is_some_and(|exec| exec.is_executor_thread())
     }
 }
 

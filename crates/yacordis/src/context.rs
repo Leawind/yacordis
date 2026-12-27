@@ -9,21 +9,32 @@
 use std::any::Any;
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::component::{Component, Inject, InjectClosure, TypedAdapter, TypedComponent};
+use crate::async_rt::BoxFuture;
+use crate::component::{
+    AsyncAdapter, AsyncComponent, Component, Inject, InjectClosure, TypedAdapter,
+    TypedAsyncAdapter, TypedAsyncComponent, TypedComponent,
+};
 use crate::cow_map::CowMap;
-use crate::effect::{EffectHandle, attach_effect};
-use crate::error::{ComponentError, ComponentResult, CordisError};
+use crate::effect::{EffectHandle, attach_effect_ctx};
+use crate::error::{ComponentError, ComponentFrame, ComponentResult, CordisError};
 use crate::events;
-use crate::fiber::{Fiber, FiberSnapshot, FiberState, ServiceImpl, disposal_disposer};
+use crate::fiber::{
+    Fiber, FiberSnapshot, FiberState, LifecycleMailbox, ServiceImpl, disposal_disposer,
+};
 use crate::registry::{Registry, component_key};
-use crate::service::{InterceptableService, ServiceSpec};
+use crate::service::{
+    AsyncRpcHandler, InterceptableService, RpcService, Service, ServiceComponent, ServiceRef,
+    ServiceSpec,
+};
 use crate::work::WorkExecutor;
 
 /// Identity of one isolation group for a service name. Every
@@ -165,8 +176,13 @@ pub(crate) struct Core {
     pub(crate) active_intercept_entries: AtomicUsize,
     pub(crate) declared_provides_fibers: AtomicUsize,
     pub(crate) pending_required_fibers: AtomicUsize,
-    /// Pending lifecycle operations scoped to this runtime.
+    /// Pending synchronous lifecycle operations scoped to this runtime.
     pub(crate) pending_ops: crate::fiber::QuiesceCounter,
+    /// Pending asynchronous lifecycle operations (validation, loading,
+    /// unloading) scoped to this runtime.
+    pub(crate) async_pending_ops: crate::fiber::QuiesceCounter,
+    /// Deterministic FIFO mailbox for cross-thread lifecycle transitions.
+    pub(crate) mailbox: LifecycleMailbox,
     /// Framework work substrate: id counter + pluggable executor.
     pub(crate) work: crate::work::WorkRegistry,
 }
@@ -210,10 +226,16 @@ impl Core {
             declared_provides_fibers: AtomicUsize::new(0),
             pending_required_fibers: AtomicUsize::new(0),
             pending_ops: crate::fiber::QuiesceCounter::new(),
+            async_pending_ops: crate::fiber::QuiesceCounter::new(),
+            mailbox: LifecycleMailbox::new(),
             work,
         });
         let _ = root.core.set(Arc::downgrade(&core));
         core
+    }
+
+    pub(crate) fn is_executor_thread(&self) -> bool {
+        self.work.is_executor_thread()
     }
 
     /// Mint a fiber id. The counter is **process-global**, not per
@@ -252,6 +274,12 @@ pub struct Context {
     /// collected, without keeping the fiber alive.
     pub(crate) fiber_id: u64,
     pub(crate) isolate: IsolateMap,
+    /// Explicit enclosing effect batch collecting nested registrations across
+    /// `.await` points and threads.
+    pub(crate) scope: Option<EffectHandle>,
+    /// Caller context captured on service/listener entry for caller-scoped
+    /// effect attribution.
+    pub(crate) caller: Option<Arc<Context>>,
 }
 
 impl Context {
@@ -265,6 +293,8 @@ impl Context {
             fiber_id,
             core,
             isolate: IsolateMap::default(),
+            scope: None,
+            caller: None,
         }
     }
 
@@ -278,6 +308,8 @@ impl Context {
             fiber_id,
             core,
             isolate: IsolateMap::default(),
+            scope: None,
+            caller: None,
         }
     }
 
@@ -288,6 +320,8 @@ impl Context {
             fiber: Arc::downgrade(&self.core.root),
             fiber_id: self.core.root.id(),
             isolate: IsolateMap::default(),
+            scope: None,
+            caller: None,
         }
     }
 
@@ -303,7 +337,40 @@ impl Context {
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
             isolate: self.isolate.isolated(name.as_ref()),
+            scope: self.scope.clone(),
+            caller: self.caller.clone(),
         }
+    }
+
+    pub(crate) fn with_scope(&self, handle: EffectHandle) -> Context {
+        Context {
+            core: self.core.clone(),
+            fiber: self.fiber.clone(),
+            fiber_id: self.fiber_id,
+            isolate: self.isolate.clone(),
+            scope: Some(handle),
+            caller: self.caller.clone(),
+        }
+    }
+
+    /// Derive a context carrying `caller` for caller-scoped effect attribution.
+    #[must_use]
+    pub fn with_caller(&self, caller: Context) -> Context {
+        Context {
+            core: self.core.clone(),
+            fiber: self.fiber.clone(),
+            fiber_id: self.fiber_id,
+            isolate: self.isolate.clone(),
+            scope: self.scope.clone(),
+            caller: Some(Arc::new(caller)),
+        }
+    }
+
+    /// The calling component's context, when invoked through a caller-bound
+    /// service or attributed handler.
+    #[must_use]
+    pub fn caller(&self) -> Option<&Context> {
+        self.caller.as_deref()
     }
 
     pub(crate) fn isolate_label(&self, name: &str) -> IsolateLabel {
@@ -364,9 +431,12 @@ impl Context {
     /// Install a component on the current fiber and run its body (when its
     /// required services are available).
     ///
-    /// Body failures do not error here: the fiber enters
-    /// [`FiberState::Failed`] and the error surfaces from
-    /// [`FiberHandle::update`] / [`FiberHandle::restart`].
+    /// Synchronous components complete inline before returning; asynchronous
+    /// components start on the runtime's [`WorkExecutor`] and return
+    /// immediately in [`FiberState::Loading`] (or [`FiberState::Validating`]).
+    /// Use [`Context::component_async`] or [`FiberHandle::settled`] to await
+    /// async settlement.
+    #[track_caller]
     pub fn component(
         &self,
         component: impl Component,
@@ -375,8 +445,36 @@ impl Context {
         self.component_dyn(Arc::new(component), config.into())
     }
 
+    /// Install a component and asynchronously wait until its initial
+    /// validation and loading settle.
+    #[track_caller]
+    pub fn component_async(
+        &self,
+        component: impl Component,
+        config: impl Into<Value>,
+    ) -> BoxFuture<'static, Result<FiberHandle, CordisError>> {
+        let installed_at = Location::caller();
+        let res = self.component_dyn_at(Arc::new(component), config.into(), installed_at);
+        Box::pin(async move {
+            let handle = res?;
+            let _ = handle.settled().await;
+            Ok(handle)
+        })
+    }
+
+    /// Install an [`AsyncComponent`] and return its handle immediately.
+    #[track_caller]
+    pub fn component_async_impl<C: AsyncComponent>(
+        &self,
+        component: C,
+        config: impl Into<Value>,
+    ) -> Result<FiberHandle, CordisError> {
+        self.component_dyn(Arc::new(AsyncAdapter::new(component)), config.into())
+    }
+
     /// Install a [`TypedComponent`] whose config is validated and parsed into
     /// its strongly-typed `Config` once per install/update/replacement.
+    #[track_caller]
     pub fn component_typed<C: TypedComponent>(
         &self,
         component: C,
@@ -385,15 +483,60 @@ impl Context {
         self.component_dyn(Arc::new(TypedAdapter::new(component)), config.into())
     }
 
+    /// Install a [`TypedAsyncComponent`] and asynchronously await settlement.
+    #[track_caller]
+    pub fn component_typed_async<C: TypedAsyncComponent>(
+        &self,
+        component: C,
+        config: impl Into<Value>,
+    ) -> BoxFuture<'static, Result<FiberHandle, CordisError>> {
+        let installed_at = Location::caller();
+        let res = self.component_dyn_at(
+            Arc::new(TypedAsyncAdapter::new(component)),
+            config.into(),
+            installed_at,
+        );
+        Box::pin(async move {
+            let handle = res?;
+            let _ = handle.settled().await;
+            Ok(handle)
+        })
+    }
+
+    /// Install an already-erased component and asynchronously await settlement.
+    #[track_caller]
+    pub fn component_dyn_async(
+        &self,
+        component: Arc<dyn Component>,
+        config: impl Into<Value>,
+    ) -> BoxFuture<'static, Result<FiberHandle, CordisError>> {
+        let installed_at = Location::caller();
+        let res = self.component_dyn_at(component, config.into(), installed_at);
+        Box::pin(async move {
+            let handle = res?;
+            let _ = handle.settled().await;
+            Ok(handle)
+        })
+    }
+
     /// Install an already-erased component. This is the entry point used by
     /// the dynamic loader for cdylib components.
+    #[track_caller]
     pub fn component_dyn(
         &self,
         component: Arc<dyn Component>,
         config: impl Into<Value>,
     ) -> Result<FiberHandle, CordisError> {
+        self.component_dyn_at(component, config.into(), Location::caller())
+    }
+
+    fn component_dyn_at(
+        &self,
+        component: Arc<dyn Component>,
+        config: Value,
+        installed_at: &'static Location<'static>,
+    ) -> Result<FiberHandle, CordisError> {
         let parent = self.active_fiber("install a component")?;
-        let config = config.into();
         let name = component.name().unwrap_or("anonymous").to_owned();
 
         // Get or create the runtime entry for this component identity.
@@ -410,6 +553,7 @@ impl Context {
             component,
             config,
             name,
+            installed_at,
         );
         *fiber.runtime.write().unwrap() = Some(runtime.clone());
         runtime.fibers.lock().unwrap().push(fiber.clone());
@@ -430,7 +574,7 @@ impl Context {
         // directly retires the parent's cascade entry instead of leaving a
         // spent entry behind for as long as the parent lives.
         fiber.lock_inner().disposal = Some(handle.clone());
-        attach_effect(&parent, handle);
+        attach_effect_ctx(self, &parent, handle);
 
         fiber.run_install_effect(&self.core);
         Ok(FiberHandle {
@@ -441,11 +585,22 @@ impl Context {
 
     /// Sugar for a closure component with declared dependencies:
     /// `ctx.inject(Inject::required(&["database"]), |ctx| { … })`.
+    #[track_caller]
     pub fn inject<F>(&self, deps: Inject, f: F) -> Result<FiberHandle, CordisError>
     where
         F: Fn(&Context) -> ComponentResult + Send + Sync + 'static,
     {
         self.component_dyn(Arc::new(InjectClosure { inject: deps, f }), Value::Null)
+    }
+
+    /// Install a lifecycle-managed [`Service`] onto the current fiber.
+    #[track_caller]
+    pub fn register_service<S: Service>(
+        &self,
+        service: Arc<S>,
+        config: impl Into<Value>,
+    ) -> Result<FiberHandle, CordisError> {
+        self.component_dyn(Arc::new(ServiceComponent::new(service)), config.into())
     }
 
     /// Replace every fiber installed from `old` with `new`, in place
@@ -462,9 +617,10 @@ impl Context {
         old: Arc<dyn Component>,
         new: Arc<dyn Component>,
     ) -> Result<Vec<FiberHandle>, CordisError> {
+        let key = component_key(&old);
         let fibers = {
             let registry = self.core.registry.lock().unwrap();
-            registry.fibers_of(component_key(&old))
+            registry.fibers_of(&key)
         }
         .ok_or_else(|| {
             CordisError::ComponentError(ComponentError(
@@ -475,6 +631,39 @@ impl Context {
         let mut first_error = None;
         for fiber in fibers {
             if let Err(err) = fiber.replace_component(&self.core, new.clone()) {
+                first_error.get_or_insert(err);
+            }
+            handles.push(FiberHandle {
+                fiber: Arc::downgrade(&fiber),
+                id: fiber.id,
+            });
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(handles),
+        }
+    }
+
+    /// Non-blocking async counterpart of [`Context::replace_component`].
+    pub async fn replace_component_async(
+        &self,
+        old: Arc<dyn Component>,
+        new: Arc<dyn Component>,
+    ) -> Result<Vec<FiberHandle>, CordisError> {
+        let key = component_key(&old);
+        let fibers = {
+            let registry = self.core.registry.lock().unwrap();
+            registry.fibers_of(&key)
+        }
+        .ok_or_else(|| {
+            CordisError::ComponentError(ComponentError(
+                "replace_component: component is not installed".into(),
+            ))
+        })?;
+        let mut handles = Vec::new();
+        let mut first_error = None;
+        for fiber in fibers {
+            if let Err(err) = fiber.replace_component_async(&self.core, new.clone()).await {
                 first_error.get_or_insert(err);
             }
             handles.push(FiberHandle {
@@ -553,7 +742,7 @@ impl Context {
         value: impl Into<Value>,
     ) -> Result<(), CordisError> {
         let fiber = self.active_fiber("set an intercept")?;
-        crate::reflect::set_intercept(&self.core, &fiber, name.into(), value.into())
+        crate::reflect::set_intercept(&self.core, self, &fiber, name.into(), value.into())
     }
 
     /// Set a strongly-typed intercept metadata layer for an
@@ -563,7 +752,7 @@ impl Context {
         value: S::Intercept,
     ) -> Result<(), CordisError> {
         let fiber = self.active_fiber("set a typed intercept")?;
-        crate::reflect::set_service_intercept::<S>(&self.core, &fiber, value)
+        crate::reflect::set_service_intercept::<S>(&self.core, self, &fiber, value)
     }
 
     /// Resolve merged intercept metadata for an [`InterceptableService`]
@@ -601,6 +790,48 @@ impl Context {
     #[must_use]
     pub fn service<S: ServiceSpec>(&self) -> Option<Arc<S::Value>> {
         self.get::<S::Value>(S::NAME)
+    }
+
+    /// Resolve a strongly-typed service paired with this calling [`Context`]
+    /// for caller-scoped effect attribution.
+    #[must_use]
+    pub fn service_ref<S: ServiceSpec>(&self) -> Option<ServiceRef<S::Value>> {
+        let svc = self.service::<S>()?;
+        Some(ServiceRef::new(svc, self.clone()))
+    }
+
+    /// Resolve a [`Service`] only if its [`Service::check`] predicate accepts
+    /// this calling context.
+    #[must_use]
+    pub fn service_checked<S: Service>(&self) -> Option<ServiceRef<S>> {
+        let svc = self.service::<S>()?;
+        svc.check(self).then(|| ServiceRef::new(svc, self.clone()))
+    }
+
+    /// Provide a dynamic async RPC service under `name` whose methods receive
+    /// the calling component's [`Context`] for caller-scoped effect attribution.
+    pub fn provide_rpc(
+        &self,
+        name: impl Into<String>,
+        handler: AsyncRpcHandler,
+    ) -> Result<(), CordisError> {
+        let name = name.into();
+        let rpc = Arc::new(RpcService::new(name.as_str(), handler));
+        self.provide(name, rpc)
+    }
+
+    /// Invoke a method on a dynamic async RPC service registered via
+    /// [`Context::provide_rpc`], passing this context as the `caller`.
+    pub async fn call_rpc(
+        &self,
+        service: &str,
+        method: impl Into<String>,
+        args: Value,
+    ) -> Result<Value, ComponentError> {
+        let rpc = self
+            .get::<RpcService>(service)
+            .ok_or_else(|| ComponentError::new(format!("rpc service `{service}` not available")))?;
+        rpc.call(self.clone(), method, args).await
     }
 
     /// Whether a service is currently resolvable from this context.
@@ -661,7 +892,7 @@ impl Context {
         let fiber = self.active_fiber("register a listener")?;
         events::on(
             &self.core,
-            events::ListenerOwner::new(fiber, self.isolate.clone()),
+            events::ListenerOwner::from_ctx(fiber, self),
             name.into(),
             events::wrap_json_listener(listener),
             false,
@@ -680,7 +911,7 @@ impl Context {
         let fiber = self.active_fiber("register a listener")?;
         events::on(
             &self.core,
-            events::ListenerOwner::new(fiber, self.isolate.clone()),
+            events::ListenerOwner::from_ctx(fiber, self),
             name.into(),
             events::wrap_json_listener(listener),
             true,
@@ -695,9 +926,140 @@ impl Context {
         let fiber = self.active_fiber("register a listener")?;
         events::once(
             &self.core,
-            events::ListenerOwner::new(fiber, self.isolate.clone()),
+            events::ListenerOwner::from_ctx(fiber, self),
             name.into(),
             events::wrap_json_listener(listener),
+        )
+    }
+
+    /// Register an asynchronous listener participating in [`Context::serial`]
+    /// and [`Context::parallel`].
+    pub fn on_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        listener: F,
+    ) -> Result<ListenerHandle, CordisError>
+    where
+        F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        events::on_async(
+            &self.core,
+            events::ListenerOwner::from_ctx(fiber, self),
+            name.into(),
+            events::wrap_async_json_listener(listener),
+            false,
+        )
+    }
+
+    /// Register an asynchronous listener before previously registered ones.
+    pub fn on_async_prepend<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        listener: F,
+    ) -> Result<ListenerHandle, CordisError>
+    where
+        F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        events::on_async(
+            &self.core,
+            events::ListenerOwner::from_ctx(fiber, self),
+            name.into(),
+            events::wrap_async_json_listener(listener),
+            true,
+        )
+    }
+
+    /// Register a one-shot asynchronous listener.
+    pub fn once_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        listener: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        events::once_async(
+            &self.core,
+            events::ListenerOwner::from_ctx(fiber, self),
+            name.into(),
+            events::wrap_async_json_listener(listener),
+        )
+    }
+
+    /// Register a dual-mode listener with both synchronous (`emit`/`bail`) and
+    /// non-blocking asynchronous (`serial`/`parallel`) entry points. Used by
+    /// out-of-process bridges (`yacordis-ipc`) to serve both sync and async
+    /// callers without blocking async executors.
+    pub fn on_dual<FS, FA, Fut>(
+        &self,
+        name: impl Into<String>,
+        sync_listener: FS,
+        async_listener: FA,
+    ) -> Result<ListenerHandle, CordisError>
+    where
+        FS: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+        FA: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        events::on_dual(
+            &self.core,
+            events::ListenerOwner::from_ctx(fiber, self),
+            name.into(),
+            events::wrap_json_listener(sync_listener),
+            events::wrap_async_json_listener(async_listener),
+            false,
+        )
+    }
+
+    /// Prepend counterpart of [`Context::on_dual`].
+    pub fn on_dual_prepend<FS, FA, Fut>(
+        &self,
+        name: impl Into<String>,
+        sync_listener: FS,
+        async_listener: FA,
+    ) -> Result<ListenerHandle, CordisError>
+    where
+        FS: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+        FA: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        events::on_dual(
+            &self.core,
+            events::ListenerOwner::from_ctx(fiber, self),
+            name.into(),
+            events::wrap_json_listener(sync_listener),
+            events::wrap_async_json_listener(async_listener),
+            true,
+        )
+    }
+
+    /// One-shot counterpart of [`Context::on_dual`].
+    pub fn once_dual<FS, FA, Fut>(
+        &self,
+        name: impl Into<String>,
+        sync_listener: FS,
+        async_listener: FA,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        FS: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+        FA: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        events::once_dual(
+            &self.core,
+            events::ListenerOwner::from_ctx(fiber, self),
+            name.into(),
+            events::wrap_json_listener(sync_listener),
+            events::wrap_async_json_listener(async_listener),
         )
     }
 
@@ -726,9 +1088,22 @@ impl Context {
     }
 
     /// Dispatch an event and return the first non-`None` listener result,
-    /// short-circuiting (v4 `bail`/`serial` in a synchronous world).
+    /// short-circuiting synchronously (v4 `bail`).
     pub fn bail(&self, name: &str, args: &Value) -> Option<Value> {
         events::bail(&self.core, self, name, args)
+    }
+
+    /// Asynchronously dispatch an event sequentially to all listeners (sync
+    /// and async) in registration order, short-circuiting on the first `Some`
+    /// result (Cordis v4 `serial`).
+    pub async fn serial(&self, name: &str, args: &Value) -> Option<Value> {
+        events::serial(&self.core, self, name, args.clone()).await
+    }
+
+    /// Asynchronously dispatch an event concurrently to all listeners (sync
+    /// and async) and wait for every listener to settle (Cordis v4 `parallel`).
+    pub async fn parallel(&self, name: &str, args: &Value) {
+        events::parallel(&self.core, self, name, args.clone()).await;
     }
 
     /// Register a middleware participating in [`Context::waterfall`].
@@ -740,7 +1115,7 @@ impl Context {
             + 'static,
     {
         let fiber = self.active_fiber("register a middleware")?;
-        events::middleware(&self.core, &fiber, name.into(), Arc::new(mw), false)
+        events::middleware(&self.core, self, &fiber, name.into(), Arc::new(mw), false)
     }
 
     /// Register a middleware that runs before previously registered
@@ -758,7 +1133,105 @@ impl Context {
             + 'static,
     {
         let fiber = self.active_fiber("register a middleware")?;
-        events::middleware(&self.core, &fiber, name.into(), Arc::new(mw), true)
+        events::middleware(&self.core, self, &fiber, name.into(), Arc::new(mw), true)
+    }
+
+    /// Register an asynchronous middleware participating in
+    /// [`Context::waterfall_async`].
+    pub fn middleware_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        mw: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(Context, Value, events::AsyncNext<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, CordisError>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a middleware")?;
+        events::middleware_async(
+            &self.core,
+            self,
+            &fiber,
+            name.into(),
+            Arc::new(move |c, v, n| Box::pin(mw(c, v, n))),
+            false,
+        )
+    }
+
+    /// Register an asynchronous middleware before previously registered ones.
+    pub fn middleware_async_prepend<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        mw: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(Context, Value, events::AsyncNext<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, CordisError>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a middleware")?;
+        events::middleware_async(
+            &self.core,
+            self,
+            &fiber,
+            name.into(),
+            Arc::new(move |c, v, n| Box::pin(mw(c, v, n))),
+            true,
+        )
+    }
+
+    /// Register a dual sync+async middleware participating in both
+    /// [`Context::waterfall`] and [`Context::waterfall_async`].
+    pub fn middleware_dual<FS, FA, Fut>(
+        &self,
+        name: impl Into<String>,
+        sync_mw: FS,
+        async_mw: FA,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        FS: Fn(&Context, Value, events::Next<'_, Value>) -> Result<Value, CordisError>
+            + Send
+            + Sync
+            + 'static,
+        FA: Fn(Context, Value, events::AsyncNext<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, CordisError>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a middleware")?;
+        events::middleware_dual(
+            &self.core,
+            self,
+            &fiber,
+            name.into(),
+            Arc::new(sync_mw),
+            Arc::new(move |c, v, n| Box::pin(async_mw(c, v, n))),
+            false,
+        )
+    }
+
+    /// Register a dual sync+async middleware before previously registered ones.
+    pub fn middleware_dual_prepend<FS, FA, Fut>(
+        &self,
+        name: impl Into<String>,
+        sync_mw: FS,
+        async_mw: FA,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        FS: Fn(&Context, Value, events::Next<'_, Value>) -> Result<Value, CordisError>
+            + Send
+            + Sync
+            + 'static,
+        FA: Fn(Context, Value, events::AsyncNext<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, CordisError>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a middleware")?;
+        events::middleware_dual(
+            &self.core,
+            self,
+            &fiber,
+            name.into(),
+            Arc::new(sync_mw),
+            Arc::new(move |c, v, n| Box::pin(async_mw(c, v, n))),
+            true,
+        )
     }
 
     /// Run the middleware chain registered under `name`, ending at
@@ -771,6 +1244,17 @@ impl Context {
         fallback: impl FnOnce(Value) -> Value,
     ) -> Result<Value, CordisError> {
         events::waterfall(&self.core, self, name, init, fallback)
+    }
+
+    /// Asynchronously run the middleware chain registered under `name`,
+    /// awaiting both sync and async middlewares in registration order.
+    pub async fn waterfall_async(
+        &self,
+        name: &str,
+        init: Value,
+        fallback: impl FnOnce(Value) -> Value + Send + 'static,
+    ) -> Result<Value, CordisError> {
+        events::waterfall_async(&self.core, self, name, init, fallback).await
     }
 
     /// Convenience for events carrying a single serializable argument.
@@ -826,16 +1310,17 @@ impl Context {
         crate::diagnose::dependency_cycles(&self.core)
     }
 
-    /// Block until every lifecycle operation in the runtime has finished
-    /// (the synchronous counterpart of cordis v4's async `inertia`).
-    ///
-    /// Install/dispose drive their own cascades synchronously on the
-    /// calling thread when uncontended; under concurrent lifecycle
-    /// activity, some cascaded transitions may complete shortly after the
-    /// triggering call returns. Hosts that need a globally stable view
-    /// (assertions, snapshots, shutdown) call this first.
+    /// Block until every lifecycle operation (sync and async) in the runtime
+    /// has finished. Skipped on executor threads or inside lifecycle callbacks;
+    /// async callers should prefer [`Context::quiesce_async`].
     pub fn quiesce(&self) {
         self.core.quiesce();
+    }
+
+    /// Non-blocking async counterpart of [`Context::quiesce`]: awaits until
+    /// every sync and async lifecycle operation in this runtime has settled.
+    pub async fn quiesce_async(&self) {
+        self.core.quiesce_async().await;
     }
 
     /// Dispose every installed component fiber in reverse installation
@@ -863,14 +1348,66 @@ impl Default for Context {
 }
 
 impl Core {
-    /// Wait until every scheduled lifecycle op in the runtime has
-    /// finished executing.
-    pub(crate) fn quiesce(self: &Arc<Self>) {
+    /// Wait only for synchronous lifecycle ops in this runtime.
+    pub(crate) fn quiesce_sync_only(self: &Arc<Self>) {
+        if self.is_executor_thread() {
+            return;
+        }
         if self.pending_ops.wait(crate::fiber::QUIESCE_TIMEOUT) {
             return;
         }
-        // Timed out: a stuck op almost always means a body or disposer is
-        // blocking, so dump the state of every fiber to point at it.
+        self.report_quiesce_timeout();
+    }
+
+    /// Wait until every scheduled lifecycle op (sync and async) in the
+    /// runtime has finished executing.
+    pub(crate) fn quiesce(self: &Arc<Self>) {
+        if self.is_executor_thread() {
+            return;
+        }
+        let started = Instant::now();
+        loop {
+            if self.pending_ops.load() <= 0 && self.async_pending_ops.load() <= 0 {
+                return;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= crate::fiber::QUIESCE_TIMEOUT {
+                break;
+            }
+            let remaining = crate::fiber::QUIESCE_TIMEOUT.saturating_sub(elapsed);
+            if self.pending_ops.load() > 0 && !self.pending_ops.wait(remaining) {
+                break;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= crate::fiber::QUIESCE_TIMEOUT {
+                if self.pending_ops.load() <= 0 && self.async_pending_ops.load() <= 0 {
+                    return;
+                }
+                break;
+            }
+            let remaining = crate::fiber::QUIESCE_TIMEOUT.saturating_sub(elapsed);
+            if self.async_pending_ops.load() > 0 && !self.async_pending_ops.wait(remaining) {
+                break;
+            }
+        }
+        self.report_quiesce_timeout();
+    }
+
+    pub(crate) async fn quiesce_async(self: &Arc<Self>) {
+        loop {
+            if self.pending_ops.load() <= 0 && self.async_pending_ops.load() <= 0 {
+                return;
+            }
+            if self.pending_ops.load() > 0 {
+                self.pending_ops.wait_async().await;
+            }
+            if self.async_pending_ops.load() > 0 {
+                self.async_pending_ops.wait_async().await;
+            }
+        }
+    }
+
+    fn report_quiesce_timeout(self: &Arc<Self>) {
         let report = {
             let registry = self.registry.lock().unwrap();
             registry
@@ -892,9 +1429,10 @@ impl Core {
             self,
             &self.root,
             format!(
-                "quiesce gave up after {:?} with pending_ops={}; fibers=[{report}]",
+                "quiesce gave up after {:?} with pending_ops={}+{}; fibers=[{report}]",
                 crate::fiber::QUIESCE_TIMEOUT,
-                self.pending_ops.load()
+                self.pending_ops.load(),
+                self.async_pending_ops.load(),
             ),
         );
     }
@@ -965,6 +1503,21 @@ impl FiberHandle {
     /// The component name, or `None` when the fiber is gone.
     pub fn name(&self) -> Option<String> {
         self.upgrade().map(|f| f.name.clone())
+    }
+
+    /// Source location where this fiber was installed, captured via
+    /// `#[track_caller]`.
+    #[must_use]
+    pub fn installed_at(&self) -> Option<&'static Location<'static>> {
+        self.upgrade().map(|f| f.installed_at)
+    }
+
+    /// Logical component installation stack from this fiber up to the root.
+    #[must_use]
+    pub fn component_stack(&self) -> Vec<ComponentFrame> {
+        self.upgrade()
+            .map(|f| f.component_stack())
+            .unwrap_or_default()
     }
 
     /// Current lifecycle state; [`FiberState::Disposed`] once gone.
@@ -1078,6 +1631,69 @@ impl FiberHandle {
         fiber.update_config(config.into())
     }
 
+    /// Non-blocking async counterpart of [`FiberHandle::settle`]: awaits until
+    /// all in-flight validation, loading, updating, or unloading finishes.
+    pub fn settled(&self) -> BoxFuture<'static, FiberSnapshot> {
+        match self.upgrade() {
+            Some(fiber) => fiber.settled(),
+            None => Box::pin(async { FiberSnapshot::disposed() }),
+        }
+    }
+
+    /// Non-blocking async counterpart of [`FiberHandle::wait_for`].
+    pub fn wait_for_async(&self, state: FiberState) -> BoxFuture<'static, bool> {
+        match self.upgrade() {
+            Some(fiber) => fiber.wait_for_async(state),
+            None => Box::pin(async move { state == FiberState::Disposed }),
+        }
+    }
+
+    /// Non-blocking async counterpart of [`FiberHandle::update`].
+    pub fn update_async(
+        &self,
+        config: impl Into<Value>,
+    ) -> BoxFuture<'static, Result<(), CordisError>> {
+        let config = config.into();
+        match self.require("update a fiber") {
+            Ok(fiber) => fiber.update_config_async(config),
+            Err(err) => Box::pin(async move { Err(err) }),
+        }
+    }
+
+    /// Non-blocking async counterpart of [`FiberHandle::set_inject`].
+    pub fn set_inject_async(&self, inject: Inject) -> BoxFuture<'static, Result<(), CordisError>> {
+        match self.require("set inject on a fiber") {
+            Ok(fiber) => {
+                let core = fiber.ctx().core;
+                fiber.set_inject_async(&core, inject)
+            }
+            Err(err) => Box::pin(async move { Err(err) }),
+        }
+    }
+
+    /// Non-blocking async counterpart of [`FiberHandle::restart`].
+    pub fn restart_async(&self) -> BoxFuture<'static, Result<(), CordisError>> {
+        match self.require("restart a fiber") {
+            Ok(fiber) => {
+                let core = fiber.ctx().core;
+                fiber.restart_async(&core)
+            }
+            Err(err) => Box::pin(async move { Err(err) }),
+        }
+    }
+
+    /// Non-blocking async counterpart of [`FiberHandle::dispose`]: cancels
+    /// any in-flight async work/load and awaits full teardown.
+    pub fn dispose_async(&self) -> BoxFuture<'static, bool> {
+        match self.upgrade() {
+            Some(fiber) => {
+                let core = fiber.ctx().core;
+                fiber.dispose_async(&core)
+            }
+            None => Box::pin(async { false }),
+        }
+    }
+
     /// Replace this fiber's declared dependencies (v4 `fiber.setInject`).
     ///
     /// An active execution whose required bindings are all still valid is
@@ -1089,8 +1705,8 @@ impl FiberHandle {
         let fiber = self.require("set inject on a fiber")?;
         let core = fiber.ctx().core;
         let result = fiber.set_inject(&core, inject);
-        if !crate::fiber::executing_op_on_this_thread() {
-            core.quiesce();
+        if !crate::fiber::executing_op_on_this_thread() && !core.is_executor_thread() {
+            core.quiesce_sync_only();
         }
         result
     }
@@ -1098,9 +1714,10 @@ impl FiberHandle {
     /// Stop and start the fiber with the current config.
     pub fn restart(&self) -> Result<(), CordisError> {
         let fiber = self.require("restart a fiber")?;
-        let result = fiber.restart(&fiber.ctx().core);
-        if !crate::fiber::executing_op_on_this_thread() {
-            fiber.ctx().core.quiesce();
+        let core = fiber.ctx().core;
+        let result = fiber.restart(&core);
+        if !crate::fiber::executing_op_on_this_thread() && !core.is_executor_thread() {
+            core.quiesce_sync_only();
         }
         result
     }
@@ -1109,20 +1726,19 @@ impl FiberHandle {
     /// dependent fibers deactivate. Returns false if already disposed.
     ///
     /// The synchronous contract: when this returns (with `true`), this
-    /// fiber and every fiber the cascade touched have no lifecycle work
-    /// in flight — dependents are already deactivated.
+    /// fiber and every fiber the cascade touched have no synchronous
+    /// lifecycle work in flight. Use [`FiberHandle::dispose_async`] to await
+    /// asynchronous teardown without blocking.
     pub fn dispose(&self) -> bool {
         match self.upgrade() {
             Some(fiber) => {
-                let disposed = fiber.dispose(&fiber.ctx().core);
-                // Skipped when called from inside a cascading disposer:
-                // waiting for the outer op there would self-deadlock.
-                if !crate::fiber::executing_op_on_this_thread() {
-                    fiber.ctx().core.quiesce();
+                let core = fiber.ctx().core;
+                let disposed = fiber.dispose(&core);
+                if !crate::fiber::executing_op_on_this_thread() && !core.is_executor_thread() {
+                    core.quiesce_sync_only();
                 }
                 disposed
             }
-            // Fully torn down and deregistered: idempotent success.
             None => false,
         }
     }

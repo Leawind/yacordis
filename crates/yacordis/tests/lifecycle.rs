@@ -624,7 +624,11 @@ fn internal_events_report_lifecycle() {
     // internal/status carries the OLD state, not the new one (cordis v4 parity).
     let events = logged(&log);
     assert!(
-        events.contains(&"status:anonymous:pending->active".to_owned()),
+        events.contains(&"status:anonymous:pending->loading".to_owned()),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"status:anonymous:loading->active".to_owned()),
         "{events:?}"
     );
     assert_eq!(
@@ -633,7 +637,11 @@ fn internal_events_report_lifecycle() {
         "service announced on provide and on withdrawal: {events:?}"
     );
     assert!(
-        events.contains(&"status:anonymous:active->disposed".to_owned()),
+        events.contains(&"status:anonymous:active->unloading".to_owned()),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"status:anonymous:unloading->disposed".to_owned()),
         "{events:?}"
     );
     assert!(
@@ -641,7 +649,7 @@ fn internal_events_report_lifecycle() {
         "install announces internal/fiber: {events:?}"
     );
     assert!(
-        events.contains(&"fiber:anonymous:disposed".to_owned()),
+        events.contains(&"fiber:anonymous:unloading".to_owned()),
         "dispose announces internal/fiber: {events:?}"
     );
     assert!(

@@ -1,13 +1,15 @@
 //! Component registry: identity-keyed runtimes aggregating installed fibers
 //! (cordis `RegistryService`).
 
+use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::component::Component;
+use crate::component::{Component, ComponentIdentity};
 use crate::context::{Context, Core, FiberHandle};
 use crate::effect::{EffectHandle, attach_effect};
+use crate::error::format_component_stack;
 use crate::fiber::Fiber;
 
 /// Listener for errors that cannot be returned to the caller.
@@ -19,17 +21,25 @@ struct ErrorHook {
     listener: ErrorListener,
 }
 
-/// Identity of a component: the data address of its `Arc<dyn Component>`.
-///
-/// Two installs of the same `Arc` share one runtime (v4 keys by the
-/// resolved component function); re-wrapping the same value in a fresh `Arc`
-/// creates a distinct runtime, which is the meaningful notion of component
-/// identity for erased, dynamically loaded components.
-pub(crate) type ComponentKey = usize;
+/// Identity of a component in the registry.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ComponentKey {
+    /// Erased `Arc<dyn Component>` data pointer.
+    Ptr(usize),
+    /// Stateless typed component (`#[component]` unit struct).
+    Type(TypeId),
+    /// Explicit string key.
+    Key(Arc<str>),
+}
 
 pub(crate) fn component_key(component: &Arc<dyn Component>) -> ComponentKey {
-    // Drop the vtable, keep the data pointer: stable for the Arc's lifetime.
-    Arc::as_ptr(component) as *const () as usize
+    match component.identity() {
+        ComponentIdentity::Instance => {
+            ComponentKey::Ptr(Arc::as_ptr(component) as *const () as usize)
+        }
+        ComponentIdentity::Type(type_id) => ComponentKey::Type(type_id),
+        ComponentIdentity::Key(key) => ComponentKey::Key(Arc::from(key.as_ref())),
+    }
 }
 
 pub(crate) struct Runtime {
@@ -53,7 +63,7 @@ pub(crate) struct Registry {
 impl Registry {
     pub fn entry(&mut self, key: ComponentKey, name: String) -> Arc<Runtime> {
         self.map
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| {
                 Arc::new(Runtime {
                     key,
@@ -146,9 +156,9 @@ impl Registry {
     }
 
     /// Snapshot of the fibers installed from one component identity.
-    pub fn fibers_of(&self, key: ComponentKey) -> Option<Vec<Arc<Fiber>>> {
+    pub fn fibers_of(&self, key: &ComponentKey) -> Option<Vec<Arc<Fiber>>> {
         self.map
-            .get(&key)
+            .get(key)
             .map(|runtime| runtime.fibers.lock().unwrap().clone())
     }
 
@@ -176,8 +186,8 @@ impl Registry {
         out
     }
 
-    fn remove(&mut self, key: ComponentKey) {
-        self.map.remove(&key);
+    fn remove(&mut self, key: &ComponentKey) {
+        self.map.remove(key);
     }
 }
 
@@ -201,7 +211,7 @@ pub(crate) fn remove_fiber(core: &Arc<Core>, fiber: &Arc<Fiber>) {
         // Re-check under the registry lock: a concurrent install may have
         // added a fiber to this runtime in the meantime.
         if runtime.fibers.lock().unwrap().is_empty() {
-            registry.remove(runtime.key);
+            registry.remove(&runtime.key);
         }
     }
 }
@@ -234,7 +244,7 @@ pub(crate) fn move_fiber(
                 // Re-check under the registry lock: a concurrent install
                 // may have added a fiber to this runtime in the meantime.
                 if old.fibers.lock().unwrap().is_empty() {
-                    registry.remove(old.key);
+                    registry.remove(&old.key);
                 }
             }
         }
@@ -290,7 +300,7 @@ pub(crate) fn on_error(
 /// listener failures. Listener failures are swallowed: reporting never
 /// recurses or interrupts cleanup.
 pub(crate) fn report_error(core: &Arc<Core>, fiber: &Arc<Fiber>, message: impl Into<String>) {
-    let message = message.into();
+    let mut message = message.into();
     let listeners: Vec<(Arc<AtomicBool>, ErrorListener)> = {
         let registry = core.registry.lock().unwrap();
         if registry.error_hooks.is_empty() {
@@ -302,6 +312,13 @@ pub(crate) fn report_error(core: &Arc<Core>, fiber: &Arc<Fiber>, message: impl I
             .map(|hook| (hook.live.clone(), hook.listener.clone()))
             .collect()
     };
+    let stack = fiber.component_stack();
+    if !stack.is_empty() && !message.contains(" (at ") {
+        let formatted = format_component_stack(&stack);
+        message.push_str(" (at ");
+        message.push_str(&formatted);
+        message.push(')');
+    }
     let ctx = fiber.ctx();
     let handle = FiberHandle {
         fiber: Arc::downgrade(fiber),

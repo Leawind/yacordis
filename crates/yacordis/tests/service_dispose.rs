@@ -355,7 +355,7 @@ fn provider_dispose_from_another_threads_consumer_cleanup_does_not_wait_on_its_g
         provider_done_tx.send(result).unwrap();
     });
     let deadline = std::time::Instant::now() + TIMEOUT;
-    while provider_snapshot.state() != FiberState::Disposed {
+    while provider_snapshot.state() != FiberState::Unloading || !provider_snapshot.is_disposed() {
         assert!(
             std::time::Instant::now() < deadline,
             "provider dispose did not reach the waiting phase"

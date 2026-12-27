@@ -4,8 +4,9 @@
 //! [Cordis](https://github.com/cordiverse/cordis) — the reference
 //! implementation of the programming paradigm described in
 //! [arXiv:2608.25512](https://arxiv.org/abs/2608.25512), *A Programming
-//! Paradigm for Spatiotemporal Composability* — as a synchronous,
-//! natively typed Rust library.
+//! Paradigm for Spatiotemporal Composability* — as a runtime-agnostic,
+//! natively typed Rust library supporting both zero-allocation synchronous
+//! components and native `Future`-based asynchronous components.
 //!
 //! Two orthogonal capabilities, one intermediary:
 //!
@@ -134,6 +135,7 @@
 
 #![deny(missing_docs)]
 
+mod async_rt;
 mod component;
 mod context;
 mod cow_map;
@@ -149,17 +151,24 @@ mod schema;
 mod service;
 mod work;
 
-pub use component::{Component, Inject, TypedAdapter, TypedComponent};
+pub use async_rt::{BoxFuture, MaybeAsync};
+pub use component::{
+    AsyncAdapter, AsyncComponent, Component, ComponentIdentity, Inject, TypedAdapter,
+    TypedAsyncAdapter, TypedAsyncComponent, TypedComponent,
+};
 pub use context::{Context, FiberHandle};
-pub use effect::{Disposer, EffectHandle, EffectOutcome};
-pub use error::{ComponentError, ComponentResult, CordisError};
-pub use events::{Cascade, Event, EventEmitter, NativeEvent, Next};
+pub use effect::{AsyncDisposer, Disposer, EffectHandle, EffectOutcome};
+pub use error::{ComponentError, ComponentFrame, ComponentResult, CordisError};
+pub use events::{AsyncNext, Cascade, Event, EventEmitter, NativeEvent, Next};
 pub use fiber::{FiberSnapshot, FiberState, FiberTransition};
-pub use schema::{Diagnostic, Schema, SchemaBuilder};
+pub use schema::{Diagnostic, Schema, SchemaBuilder, merge_config};
 pub use serde_json;
-pub use service::{InterceptableService, ServiceSpec};
+pub use service::{
+    AsyncRpcHandler, InterceptableService, RpcService, Service, ServiceComponent, ServiceRef,
+    ServiceSpec,
+};
 pub use work::{CancellationToken, WorkExecutor, WorkHandle, WorkOutcome};
-pub use yacordis_macros::component;
+pub use yacordis_macros::{component, service};
 
 /// Wait until every lifecycle operation in every runtime of this process
 /// has finished (the process-global counterpart of
@@ -182,6 +191,12 @@ pub fn quiesce() {
             crate::fiber::pending_ops()
         );
     }
+}
+
+/// Non-blocking async counterpart of [`quiesce`]: awaits until every sync and
+/// async lifecycle operation across all runtimes in this process has finished.
+pub async fn quiesce_async() {
+    crate::fiber::wait_until_quiescent_async().await;
 }
 
 /// Whether this thread is currently inside a lifecycle operation (an
@@ -235,17 +250,23 @@ pub mod test_support {
 
 /// Ergonomic imports for typical hosts and components.
 pub mod prelude {
-    pub use crate::component;
-    pub use crate::component::{Component, Inject, TypedAdapter, TypedComponent};
+    pub use crate::async_rt::{BoxFuture, MaybeAsync};
+    pub use crate::component::{
+        AsyncAdapter, AsyncComponent, Component, ComponentIdentity, Inject, TypedAdapter,
+        TypedAsyncAdapter, TypedAsyncComponent, TypedComponent,
+    };
     pub use crate::context::{Context, FiberHandle};
-    pub use crate::effect::{Disposer, EffectHandle, EffectOutcome};
-    pub use crate::error::{ComponentError, ComponentResult, CordisError};
-    pub use crate::events::{Cascade, Event, EventEmitter, NativeEvent, Next};
+    pub use crate::effect::{AsyncDisposer, Disposer, EffectHandle, EffectOutcome};
+    pub use crate::error::{ComponentError, ComponentFrame, ComponentResult, CordisError};
+    pub use crate::events::{AsyncNext, Cascade, Event, EventEmitter, NativeEvent, Next};
     pub use crate::executing_lifecycle_op;
     pub use crate::fiber::{FiberSnapshot, FiberState, FiberTransition};
-    pub use crate::quiesce;
-    pub use crate::schema::{Diagnostic, Schema, SchemaBuilder};
+    pub use crate::schema::{Diagnostic, Schema, SchemaBuilder, merge_config};
     pub use crate::serde_json;
-    pub use crate::service::{InterceptableService, ServiceSpec};
+    pub use crate::service::{
+        AsyncRpcHandler, InterceptableService, RpcService, Service, ServiceComponent, ServiceRef,
+        ServiceSpec,
+    };
     pub use crate::work::{CancellationToken, WorkExecutor, WorkHandle, WorkOutcome};
+    pub use crate::{component, quiesce, quiesce_async, service};
 }

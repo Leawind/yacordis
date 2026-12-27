@@ -465,3 +465,63 @@ fn zero_period_interval_cancels_and_shuts_down_without_livelock() {
         "zero-period interval livelocked the timer wheel"
     );
 }
+
+#[test]
+fn sleep_async_completes_and_cancels_on_fiber_unload() {
+    use std::future::Future;
+    use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+    struct ParkWaker(std::thread::Thread);
+    impl Wake for ParkWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = Waker::from(Arc::new(ParkWaker(std::thread::current())));
+        let mut cx = TaskContext::from_waker(&waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    let (ctx, timer_fiber) = install_timer();
+
+    // 1. Normal completion returns true.
+    assert!(block_on(ctx.sleep_async(Duration::from_millis(20))));
+
+    // 2. Disposing the owning fiber wakes sleep_async immediately with false.
+    let (tx, rx) = mpsc::channel::<bool>();
+    let sleeper = ctx
+        .component(
+            move |c: &Context, _: &Value| -> ComponentResult {
+                let c2 = c.clone();
+                let tx = tx.clone();
+                c.spawn("sleep-async", async move {
+                    let elapsed = c2.sleep_async(Duration::from_secs(30)).await;
+                    let _ = tx.send(elapsed);
+                })?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install sleeper");
+
+    std::thread::sleep(Duration::from_millis(20));
+    let started = Instant::now();
+    block_on(sleeper.dispose_async());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Either cancelled via wake (`false`) or dropped before sending.
+    if let Ok(elapsed) = rx.try_recv() {
+        assert!(!elapsed);
+    }
+
+    timer_fiber.dispose();
+}

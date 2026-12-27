@@ -143,7 +143,7 @@ fn settle_waits_for_unload_recheck_and_reports_remaining_missing_dependency() {
             let summary = &args[0];
             if summary["id"].as_u64() == Some(id)
                 && summary["state"].as_str() == Some("pending")
-                && args[1].as_str() == Some("active")
+                && args[1].as_str() == Some("unloading")
             {
                 seen.lock().unwrap().push(handle.snapshot());
                 let _ = entered_tx.send(());
@@ -221,7 +221,7 @@ fn settle_waits_through_a_queued_reload_after_the_unload_recheck() {
             let summary = &args[0];
             if summary["id"].as_u64() == Some(id)
                 && summary["state"].as_str() == Some("pending")
-                && args[1].as_str() == Some("active")
+                && args[1].as_str() == Some("unloading")
             {
                 let snap = handle.snapshot();
                 assert_eq!(snap.state, FiberState::Pending);
@@ -435,12 +435,12 @@ fn settle_waits_for_dispose_teardown_and_times_out() {
     started_rx.recv_timeout(TIMEOUT).expect("teardown started");
 
     // Disposal is visible immediately, while teardown is still in flight.
-    assert_eq!(handle.state(), FiberState::Disposed);
+    assert_eq!(handle.state(), FiberState::Unloading);
     assert!(handle.is_disposed());
     assert!(!handle.is_live());
     assert!(!handle.is_ready());
     let snap = handle.snapshot();
-    assert_eq!(snap.state, FiberState::Disposed);
+    assert_eq!(snap.state, FiberState::Unloading);
     assert_eq!(snap.transition, Some(FiberTransition::Unloading));
     assert!(!snap.is_settled());
 
@@ -501,7 +501,7 @@ fn settle_waits_for_blocking_load_and_reports_loading() {
     started_rx.recv_timeout(TIMEOUT).expect("load started");
 
     let snap = handle.snapshot();
-    assert_eq!(snap.state, FiberState::Pending);
+    assert_eq!(snap.state, FiberState::Loading);
     assert_eq!(snap.transition, Some(FiberTransition::Loading));
     assert!(!snap.is_settled());
     assert!(handle.is_live(), "loading fiber accepts registrations");
@@ -612,7 +612,7 @@ fn dispose_requested_during_load_cleans_up_the_current_round() {
         })
     };
     wait_until(|| handle.is_disposed());
-    assert_eq!(handle.state(), FiberState::Pending);
+    assert_eq!(handle.state(), FiberState::Loading);
     let snap = handle.snapshot();
     assert_eq!(snap.transition, Some(FiberTransition::Loading));
     assert!(!snap.is_settled());
@@ -757,8 +757,8 @@ fn disposal_request_wins_over_a_gated_update() {
     wait_until(|| handle.is_disposed());
     assert_eq!(
         handle.state(),
-        FiberState::Active,
-        "the external four-state value is kept while the update still runs"
+        FiberState::Updating,
+        "an updating active fiber reports Updating while its update chain runs"
     );
     let snap = handle.snapshot();
     assert_eq!(snap.transition, Some(FiberTransition::Updating));
@@ -877,7 +877,7 @@ fn snapshot_reports_updating_while_update_middleware_blocks() {
     entered_rx.recv_timeout(TIMEOUT).expect("update entered");
 
     let snap = handle.snapshot();
-    assert_eq!(snap.state, FiberState::Active);
+    assert_eq!(snap.state, FiberState::Updating);
     assert_eq!(snap.transition, Some(FiberTransition::Updating));
     assert!(!snap.is_settled());
     assert!(handle.is_live());
@@ -1083,7 +1083,7 @@ fn completion_callback_settle_and_dispose_during_keep_alive_unload() {
         elapsed < FAST,
         "settle in this fiber's completion callback waited for its own drain: {elapsed:?}"
     );
-    assert_eq!(snap.state, FiberState::Active);
+    assert_eq!(snap.state, FiberState::Unloading);
     assert_eq!(snap.transition, Some(FiberTransition::Unloading));
     assert!(!snap.is_settled());
     assert!(!live);
@@ -1148,7 +1148,7 @@ fn fiber_update_middleware_is_live_ready_and_observes_updating() {
         .expect("local update middleware entered");
 
     let snap = handle.snapshot();
-    assert_eq!(snap.state, FiberState::Active);
+    assert_eq!(snap.state, FiberState::Updating);
     assert_eq!(snap.transition, Some(FiberTransition::Updating));
     assert!(!snap.is_settled());
     assert!(handle.is_live());
@@ -1163,7 +1163,7 @@ fn fiber_update_middleware_is_live_ready_and_observes_updating() {
         live && ready,
         "the active update middleware is live and ready"
     );
-    assert_eq!(observed_snap.state, FiberState::Active);
+    assert_eq!(observed_snap.state, FiberState::Updating);
     assert_eq!(observed_snap.transition, Some(FiberTransition::Updating));
     assert_eq!(resolved, json!({ "n": 1 }));
     assert_eq!(
@@ -1224,8 +1224,17 @@ fn failed_update_is_not_written_back_over_a_newer_update_from_status() {
                 .get(0)
                 .and_then(|summary| summary.get("id"))
                 .and_then(Value::as_u64);
-            let from_active = args.get(1).and_then(Value::as_str) == Some("active");
-            if status_id == Some(id) && from_active && !triggered.swap(true, Ordering::SeqCst) {
+            let to_pending = args
+                .get(0)
+                .and_then(|summary| summary.get("state"))
+                .and_then(Value::as_str)
+                == Some("pending");
+            let from_unloading = args.get(1).and_then(Value::as_str) == Some("unloading");
+            if status_id == Some(id)
+                && to_pending
+                && from_unloading
+                && !triggered.swap(true, Ordering::SeqCst)
+            {
                 fail.store(false, Ordering::SeqCst);
                 let handle = handle_slot.lock().unwrap().clone();
                 if let Some(handle) = handle {

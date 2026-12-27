@@ -65,6 +65,25 @@ impl std::error::Error for CordisError {
     }
 }
 
+/// One frame in a component's installation stack, captured via
+/// `#[track_caller]` when each fiber was installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentFrame {
+    /// Fiber id.
+    pub fiber_id: u64,
+    /// Component name.
+    pub name: String,
+    /// Source location where this fiber was installed (`file:line:col` or
+    /// external FFI/IPC location metadata).
+    pub location: String,
+}
+
+impl fmt::Display for ComponentFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{}#{}> ({})", self.name, self.fiber_id, self.location)
+    }
+}
+
 /// Errors thrown out of component code (`apply`, effect setup, …).
 ///
 /// Cordis never lets a component panic take down the host: panics crossing
@@ -78,6 +97,32 @@ impl ComponentError {
     pub fn new(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self(e.into())
     }
+
+    /// Underlying boxed error source.
+    #[must_use]
+    pub fn source(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        &*self.0
+    }
+
+    /// Attach a formatted component installation stack to this error message.
+    #[must_use]
+    pub fn with_stack(self, stack: &[ComponentFrame]) -> Self {
+        if stack.is_empty() {
+            return self;
+        }
+        let formatted = format_component_stack(stack);
+        Self(format!("{} (at {formatted})", self.0).into())
+    }
+}
+
+/// Format a component installation stack from innermost fiber to outermost.
+#[must_use]
+pub(crate) fn format_component_stack(stack: &[ComponentFrame]) -> String {
+    stack
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" <- ")
 }
 
 impl fmt::Display for ComponentError {

@@ -9,16 +9,21 @@
 use std::any::{Any, TypeId};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::future::Future;
 use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Context as TaskContext, Poll};
 
 use serde_json::{Value, json};
 
+use crate::async_rt::{BoxFuture, JoinAll, MaybeAsync};
 use crate::context::{Context, Core, IsolateLabel, IsolateMap};
 use crate::cow_map::CowMap;
-use crate::effect::{EffectHandle, attach_effect};
+use crate::effect::{EffectHandle, attach_effect, attach_effect_ctx};
 use crate::error::CordisError;
 use crate::fiber::Fiber;
 
@@ -161,17 +166,17 @@ impl<'a> EventPayload<'a> {
 }
 
 /// Return value from a listener invocation, preserving typed and native values
-/// across in-process `bail_*` calls without a JSON round-trip.
+/// across in-process `bail_*` / `serial_*` calls without a JSON round-trip.
 pub(crate) enum EventReturn {
     Json(Value),
     Typed {
-        value: Box<dyn Any>,
+        value: Box<dyn Any + Send>,
         to_json: Option<fn(&dyn Any) -> Value>,
     },
 }
 
 impl EventReturn {
-    fn from_typed<T: serde::Serialize + 'static>(value: T) -> Self {
+    fn from_typed<T: serde::Serialize + Send + 'static>(value: T) -> Self {
         fn serialize<T: serde::Serialize + 'static>(any: &dyn Any) -> Value {
             any.downcast_ref::<T>()
                 .and_then(|v| serde_json::to_value(v).ok())
@@ -183,7 +188,7 @@ impl EventReturn {
         }
     }
 
-    fn from_native<T: 'static>(value: T) -> Self {
+    fn from_native<T: Send + 'static>(value: T) -> Self {
         Self::Typed {
             value: Box::new(value),
             to_json: None,
@@ -218,8 +223,129 @@ impl EventReturn {
     }
 }
 
+/// Owned, `Send + Sync` event payload used for asynchronous `serial` / `parallel`
+/// dispatch across `.await` points and threads.
+pub(crate) enum OwnedEventPayload {
+    Json(Value),
+    Typed {
+        value: Arc<dyn Any + Send + Sync>,
+        to_json: fn(&dyn Any) -> Result<Value, serde_json::Error>,
+        json: OnceLock<Option<Value>>,
+    },
+    Native(Arc<dyn Any + Send + Sync>),
+}
+
+impl OwnedEventPayload {
+    pub(crate) fn from_json(value: Value) -> Arc<Self> {
+        Arc::new(Self::Json(value))
+    }
+
+    pub(crate) fn from_typed<T: serde::Serialize + Send + Sync + 'static>(value: T) -> Arc<Self> {
+        fn serialize<T: serde::Serialize + 'static>(
+            any: &dyn Any,
+        ) -> Result<Value, serde_json::Error> {
+            match any.downcast_ref::<T>() {
+                Some(typed) => serde_json::to_value(typed),
+                None => Ok(Value::Null),
+            }
+        }
+        Arc::new(Self::Typed {
+            value: Arc::new(value),
+            to_json: serialize::<T>,
+            json: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn from_native<T: Send + Sync + 'static>(value: T) -> Arc<Self> {
+        Arc::new(Self::Native(Arc::new(value)))
+    }
+
+    fn as_json(&self, core: &Arc<Core>, ctx: &Context) -> Option<&Value> {
+        match self {
+            Self::Json(value) => Some(value),
+            Self::Typed {
+                value,
+                to_json,
+                json,
+            } => json
+                .get_or_init(|| match to_json(value.as_ref()) {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        crate::registry::report_context_error(
+                            core,
+                            ctx,
+                            "failed to serialize event args",
+                        );
+                        None
+                    }
+                })
+                .as_ref(),
+            Self::Native(_) => None,
+        }
+    }
+
+    fn as_borrowed(&self) -> EventPayload<'_> {
+        match self {
+            Self::Json(value) => EventPayload::from_json(value),
+            Self::Typed { value, to_json, .. } => EventPayload {
+                source: PayloadSource::Typed {
+                    value: value.as_ref(),
+                    to_json: *to_json,
+                    json: OnceCell::new(),
+                },
+                decoded: RefCell::new(None),
+            },
+            Self::Native(value) => EventPayload {
+                source: PayloadSource::Native(value.as_ref()),
+                decoded: RefCell::new(None),
+            },
+        }
+    }
+
+    fn decode_arc<T: serde::de::DeserializeOwned + Send + Sync + 'static>(
+        &self,
+        core: &Arc<Core>,
+        ctx: &Context,
+    ) -> Option<Arc<T>> {
+        match self {
+            Self::Typed { value, .. } | Self::Native(value) => {
+                if let Ok(typed) = Arc::clone(value).downcast::<T>() {
+                    return Some(typed);
+                }
+            }
+            Self::Json(_) => {}
+        }
+        let raw = self.as_json(core, ctx)?;
+        T::deserialize(raw).ok().map(Arc::new)
+    }
+
+    fn decode_native_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        match self {
+            Self::Typed { value, .. } | Self::Native(value) => {
+                Arc::clone(value).downcast::<T>().ok()
+            }
+            Self::Json(_) => None,
+        }
+    }
+}
+
 pub(crate) type Listener =
     Arc<dyn for<'a> Fn(&Context, &EventPayload<'a>) -> Option<EventReturn> + Send + Sync>;
+
+pub(crate) type AsyncListener = Arc<
+    dyn Fn(Context, Arc<OwnedEventPayload>) -> BoxFuture<'static, Option<EventReturn>>
+        + Send
+        + Sync,
+>;
+
+pub(crate) enum HookFn {
+    Sync(Listener),
+    Async(AsyncListener),
+    Dual {
+        sync: Listener,
+        async_fn: AsyncListener,
+    },
+}
 
 pub(crate) fn wrap_json_listener<F>(listener: F) -> Listener
 where
@@ -229,6 +355,55 @@ where
         let args = payload.as_json(&ctx.core, ctx)?;
         listener(ctx, args).map(EventReturn::Json)
     })
+}
+
+pub(crate) fn wrap_async_json_listener<F, Fut>(listener: F) -> AsyncListener
+where
+    F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<Value>> + Send + 'static,
+{
+    Arc::new(move |ctx, payload| {
+        let Some(args) = payload.as_json(&ctx.core, &ctx).cloned() else {
+            return Box::pin(async { None });
+        };
+        let fut = listener(ctx, args);
+        Box::pin(async move { fut.await.map(EventReturn::Json) })
+    })
+}
+
+/// Owned one-shot continuation handed to an async middleware in
+/// [`Context::waterfall_async`].
+pub struct AsyncNext<T = Value> {
+    run: Box<dyn FnOnce(T) -> BoxFuture<'static, Result<T, CordisError>> + Send>,
+}
+
+impl<T> AsyncNext<T> {
+    pub(crate) fn new(
+        run: impl FnOnce(T) -> BoxFuture<'static, Result<T, CordisError>> + Send + 'static,
+    ) -> Self {
+        Self { run: Box::new(run) }
+    }
+
+    /// Delegate to the remainder of the middleware chain asynchronously.
+    pub fn call(self, value: T) -> BoxFuture<'static, Result<T, CordisError>> {
+        (self.run)(value)
+    }
+}
+
+/// An asynchronous middleware participating in [`Context::waterfall_async`].
+pub type AsyncMiddleware = Arc<
+    dyn Fn(Context, Value, AsyncNext<Value>) -> BoxFuture<'static, Result<Value, CordisError>>
+        + Send
+        + Sync,
+>;
+
+pub(crate) enum MiddlewareFn {
+    Sync(Middleware),
+    Async(AsyncMiddleware),
+    Dual {
+        sync: Middleware,
+        async_fn: AsyncMiddleware,
+    },
 }
 
 /// Stack-borrowed one-shot continuation handed to a middleware.
@@ -261,7 +436,7 @@ pub(crate) struct Hook {
     /// Inline atomic state: `HOOK_LIVE`, `HOOK_ONCE_ARMED`, or `HOOK_DEAD`.
     pub state: AtomicU8,
     pub owner: Weak<Fiber>,
-    pub listener: Listener,
+    pub listener: HookFn,
     /// The isolation map of the context that registered the listener.
     /// Service-event dispatches compare it against the touched service's
     /// label, so service events stay inside their isolation group.
@@ -273,11 +448,16 @@ pub(crate) struct Hook {
 pub(crate) struct ListenerOwner {
     pub(crate) fiber: Arc<Fiber>,
     pub(crate) isolate: IsolateMap,
+    pub(crate) scope: Option<EffectHandle>,
 }
 
 impl ListenerOwner {
-    pub(crate) fn new(fiber: Arc<Fiber>, isolate: IsolateMap) -> Self {
-        Self { fiber, isolate }
+    pub(crate) fn from_ctx(fiber: Arc<Fiber>, ctx: &Context) -> Self {
+        Self {
+            fiber,
+            isolate: ctx.isolate.clone(),
+            scope: ctx.scope.clone(),
+        }
     }
 }
 
@@ -285,7 +465,7 @@ pub(crate) struct MiddlewareEntry {
     pub id: u64,
     pub live: AtomicBool,
     pub owner: Weak<Fiber>,
-    pub mw: Middleware,
+    pub mw: MiddlewareFn,
 }
 
 struct TypedMiddlewareEntry<T> {
@@ -424,15 +604,9 @@ pub(crate) fn route<'a>(core: &'a Arc<Core>, name: &'a str) -> (&'a Arc<EventBus
     }
 }
 
-fn call_hook(
-    bus: &Arc<EventBus>,
-    name: &str,
-    hook: &Hook,
-    ctx: &Context,
-    args: &EventPayload<'_>,
-) -> Option<EventReturn> {
+fn claim_hook(bus: &Arc<EventBus>, name: &str, hook: &Hook) -> bool {
     match hook.state.load(Ordering::Acquire) {
-        HOOK_DEAD => return None,
+        HOOK_DEAD => false,
         HOOK_ONCE_ARMED => {
             if hook
                 .state
@@ -444,29 +618,225 @@ fn call_hook(
                 )
                 .is_err()
             {
-                return None;
+                return false;
             }
             bus.remove_hook(name, hook.id);
+            true
         }
-        _ => {}
+        _ => true,
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (hook.listener)(ctx, args))) {
+}
+
+fn report_hook_panic(hook: &Hook, message: String) {
+    if let Some(fiber) = hook.owner.upgrade() {
+        let core = fiber.ctx().core;
+        crate::registry::report_error(&core, &fiber, format!("listener panicked: {message}"));
+    }
+}
+
+struct CatchHookPanic<F>(F);
+
+impl<F: Future> Future for CatchHookPanic<F> {
+    type Output = Result<F::Output, String>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: `CatchHookPanic` never moves its inner future and has no Drop.
+        let inner = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
+        match catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(payload) => Poll::Ready(Err(crate::effect::panic_message(&payload))),
+        }
+    }
+}
+
+fn call_hook(
+    bus: &Arc<EventBus>,
+    name: &str,
+    hook: &Hook,
+    ctx: &Context,
+    args: &EventPayload<'_>,
+) -> Option<EventReturn> {
+    if !claim_hook(bus, name, hook) {
+        return None;
+    }
+    let sync_listener = match &hook.listener {
+        HookFn::Sync(listener) | HookFn::Dual { sync: listener, .. } => listener,
+        HookFn::Async(async_fn) => {
+            // Fire-and-forget async listener during synchronous `emit` when
+            // JSON payload is available; tied to the owning fiber so unload
+            // cancels it cleanly.
+            if let Some(json_val) = args.as_json(&ctx.core, ctx).cloned() {
+                let owned = OwnedEventPayload::from_json(json_val);
+                let fut = (async_fn)(ctx.clone(), owned);
+                let owner = hook.owner.clone();
+                if let Some(fiber) = owner.upgrade() {
+                    let owner_ctx = fiber.ctx();
+                    let _ = owner_ctx.spawn(format!("async-listener({name})"), async move {
+                        if let Err(msg) = CatchHookPanic(fut).await {
+                            if let Some(f) = owner.upgrade() {
+                                let core = f.ctx().core;
+                                crate::registry::report_error(
+                                    &core,
+                                    &f,
+                                    format!("listener panicked: {msg}"),
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+            return None;
+        }
+    };
+    match catch_unwind(AssertUnwindSafe(|| (sync_listener)(ctx, args))) {
         Ok(value) => value,
         Err(payload) => {
-            let message = crate::effect::panic_message(&payload);
-            if let Some(fiber) = hook.owner.upgrade() {
-                // Resolve the runtime through the owner fiber instead of
-                // capturing a strong `Core` in the hook (which would cycle).
-                let core = fiber.ctx().core;
-                crate::registry::report_error(
-                    &core,
-                    &fiber,
-                    format!("listener panicked: {message}"),
-                );
-            }
+            report_hook_panic(hook, crate::effect::panic_message(&payload));
             None
         }
     }
+}
+
+async fn call_hook_async(
+    bus: &Arc<EventBus>,
+    name: &str,
+    hook: &Arc<Hook>,
+    ctx: &Context,
+    payload: &Arc<OwnedEventPayload>,
+) -> Option<EventReturn> {
+    if !claim_hook(bus, name, hook) {
+        return None;
+    }
+    match &hook.listener {
+        HookFn::Sync(listener) => {
+            let borrowed = payload.as_borrowed();
+            match catch_unwind(AssertUnwindSafe(|| (listener)(ctx, &borrowed))) {
+                Ok(value) => value,
+                Err(p) => {
+                    report_hook_panic(hook, crate::effect::panic_message(&p));
+                    None
+                }
+            }
+        }
+        HookFn::Async(async_fn) | HookFn::Dual { async_fn, .. } => {
+            let fut = match catch_unwind(AssertUnwindSafe(|| {
+                (async_fn)(ctx.clone(), Arc::clone(payload))
+            })) {
+                Ok(fut) => fut,
+                Err(p) => {
+                    report_hook_panic(hook, crate::effect::panic_message(&p));
+                    return None;
+                }
+            };
+            match CatchHookPanic(fut).await {
+                Ok(value) => value,
+                Err(msg) => {
+                    report_hook_panic(hook, msg);
+                    None
+                }
+            }
+        }
+    }
+}
+
+async fn serial_bus(
+    bus: &Arc<EventBus>,
+    ctx: &Context,
+    name: &str,
+    payload: Arc<OwnedEventPayload>,
+) -> Option<EventReturn> {
+    let hooks = bus.snapshot(name)?;
+    for hook in hooks.iter() {
+        if let Some(value) = call_hook_async(bus, name, hook, ctx, &payload).await {
+            return Some(value);
+        }
+    }
+    None
+}
+
+async fn parallel_bus(
+    bus: &Arc<EventBus>,
+    ctx: &Context,
+    name: &str,
+    payload: Arc<OwnedEventPayload>,
+) {
+    let Some(hooks) = bus.snapshot(name) else {
+        return;
+    };
+    let mut pending: Vec<BoxFuture<'_, ()>> = Vec::new();
+    for hook in hooks.iter() {
+        if !claim_hook(bus, name, hook) {
+            continue;
+        }
+        match &hook.listener {
+            HookFn::Sync(listener) => {
+                let borrowed = payload.as_borrowed();
+                if let Err(p) = catch_unwind(AssertUnwindSafe(|| {
+                    let _ = (listener)(ctx, &borrowed);
+                })) {
+                    report_hook_panic(hook, crate::effect::panic_message(&p));
+                }
+            }
+            HookFn::Async(async_fn) | HookFn::Dual { async_fn, .. } => {
+                let hook = Arc::clone(hook);
+                let fut = match catch_unwind(AssertUnwindSafe(|| {
+                    (async_fn)(ctx.clone(), Arc::clone(&payload))
+                })) {
+                    Ok(fut) => fut,
+                    Err(p) => {
+                        report_hook_panic(&hook, crate::effect::panic_message(&p));
+                        continue;
+                    }
+                };
+                pending.push(Box::pin(async move {
+                    if let Err(msg) = CatchHookPanic(fut).await {
+                        report_hook_panic(&hook, msg);
+                    }
+                }));
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let _ = JoinAll::new(pending).await;
+    }
+}
+
+pub(crate) async fn serial(
+    core: &Arc<Core>,
+    ctx: &Context,
+    name: &str,
+    args: Value,
+) -> Option<Value> {
+    let (bus, name) = route(core, name);
+    serial_bus(bus, ctx, name, OwnedEventPayload::from_json(args))
+        .await
+        .map(EventReturn::into_json)
+}
+
+pub(crate) async fn parallel(core: &Arc<Core>, ctx: &Context, name: &str, args: Value) {
+    let (bus, name) = route(core, name);
+    parallel_bus(bus, ctx, name, OwnedEventPayload::from_json(args)).await;
+}
+
+pub(crate) async fn serial_payload(
+    core: &Arc<Core>,
+    ctx: &Context,
+    name: &str,
+    payload: Arc<OwnedEventPayload>,
+) -> Option<EventReturn> {
+    let (bus, name) = route(core, name);
+    serial_bus(bus, ctx, name, payload).await
+}
+
+pub(crate) async fn parallel_payload(
+    core: &Arc<Core>,
+    ctx: &Context,
+    name: &str,
+    payload: Arc<OwnedEventPayload>,
+) {
+    let (bus, name) = route(core, name);
+    parallel_bus(bus, ctx, name, payload).await;
 }
 
 fn emit_bus(bus: &Arc<EventBus>, ctx: &Context, name: &str, args: &EventPayload<'_>) {
@@ -599,21 +969,37 @@ where
             break head;
         }
     };
-    let mut step = |next_value: Value| {
-        run_chain(
-            core,
-            ctx,
-            name,
-            rest,
-            next_value,
-            fallback,
-            report_returned_errors,
-        )
+    let call_result = match &first.mw {
+        MiddlewareFn::Sync(sync_mw) | MiddlewareFn::Dual { sync: sync_mw, .. } => {
+            let mut step = |next_value: Value| {
+                run_chain(
+                    core,
+                    ctx,
+                    name,
+                    rest,
+                    next_value,
+                    fallback,
+                    report_returned_errors,
+                )
+            };
+            let next = Next::new(&mut step);
+            catch_unwind(AssertUnwindSafe(|| (sync_mw)(ctx, value, next)))
+        }
+        MiddlewareFn::Async(_) => {
+            // Skip async-only middleware during synchronous `waterfall`,
+            // continuing down the chain (use `waterfall_async` to await async
+            // middleware).
+            return run_chain(
+                core,
+                ctx,
+                name,
+                rest,
+                value,
+                fallback,
+                report_returned_errors,
+            );
+        }
     };
-    let next = Next::new(&mut step);
-    let call_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (first.mw)(ctx, value, next)
-    }));
     match call_result {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => {
@@ -648,6 +1034,245 @@ where
             )))
         }
     }
+}
+
+pub(crate) fn waterfall_async<F>(
+    core: &Arc<Core>,
+    ctx: &Context,
+    name: &str,
+    init: Value,
+    fallback: F,
+) -> BoxFuture<'static, Result<Value, CordisError>>
+where
+    F: FnOnce(Value) -> Value + Send + 'static,
+{
+    let (bus, routed) = route(core, name);
+    waterfall_bus_async(
+        Arc::clone(bus),
+        Arc::clone(core),
+        ctx.clone(),
+        routed.to_owned(),
+        init,
+        fallback,
+        false,
+    )
+}
+
+type AsyncFallback = Arc<std::sync::Mutex<Option<Box<dyn FnOnce(Value) -> Value + Send>>>>;
+
+fn waterfall_bus_async<F>(
+    bus: Arc<EventBus>,
+    core: Arc<Core>,
+    ctx: Context,
+    name: String,
+    init: Value,
+    fallback: F,
+    report_returned_errors: bool,
+) -> BoxFuture<'static, Result<Value, CordisError>>
+where
+    F: FnOnce(Value) -> Value + Send + 'static,
+{
+    let Some(middlewares) = bus.snapshot_middlewares(&name) else {
+        return Box::pin(async move { Ok(fallback(init)) });
+    };
+    let fallback_slot: AsyncFallback = Arc::new(std::sync::Mutex::new(Some(Box::new(fallback))));
+    run_chain_async(
+        core,
+        ctx,
+        Arc::from(name.as_str()),
+        middlewares,
+        0,
+        init,
+        fallback_slot,
+        report_returned_errors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chain_async(
+    core: Arc<Core>,
+    ctx: Context,
+    name: Arc<str>,
+    middlewares: MiddlewareList,
+    mut index: usize,
+    value: Value,
+    fallback: AsyncFallback,
+    report_returned_errors: bool,
+) -> BoxFuture<'static, Result<Value, CordisError>> {
+    Box::pin(async move {
+        let first = loop {
+            if index >= middlewares.len() {
+                let fb = fallback.lock().unwrap().take();
+                return Ok(match fb {
+                    Some(f) => f(value),
+                    None => value,
+                });
+            }
+            let candidate = &middlewares[index];
+            index += 1;
+            if candidate.live.load(Ordering::Acquire) {
+                break Arc::clone(candidate);
+            }
+        };
+        match &first.mw {
+            MiddlewareFn::Sync(sync_mw) => {
+                // Capture whether the sync middleware called `next.call(...)`.
+                // If it delegates, we resume the rest of the chain asynchronously
+                // when any downstream middleware is async.
+                let has_downstream_async = middlewares[index..].iter().any(|m| {
+                    m.live.load(Ordering::Acquire)
+                        && matches!(m.mw, MiddlewareFn::Async(_) | MiddlewareFn::Dual { .. })
+                });
+                if !has_downstream_async {
+                    let mut fb_opt = fallback.lock().unwrap().take();
+                    let result = run_chain(
+                        &core,
+                        &ctx,
+                        &name,
+                        &middlewares[index - 1..],
+                        value,
+                        &mut fb_opt,
+                        report_returned_errors,
+                    );
+                    if let Some(fb) = fb_opt {
+                        *fallback.lock().unwrap() = Some(fb);
+                    }
+                    return result;
+                }
+                let sync_mw = Arc::clone(sync_mw);
+                let mut delegated: Option<Value> = None;
+                let mut step = |next_val: Value| {
+                    delegated = Some(next_val.clone());
+                    Ok(next_val)
+                };
+                let next = Next::new(&mut step);
+                let call_result = catch_unwind(AssertUnwindSafe(|| (sync_mw)(&ctx, value, next)));
+                match call_result {
+                    Ok(Ok(val)) => {
+                        if let Some(next_val) = delegated {
+                            run_chain_async(
+                                core,
+                                ctx,
+                                name,
+                                middlewares,
+                                index,
+                                next_val,
+                                fallback,
+                                report_returned_errors,
+                            )
+                            .await
+                        } else {
+                            Ok(val)
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        if report_returned_errors {
+                            let message = match &error {
+                                CordisError::ComponentError(err) => err.to_string(),
+                                other => other.to_string(),
+                            };
+                            report_middleware_failure(
+                                &core,
+                                &ctx,
+                                &first.owner,
+                                &name,
+                                "middleware failed",
+                                message,
+                            );
+                        }
+                        Err(error)
+                    }
+                    Err(payload) => {
+                        let message = crate::effect::panic_message(&payload);
+                        report_middleware_failure(
+                            &core,
+                            &ctx,
+                            &first.owner,
+                            &name,
+                            "middleware panicked",
+                            message.clone(),
+                        );
+                        Err(CordisError::ComponentError(crate::error::ComponentError(
+                            format!("middleware panicked: {message}").into(),
+                        )))
+                    }
+                }
+            }
+            MiddlewareFn::Async(async_mw)
+            | MiddlewareFn::Dual {
+                async_fn: async_mw, ..
+            } => {
+                let next_core = Arc::clone(&core);
+                let next_ctx = ctx.clone();
+                let next_name = Arc::clone(&name);
+                let next_list = Arc::clone(&middlewares);
+                let next_fb = Arc::clone(&fallback);
+                let next = AsyncNext::new(move |next_value| {
+                    run_chain_async(
+                        next_core,
+                        next_ctx,
+                        next_name,
+                        next_list,
+                        index,
+                        next_value,
+                        next_fb,
+                        report_returned_errors,
+                    )
+                });
+                let fut =
+                    match catch_unwind(AssertUnwindSafe(|| (async_mw)(ctx.clone(), value, next))) {
+                        Ok(fut) => fut,
+                        Err(payload) => {
+                            let message = crate::effect::panic_message(&payload);
+                            report_middleware_failure(
+                                &core,
+                                &ctx,
+                                &first.owner,
+                                &name,
+                                "middleware panicked",
+                                message.clone(),
+                            );
+                            return Err(CordisError::ComponentError(crate::error::ComponentError(
+                                format!("middleware panicked: {message}").into(),
+                            )));
+                        }
+                    };
+                match CatchHookPanic(fut).await {
+                    Ok(Ok(val)) => Ok(val),
+                    Ok(Err(error)) => {
+                        if report_returned_errors {
+                            let message = match &error {
+                                CordisError::ComponentError(err) => err.to_string(),
+                                other => other.to_string(),
+                            };
+                            report_middleware_failure(
+                                &core,
+                                &ctx,
+                                &first.owner,
+                                &name,
+                                "middleware failed",
+                                message,
+                            );
+                        }
+                        Err(error)
+                    }
+                    Err(message) => {
+                        report_middleware_failure(
+                            &core,
+                            &ctx,
+                            &first.owner,
+                            &name,
+                            "middleware panicked",
+                            message.clone(),
+                        );
+                        Err(CordisError::ComponentError(crate::error::ComponentError(
+                            format!("middleware panicked: {message}").into(),
+                        )))
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn cascade_typed_bus<T: 'static, F>(
@@ -758,7 +1383,7 @@ fn register_hook(
     name: String,
     id: u64,
     label: &str,
-    listener: Listener,
+    listener: HookFn,
     mode: HookMode,
 ) -> EffectHandle {
     let name_arc: Arc<str> = Arc::from(name.as_str());
@@ -797,7 +1422,11 @@ fn register_hook(
     handle.push(Box::new(move || {
         bus2.remove_hook(&name_arc, id);
     }));
-    attach_effect(&owner.fiber, handle.clone());
+    if let Some(scope) = owner.scope.as_ref().filter(|s| s.is_collecting()) {
+        scope.push_child(handle.clone());
+    } else {
+        attach_effect(&owner.fiber, handle.clone());
+    }
     handle
 }
 
@@ -807,7 +1436,7 @@ fn on_bus(
     owner: &ListenerOwner,
     name: String,
     label: &str,
-    listener: Listener,
+    listener: HookFn,
     prepend: bool,
 ) -> EffectHandle {
     let id = core.next_hook_id();
@@ -825,7 +1454,7 @@ fn once_bus(
     owner: &ListenerOwner,
     name: String,
     label: &str,
-    listener: Listener,
+    listener: HookFn,
 ) -> EffectHandle {
     let id = core.next_hook_id();
     register_hook(bus, owner, name, id, label, listener, HookMode::Once)
@@ -845,7 +1474,46 @@ pub(crate) fn on(
         &owner,
         routed.to_owned(),
         "ctx",
-        listener,
+        HookFn::Sync(listener),
+        prepend,
+    ))
+}
+
+pub(crate) fn on_async(
+    core: &Arc<Core>,
+    owner: ListenerOwner,
+    name: String,
+    listener: AsyncListener,
+    prepend: bool,
+) -> Result<EffectHandle, CordisError> {
+    let (bus, routed) = route(core, &name);
+    Ok(on_bus(
+        bus,
+        core,
+        &owner,
+        routed.to_owned(),
+        "ctx",
+        HookFn::Async(listener),
+        prepend,
+    ))
+}
+
+pub(crate) fn on_dual(
+    core: &Arc<Core>,
+    owner: ListenerOwner,
+    name: String,
+    sync: Listener,
+    async_fn: AsyncListener,
+    prepend: bool,
+) -> Result<EffectHandle, CordisError> {
+    let (bus, routed) = route(core, &name);
+    Ok(on_bus(
+        bus,
+        core,
+        &owner,
+        routed.to_owned(),
+        "ctx",
+        HookFn::Dual { sync, async_fn },
         prepend,
     ))
 }
@@ -863,7 +1531,42 @@ pub(crate) fn once(
         &owner,
         routed.to_owned(),
         "ctx",
-        listener,
+        HookFn::Sync(listener),
+    ))
+}
+
+pub(crate) fn once_async(
+    core: &Arc<Core>,
+    owner: ListenerOwner,
+    name: String,
+    listener: AsyncListener,
+) -> Result<EffectHandle, CordisError> {
+    let (bus, routed) = route(core, &name);
+    Ok(once_bus(
+        bus,
+        core,
+        &owner,
+        routed.to_owned(),
+        "ctx",
+        HookFn::Async(listener),
+    ))
+}
+
+pub(crate) fn once_dual(
+    core: &Arc<Core>,
+    owner: ListenerOwner,
+    name: String,
+    sync: Listener,
+    async_fn: AsyncListener,
+) -> Result<EffectHandle, CordisError> {
+    let (bus, routed) = route(core, &name);
+    Ok(once_bus(
+        bus,
+        core,
+        &owner,
+        routed.to_owned(),
+        "ctx",
+        HookFn::Dual { sync, async_fn },
     ))
 }
 
@@ -871,13 +1574,15 @@ pub(crate) fn once(
 /// `prepend` the entry is inserted at the head: prepended entries run
 /// before appended ones, most recently prepended first; appended entries
 /// keep registration order.
+#[allow(clippy::too_many_arguments)]
 fn middleware_bus(
     bus: &Arc<EventBus>,
     core: &Arc<Core>,
+    ctx: &Context,
     fiber: &Arc<Fiber>,
     name: String,
     label: &str,
-    mw: Middleware,
+    mw: MiddlewareFn,
     prepend: bool,
 ) -> EffectHandle {
     let id = core.next_hook_id();
@@ -911,7 +1616,7 @@ fn middleware_bus(
     handle.push(Box::new(move || {
         bus2.remove_middleware(&name_arc, id);
     }));
-    attach_effect(fiber, handle.clone());
+    attach_effect_ctx(ctx, fiber, handle.clone());
     handle
 }
 
@@ -966,6 +1671,7 @@ fn middleware_typed_bus<T: 'static>(
 
 pub(crate) fn middleware(
     core: &Arc<Core>,
+    ctx: &Context,
     fiber: &Arc<Fiber>,
     name: String,
     mw: Middleware,
@@ -975,10 +1681,57 @@ pub(crate) fn middleware(
     Ok(middleware_bus(
         bus,
         core,
+        ctx,
         fiber,
         routed.to_owned(),
         "ctx",
-        mw,
+        MiddlewareFn::Sync(mw),
+        prepend,
+    ))
+}
+
+pub(crate) fn middleware_async(
+    core: &Arc<Core>,
+    ctx: &Context,
+    fiber: &Arc<Fiber>,
+    name: String,
+    mw: AsyncMiddleware,
+    prepend: bool,
+) -> Result<EffectHandle, CordisError> {
+    let (bus, routed) = route(core, &name);
+    Ok(middleware_bus(
+        bus,
+        core,
+        ctx,
+        fiber,
+        routed.to_owned(),
+        "ctx",
+        MiddlewareFn::Async(mw),
+        prepend,
+    ))
+}
+
+pub(crate) fn middleware_dual(
+    core: &Arc<Core>,
+    ctx: &Context,
+    fiber: &Arc<Fiber>,
+    name: String,
+    sync_mw: Middleware,
+    async_mw: AsyncMiddleware,
+    prepend: bool,
+) -> Result<EffectHandle, CordisError> {
+    let (bus, routed) = route(core, &name);
+    Ok(middleware_bus(
+        bus,
+        core,
+        ctx,
+        fiber,
+        routed.to_owned(),
+        "ctx",
+        MiddlewareFn::Dual {
+            sync: sync_mw,
+            async_fn: async_mw,
+        },
         prepend,
     ))
 }
@@ -993,9 +1746,9 @@ pub trait Event {
     /// The string key this event dispatches under.
     const NAME: &'static str;
     /// Payload type handed to listeners.
-    type Args: serde::Serialize + serde::de::DeserializeOwned + 'static;
-    /// Result type produced by bail semantics.
-    type Ret: serde::Serialize + serde::de::DeserializeOwned + 'static;
+    type Args: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static;
+    /// Result type produced by bail / serial semantics.
+    type Ret: serde::Serialize + serde::de::DeserializeOwned + Send + 'static;
 }
 
 /// Pure in-process strongly-typed event requiring no `serde` bounds.
@@ -1003,9 +1756,9 @@ pub trait NativeEvent {
     /// The string key this event dispatches under.
     const NAME: &'static str;
     /// Payload type handed to listeners by reference.
-    type Args: 'static;
-    /// Result type produced by bail semantics.
-    type Ret: 'static;
+    type Args: Send + Sync + 'static;
+    /// Result type produced by bail / serial semantics.
+    type Ret: Send + 'static;
 }
 
 /// Strongly-typed zero-copy middleware chain definition.
@@ -1025,12 +1778,42 @@ fn wrap_event_listener<E: Event>(
     })
 }
 
+fn wrap_event_async_listener<E: Event, Fut>(
+    listener: impl Fn(Context, Arc<E::Args>) -> Fut + Send + Sync + 'static,
+) -> AsyncListener
+where
+    Fut: Future<Output = Option<E::Ret>> + Send + 'static,
+{
+    Arc::new(move |ctx, payload| {
+        let Some(args) = payload.decode_arc::<E::Args>(&ctx.core, &ctx) else {
+            return Box::pin(async { None });
+        };
+        let fut = listener(ctx, args);
+        Box::pin(async move { fut.await.map(EventReturn::from_typed) })
+    })
+}
+
 fn wrap_native_listener<E: NativeEvent>(
     listener: impl Fn(&Context, &E::Args) -> Option<E::Ret> + Send + Sync + 'static,
 ) -> Listener {
     Arc::new(move |ctx, payload| {
         let args = payload.decode_native::<E::Args>()?;
         listener(ctx, args).map(EventReturn::from_native)
+    })
+}
+
+fn wrap_native_async_listener<E: NativeEvent, Fut>(
+    listener: impl Fn(Context, Arc<E::Args>) -> Fut + Send + Sync + 'static,
+) -> AsyncListener
+where
+    Fut: Future<Output = Option<E::Ret>> + Send + 'static,
+{
+    Arc::new(move |ctx, payload| {
+        let Some(args) = payload.decode_native_arc::<E::Args>() else {
+            return Box::pin(async { None });
+        };
+        let fut = listener(ctx, args);
+        Box::pin(async move { fut.await.map(EventReturn::from_native) })
     })
 }
 
@@ -1116,6 +1899,8 @@ impl EventEmitter {
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
             isolate: self.isolate.clone(),
+            scope: None,
+            caller: None,
         })
     }
 
@@ -1137,15 +1922,86 @@ impl EventEmitter {
     {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
-        let owner = ListenerOwner::new(fiber, ctx.isolate.clone());
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
         Ok(on_bus(
             &self.bus,
             &ctx.core,
             &owner,
             name.into(),
             &self.label,
-            wrap_json_listener(listener),
+            HookFn::Sync(wrap_json_listener(listener)),
             prepend,
+        ))
+    }
+
+    /// Register an asynchronous listener on this emitter.
+    pub fn on_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        listener: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let ctx = self.active_context("register a listener")?;
+        let fiber = ctx.active_fiber("register a listener")?;
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
+        Ok(on_bus(
+            &self.bus,
+            &ctx.core,
+            &owner,
+            name.into(),
+            &self.label,
+            HookFn::Async(wrap_async_json_listener(listener)),
+            false,
+        ))
+    }
+
+    /// Register an asynchronous listener before previously registered ones.
+    pub fn on_async_prepend<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        listener: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let ctx = self.active_context("register a listener")?;
+        let fiber = ctx.active_fiber("register a listener")?;
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
+        Ok(on_bus(
+            &self.bus,
+            &ctx.core,
+            &owner,
+            name.into(),
+            &self.label,
+            HookFn::Async(wrap_async_json_listener(listener)),
+            true,
+        ))
+    }
+
+    /// Register a one-shot asynchronous listener on this emitter.
+    pub fn once_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        listener: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let ctx = self.active_context("register a listener")?;
+        let fiber = ctx.active_fiber("register a listener")?;
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
+        Ok(once_bus(
+            &self.bus,
+            &ctx.core,
+            &owner,
+            name.into(),
+            &self.label,
+            HookFn::Async(wrap_async_json_listener(listener)),
         ))
     }
 
@@ -1176,14 +2032,14 @@ impl EventEmitter {
     {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
-        let owner = ListenerOwner::new(fiber, ctx.isolate.clone());
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
         Ok(once_bus(
             &self.bus,
             &ctx.core,
             &owner,
             name.into(),
             &self.label,
-            wrap_json_listener(listener),
+            HookFn::Sync(wrap_json_listener(listener)),
         ))
     }
 
@@ -1213,6 +2069,35 @@ impl EventEmitter {
         None
     }
 
+    /// Asynchronously dispatch an event sequentially to all listeners (both
+    /// sync and async) in registration order, short-circuiting on the first
+    /// `Some` return value (Cordis v4 `serial`).
+    pub async fn serial(&self, name: &str, args: &Value) -> Option<Value> {
+        let ctx = self.context()?;
+        serial_bus(
+            &self.bus,
+            &ctx,
+            name,
+            OwnedEventPayload::from_json(args.clone()),
+        )
+        .await
+        .map(EventReturn::into_json)
+    }
+
+    /// Asynchronously dispatch an event concurrently to all listeners (both
+    /// sync and async) and wait for all to settle (Cordis v4 `parallel`).
+    pub async fn parallel(&self, name: &str, args: &Value) {
+        if let Some(ctx) = self.context() {
+            parallel_bus(
+                &self.bus,
+                &ctx,
+                name,
+                OwnedEventPayload::from_json(args.clone()),
+            )
+            .await;
+        }
+    }
+
     /// Register a listener for a typed [`Event`].
     pub fn on_event<E: Event>(
         &self,
@@ -1220,14 +2105,14 @@ impl EventEmitter {
     ) -> Result<EffectHandle, CordisError> {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
-        let owner = ListenerOwner::new(fiber, ctx.isolate.clone());
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
         Ok(on_bus(
             &self.bus,
             &ctx.core,
             &owner,
             E::NAME.to_owned(),
             &self.label,
-            wrap_event_listener::<E>(listener),
+            HookFn::Sync(wrap_event_listener::<E>(listener)),
             false,
         ))
     }
@@ -1239,15 +2124,63 @@ impl EventEmitter {
     ) -> Result<EffectHandle, CordisError> {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
-        let owner = ListenerOwner::new(fiber, ctx.isolate.clone());
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
         Ok(once_bus(
             &self.bus,
             &ctx.core,
             &owner,
             E::NAME.to_owned(),
             &self.label,
-            wrap_event_listener::<E>(listener),
+            HookFn::Sync(wrap_event_listener::<E>(listener)),
         ))
+    }
+
+    /// Register an asynchronous listener for a typed [`Event`].
+    pub fn on_event_async<E: Event, Fut>(
+        &self,
+        listener: impl Fn(Context, Arc<E::Args>) -> Fut + Send + Sync + 'static,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        Fut: Future<Output = Option<E::Ret>> + Send + 'static,
+    {
+        let ctx = self.active_context("register a listener")?;
+        let fiber = ctx.active_fiber("register a listener")?;
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
+        Ok(on_bus(
+            &self.bus,
+            &ctx.core,
+            &owner,
+            E::NAME.to_owned(),
+            &self.label,
+            HookFn::Async(wrap_event_async_listener::<E, Fut>(listener)),
+            false,
+        ))
+    }
+
+    /// Asynchronously dispatch a typed [`Event`] sequentially (`serial`).
+    pub async fn serial_event<E: Event>(&self, args: E::Args) -> Option<E::Ret> {
+        let ctx = self.context()?;
+        serial_bus(
+            &self.bus,
+            &ctx,
+            E::NAME,
+            OwnedEventPayload::from_typed(args),
+        )
+        .await
+        .and_then(EventReturn::into_typed)
+    }
+
+    /// Asynchronously dispatch a typed [`Event`] concurrently (`parallel`).
+    pub async fn parallel_event<E: Event>(&self, args: E::Args) {
+        if let Some(ctx) = self.context() {
+            parallel_bus(
+                &self.bus,
+                &ctx,
+                E::NAME,
+                OwnedEventPayload::from_typed(args),
+            )
+            .await;
+        }
     }
 
     /// Emit a typed [`Event`].
@@ -1283,14 +2216,14 @@ impl EventEmitter {
     ) -> Result<EffectHandle, CordisError> {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
-        let owner = ListenerOwner::new(fiber, ctx.isolate.clone());
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
         Ok(on_bus(
             &self.bus,
             &ctx.core,
             &owner,
             E::NAME.to_owned(),
             &self.label,
-            wrap_native_listener::<E>(listener),
+            HookFn::Sync(wrap_native_listener::<E>(listener)),
             false,
         ))
     }
@@ -1302,15 +2235,63 @@ impl EventEmitter {
     ) -> Result<EffectHandle, CordisError> {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
-        let owner = ListenerOwner::new(fiber, ctx.isolate.clone());
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
         Ok(once_bus(
             &self.bus,
             &ctx.core,
             &owner,
             E::NAME.to_owned(),
             &self.label,
-            wrap_native_listener::<E>(listener),
+            HookFn::Sync(wrap_native_listener::<E>(listener)),
         ))
+    }
+
+    /// Register an asynchronous listener for a zero-copy [`NativeEvent`].
+    pub fn on_native_async<E: NativeEvent, Fut>(
+        &self,
+        listener: impl Fn(Context, Arc<E::Args>) -> Fut + Send + Sync + 'static,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        Fut: Future<Output = Option<E::Ret>> + Send + 'static,
+    {
+        let ctx = self.active_context("register a listener")?;
+        let fiber = ctx.active_fiber("register a listener")?;
+        let owner = ListenerOwner::from_ctx(fiber, &ctx);
+        Ok(on_bus(
+            &self.bus,
+            &ctx.core,
+            &owner,
+            E::NAME.to_owned(),
+            &self.label,
+            HookFn::Async(wrap_native_async_listener::<E, Fut>(listener)),
+            false,
+        ))
+    }
+
+    /// Asynchronously dispatch a zero-copy [`NativeEvent`] sequentially (`serial`).
+    pub async fn serial_native<E: NativeEvent>(&self, args: E::Args) -> Option<E::Ret> {
+        let ctx = self.context()?;
+        serial_bus(
+            &self.bus,
+            &ctx,
+            E::NAME,
+            OwnedEventPayload::from_native(args),
+        )
+        .await
+        .and_then(EventReturn::into_native)
+    }
+
+    /// Asynchronously dispatch a zero-copy [`NativeEvent`] concurrently (`parallel`).
+    pub async fn parallel_native<E: NativeEvent>(&self, args: E::Args) {
+        if let Some(ctx) = self.context() {
+            parallel_bus(
+                &self.bus,
+                &ctx,
+                E::NAME,
+                OwnedEventPayload::from_native(args),
+            )
+            .await;
+        }
     }
 
     /// Emit a zero-copy in-process [`NativeEvent`].
@@ -1352,10 +2333,11 @@ impl EventEmitter {
         Ok(middleware_bus(
             &self.bus,
             &ctx.core,
+            &ctx,
             &fiber,
             name.into(),
             &self.label,
-            Arc::new(mw),
+            MiddlewareFn::Sync(Arc::new(mw)),
             false,
         ))
     }
@@ -1377,10 +2359,124 @@ impl EventEmitter {
         Ok(middleware_bus(
             &self.bus,
             &ctx.core,
+            &ctx,
             &fiber,
             name.into(),
             &self.label,
-            Arc::new(mw),
+            MiddlewareFn::Sync(Arc::new(mw)),
+            true,
+        ))
+    }
+
+    /// Register an asynchronous middleware participating in [`EventEmitter::waterfall_async`].
+    pub fn middleware_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        mw: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(Context, Value, AsyncNext<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, CordisError>> + Send + 'static,
+    {
+        let ctx = self.active_context("register a middleware")?;
+        let fiber = ctx.active_fiber("register a middleware")?;
+        Ok(middleware_bus(
+            &self.bus,
+            &ctx.core,
+            &ctx,
+            &fiber,
+            name.into(),
+            &self.label,
+            MiddlewareFn::Async(Arc::new(move |c, v, n| Box::pin(mw(c, v, n)))),
+            false,
+        ))
+    }
+
+    /// Register an asynchronous middleware before previously registered ones.
+    pub fn middleware_async_prepend<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        mw: F,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        F: Fn(Context, Value, AsyncNext<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, CordisError>> + Send + 'static,
+    {
+        let ctx = self.active_context("register a middleware")?;
+        let fiber = ctx.active_fiber("register a middleware")?;
+        Ok(middleware_bus(
+            &self.bus,
+            &ctx.core,
+            &ctx,
+            &fiber,
+            name.into(),
+            &self.label,
+            MiddlewareFn::Async(Arc::new(move |c, v, n| Box::pin(mw(c, v, n)))),
+            true,
+        ))
+    }
+
+    /// Register a dual sync+async middleware participating in both
+    /// [`EventEmitter::waterfall`] and [`EventEmitter::waterfall_async`].
+    pub fn middleware_dual<FS, FA, Fut>(
+        &self,
+        name: impl Into<String>,
+        sync_mw: FS,
+        async_mw: FA,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        FS: Fn(&Context, Value, Next<'_, Value>) -> Result<Value, CordisError>
+            + Send
+            + Sync
+            + 'static,
+        FA: Fn(Context, Value, AsyncNext<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, CordisError>> + Send + 'static,
+    {
+        let ctx = self.active_context("register a middleware")?;
+        let fiber = ctx.active_fiber("register a middleware")?;
+        Ok(middleware_bus(
+            &self.bus,
+            &ctx.core,
+            &ctx,
+            &fiber,
+            name.into(),
+            &self.label,
+            MiddlewareFn::Dual {
+                sync: Arc::new(sync_mw),
+                async_fn: Arc::new(move |c, v, n| Box::pin(async_mw(c, v, n))),
+            },
+            false,
+        ))
+    }
+
+    /// Register a dual sync+async middleware before previously registered ones.
+    pub fn middleware_dual_prepend<FS, FA, Fut>(
+        &self,
+        name: impl Into<String>,
+        sync_mw: FS,
+        async_mw: FA,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        FS: Fn(&Context, Value, Next<'_, Value>) -> Result<Value, CordisError>
+            + Send
+            + Sync
+            + 'static,
+        FA: Fn(Context, Value, AsyncNext<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, CordisError>> + Send + 'static,
+    {
+        let ctx = self.active_context("register a middleware")?;
+        let fiber = ctx.active_fiber("register a middleware")?;
+        Ok(middleware_bus(
+            &self.bus,
+            &ctx.core,
+            &ctx,
+            &fiber,
+            name.into(),
+            &self.label,
+            MiddlewareFn::Dual {
+                sync: Arc::new(sync_mw),
+                async_fn: Arc::new(move |c, v, n| Box::pin(async_mw(c, v, n))),
+            },
             true,
         ))
     }
@@ -1396,6 +2492,29 @@ impl EventEmitter {
             return Ok(fallback(init));
         };
         waterfall_bus(&self.bus, &ctx.core, &ctx, name, init, fallback, false)
+    }
+
+    /// Run the middleware chain asynchronously, awaiting both sync and async
+    /// middlewares in registration order.
+    pub async fn waterfall_async(
+        &self,
+        name: &str,
+        init: Value,
+        fallback: impl FnOnce(Value) -> Value + Send + 'static,
+    ) -> Result<Value, CordisError> {
+        let Some(ctx) = self.context() else {
+            return Ok(fallback(init));
+        };
+        waterfall_bus_async(
+            Arc::clone(&self.bus),
+            Arc::clone(&ctx.core),
+            ctx,
+            name.to_owned(),
+            init,
+            fallback,
+            false,
+        )
+        .await
     }
 
     /// Register a middleware participating in a typed [`Cascade`].
@@ -1463,6 +2582,8 @@ fn root_ctx(core: &Arc<Core>) -> Context {
         fiber: core.root_weak(),
         fiber_id: core.root.id(),
         isolate: IsolateMap::default(),
+        scope: None,
+        caller: None,
     }
 }
 
@@ -1506,6 +2627,56 @@ pub(crate) fn accepted_update(ctx: &Context, config: Value) -> Result<bool, Cord
         Err(_) if tail_called => Ok(true),
         Err(error) => Err(error),
     }
+}
+
+/// Async-capable counterpart of [`accepted_update`]: runs synchronously when
+/// the fiber's `update` chain has no async middleware, otherwise returns a
+/// `Pending` future awaiting the full chain.
+pub(crate) fn accepted_update_maybe_async(
+    ctx: &Context,
+    config: Value,
+) -> MaybeAsync<'static, Result<bool, CordisError>> {
+    let Some(fiber) = ctx.current_fiber() else {
+        return MaybeAsync::Ready(Ok(true));
+    };
+    let Some(bus) = fiber.events_if_init() else {
+        return MaybeAsync::Ready(Ok(true));
+    };
+    let has_async = bus.snapshot_middlewares(FIBER_UPDATE).is_some_and(|list| {
+        list.iter().any(|m| {
+            m.live.load(Ordering::Acquire)
+                && matches!(m.mw, MiddlewareFn::Async(_) | MiddlewareFn::Dual { .. })
+        })
+    });
+    if !has_async {
+        return MaybeAsync::Ready(accepted_update(ctx, config));
+    }
+    let bus = Arc::clone(bus);
+    let core = Arc::clone(&ctx.core);
+    let ctx = ctx.clone();
+    MaybeAsync::Pending(Box::pin(async move {
+        let tail_called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&tail_called);
+        let result = waterfall_bus_async(
+            bus,
+            core,
+            ctx,
+            FIBER_UPDATE.to_owned(),
+            config,
+            move |value| {
+                flag.store(true, Ordering::Release);
+                value
+            },
+            true,
+        )
+        .await;
+        let called = tail_called.load(Ordering::Acquire);
+        match result {
+            Ok(_) => Ok(called),
+            Err(_) if called => Ok(true),
+            Err(error) => Err(error),
+        }
+    }))
 }
 
 pub(crate) fn emit_replace(core: &Arc<Core>, fiber: &Fiber) {
@@ -1569,7 +2740,7 @@ impl Context {
         let fiber = self.active_fiber("register a listener")?;
         on(
             &self.core,
-            ListenerOwner::new(fiber, self.isolate.clone()),
+            ListenerOwner::from_ctx(fiber, self),
             E::NAME.to_owned(),
             wrap_event_listener::<E>(listener),
             false,
@@ -1584,9 +2755,44 @@ impl Context {
         let fiber = self.active_fiber("register a listener")?;
         once(
             &self.core,
-            ListenerOwner::new(fiber, self.isolate.clone()),
+            ListenerOwner::from_ctx(fiber, self),
             E::NAME.to_owned(),
             wrap_event_listener::<E>(listener),
+        )
+    }
+
+    /// Register an asynchronous listener for a typed [`Event`].
+    pub fn on_event_async<E: Event, Fut>(
+        &self,
+        listener: impl Fn(Context, Arc<E::Args>) -> Fut + Send + Sync + 'static,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        Fut: Future<Output = Option<E::Ret>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        on_async(
+            &self.core,
+            ListenerOwner::from_ctx(fiber, self),
+            E::NAME.to_owned(),
+            wrap_event_async_listener::<E, Fut>(listener),
+            false,
+        )
+    }
+
+    /// Register a one-shot asynchronous listener for a typed [`Event`].
+    pub fn once_event_async<E: Event, Fut>(
+        &self,
+        listener: impl Fn(Context, Arc<E::Args>) -> Fut + Send + Sync + 'static,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        Fut: Future<Output = Option<E::Ret>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        once_async(
+            &self.core,
+            ListenerOwner::from_ctx(fiber, self),
+            E::NAME.to_owned(),
+            wrap_event_async_listener::<E, Fut>(listener),
         )
     }
 
@@ -1602,6 +2808,29 @@ impl Context {
         bail_payload(&self.core, self, E::NAME, &payload).and_then(EventReturn::into_typed)
     }
 
+    /// Asynchronously dispatch a typed [`Event`] sequentially (`serial`).
+    pub async fn serial_event<E: Event>(&self, args: E::Args) -> Option<E::Ret> {
+        serial_payload(
+            &self.core,
+            self,
+            E::NAME,
+            OwnedEventPayload::from_typed(args),
+        )
+        .await
+        .and_then(EventReturn::into_typed)
+    }
+
+    /// Asynchronously dispatch a typed [`Event`] concurrently (`parallel`).
+    pub async fn parallel_event<E: Event>(&self, args: E::Args) {
+        parallel_payload(
+            &self.core,
+            self,
+            E::NAME,
+            OwnedEventPayload::from_typed(args),
+        )
+        .await;
+    }
+
     /// Register a listener for a zero-copy in-process [`NativeEvent`].
     pub fn on_native<E: NativeEvent>(
         &self,
@@ -1610,7 +2839,7 @@ impl Context {
         let fiber = self.active_fiber("register a listener")?;
         on(
             &self.core,
-            ListenerOwner::new(fiber, self.isolate.clone()),
+            ListenerOwner::from_ctx(fiber, self),
             E::NAME.to_owned(),
             wrap_native_listener::<E>(listener),
             false,
@@ -1625,9 +2854,44 @@ impl Context {
         let fiber = self.active_fiber("register a listener")?;
         once(
             &self.core,
-            ListenerOwner::new(fiber, self.isolate.clone()),
+            ListenerOwner::from_ctx(fiber, self),
             E::NAME.to_owned(),
             wrap_native_listener::<E>(listener),
+        )
+    }
+
+    /// Register an asynchronous listener for a zero-copy [`NativeEvent`].
+    pub fn on_native_async<E: NativeEvent, Fut>(
+        &self,
+        listener: impl Fn(Context, Arc<E::Args>) -> Fut + Send + Sync + 'static,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        Fut: Future<Output = Option<E::Ret>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        on_async(
+            &self.core,
+            ListenerOwner::from_ctx(fiber, self),
+            E::NAME.to_owned(),
+            wrap_native_async_listener::<E, Fut>(listener),
+            false,
+        )
+    }
+
+    /// Register a one-shot asynchronous listener for a zero-copy [`NativeEvent`].
+    pub fn once_native_async<E: NativeEvent, Fut>(
+        &self,
+        listener: impl Fn(Context, Arc<E::Args>) -> Fut + Send + Sync + 'static,
+    ) -> Result<EffectHandle, CordisError>
+    where
+        Fut: Future<Output = Option<E::Ret>> + Send + 'static,
+    {
+        let fiber = self.active_fiber("register a listener")?;
+        once_async(
+            &self.core,
+            ListenerOwner::from_ctx(fiber, self),
+            E::NAME.to_owned(),
+            wrap_native_async_listener::<E, Fut>(listener),
         )
     }
 
@@ -1641,6 +2905,29 @@ impl Context {
     pub fn bail_native<E: NativeEvent>(&self, args: &E::Args) -> Option<E::Ret> {
         let payload = EventPayload::from_native(args);
         bail_payload(&self.core, self, E::NAME, &payload).and_then(EventReturn::into_native)
+    }
+
+    /// Asynchronously dispatch a zero-copy [`NativeEvent`] sequentially (`serial`).
+    pub async fn serial_native<E: NativeEvent>(&self, args: E::Args) -> Option<E::Ret> {
+        serial_payload(
+            &self.core,
+            self,
+            E::NAME,
+            OwnedEventPayload::from_native(args),
+        )
+        .await
+        .and_then(EventReturn::into_native)
+    }
+
+    /// Asynchronously dispatch a zero-copy [`NativeEvent`] concurrently (`parallel`).
+    pub async fn parallel_native<E: NativeEvent>(&self, args: E::Args) {
+        parallel_payload(
+            &self.core,
+            self,
+            E::NAME,
+            OwnedEventPayload::from_native(args),
+        )
+        .await;
     }
 
     /// Register a middleware participating in a typed [`Cascade`].

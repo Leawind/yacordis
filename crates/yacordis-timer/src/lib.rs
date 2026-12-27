@@ -35,12 +35,15 @@
 use std::cell::Cell;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BinaryHeap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use yacordis::{Component, ComponentError, ComponentResult, Context, Disposer};
+use yacordis::{BoxFuture, Component, ComponentError, ComponentResult, Context, Disposer};
 
 /// The name under which [`TimerComponent`] provides [`TimerWheel`].
 pub const TIMER_SERVICE: &str = "timer";
@@ -390,6 +393,111 @@ pub trait TimerContextExt {
     /// effect of the context's fiber, so it also wakes (as
     /// [`SleepOutcome::Cancelled`]) when that fiber is disposed.
     fn sleep(&self, delay: Duration) -> Result<SleepOutcome, String>;
+
+    /// Non-blocking async sleep scoped to the current fiber.
+    ///
+    /// Resolves to `true` when `delay` elapses, or `false` if the timer
+    /// service is unavailable or the owning fiber unloads before `delay`
+    /// elapses.
+    fn sleep_async(&self, delay: Duration) -> BoxFuture<'static, bool>;
+}
+
+struct SleepWaiter {
+    done: Option<bool>,
+    waker: Option<Waker>,
+}
+
+impl SleepWaiter {
+    fn complete(&mut self, elapsed: bool) {
+        if self.done.is_none() {
+            self.done = Some(elapsed);
+            if let Some(waker) = self.waker.take() {
+                waker.wake();
+            }
+        }
+    }
+}
+
+struct AsyncSleepFuture {
+    waiter: Arc<Mutex<SleepWaiter>>,
+    task: Arc<Task>,
+    effect: Option<yacordis::EffectHandle>,
+}
+
+impl Future for AsyncSleepFuture {
+    type Output = bool;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<bool> {
+        let mut waiter = self.waiter.lock().unwrap();
+        if let Some(elapsed) = waiter.done {
+            drop(waiter);
+            if let Some(effect) = self.effect.take() {
+                effect.dispose();
+            }
+            return Poll::Ready(elapsed);
+        }
+        waiter.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for AsyncSleepFuture {
+    fn drop(&mut self) {
+        self.task.cancel();
+        if let Some(effect) = self.effect.take() {
+            effect.dispose();
+        }
+    }
+}
+
+impl TimerWheel {
+    /// Non-blocking async sleep scoped to `ctx`'s fiber.
+    ///
+    /// Resolves to `true` when `delay` elapses, or `false` if the owning
+    /// fiber unloads or the wheel shuts down before `delay` elapses.
+    pub fn sleep_async(&self, ctx: &Context, delay: Duration) -> BoxFuture<'static, bool> {
+        let waiter = Arc::new(Mutex::new(SleepWaiter {
+            done: None,
+            waker: None,
+        }));
+        let cb_waiter = Arc::clone(&waiter);
+        let task = Arc::new(Task {
+            id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
+            cancelled: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            callback: Mutex::new(Some(Box::new(move || {
+                cb_waiter.lock().unwrap().complete(true);
+            }))),
+            interval: None,
+            done: Mutex::new(None),
+            effect: Mutex::new(None),
+            inflight: Mutex::new(false),
+            inflight_signal: Condvar::new(),
+        });
+        let cancel_waiter = Arc::clone(&waiter);
+        let effect_task = Arc::clone(&task);
+        let handle = match ctx.effect("timer/sleep_async", move |_| {
+            let disposer: Disposer = Box::new(move || {
+                effect_task.cancel();
+                cancel_waiter.lock().unwrap().complete(false);
+                let _ = effect_task.effect.lock().unwrap().take();
+            });
+            Ok(Some(disposer))
+        }) {
+            Ok(handle) => handle,
+            Err(_) => return Box::pin(async { false }),
+        };
+        *task.effect.lock().unwrap() = Some(handle.clone());
+        self.schedule(delay, Arc::clone(&task));
+        if task.cancelled.load(Ordering::SeqCst) {
+            waiter.lock().unwrap().complete(false);
+        }
+        Box::pin(AsyncSleepFuture {
+            waiter,
+            task,
+            effect: Some(handle),
+        })
+    }
 }
 
 impl TimerContextExt for Context {
@@ -520,6 +628,13 @@ impl TimerContextExt for Context {
             .unwrap_or(SleepOutcome::Cancelled);
         handle.dispose();
         Ok(outcome)
+    }
+
+    fn sleep_async(&self, delay: Duration) -> BoxFuture<'static, bool> {
+        let Some(wheel) = self.timer_wheel() else {
+            return Box::pin(async { false });
+        };
+        wheel.sleep_async(self, delay)
     }
 }
 

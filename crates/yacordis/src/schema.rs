@@ -192,6 +192,112 @@ impl Schema {
         apply_defaults(self, &mut resolved);
         Ok(resolved)
     }
+
+    /// Schema-aware config merge (`Config.merge` parity): merges `overlay`
+    /// onto `base` recursively for object nodes while replacing scalars,
+    /// arrays, and enums. Absent keys in `overlay` inherit from `base`.
+    #[must_use]
+    pub fn merge(&self, base: &Value, overlay: &Value) -> Value {
+        merge_with_schema(self, base, overlay)
+    }
+
+    /// Merge a sequence of config layers from lowest precedence to highest
+    /// precedence, then validate and resolve defaults.
+    pub fn resolve_merged(&self, layers: &[&Value]) -> Result<Value, Vec<Diagnostic>> {
+        let Some((first, rest)) = layers.split_first() else {
+            return self.resolve(&Value::Null);
+        };
+        let mut merged = (*first).clone();
+        for layer in rest {
+            merged = self.merge(&merged, layer);
+        }
+        self.resolve(&merged)
+    }
+
+    /// Combine two object schemas: fields from `other` are merged into
+    /// `self` (matching field names are overridden by `other`), and
+    /// `allow_unknown` is enabled if either schema allows unknown fields.
+    /// For non-object schemas, `other` wins.
+    #[must_use]
+    pub fn combine(&self, other: &Schema) -> Schema {
+        match (self.node.as_ref(), other.node.as_ref()) {
+            (
+                Node::Object {
+                    fields: base_fields,
+                    allow_unknown: base_unknown,
+                },
+                Node::Object {
+                    fields: extra_fields,
+                    allow_unknown: extra_unknown,
+                },
+            ) => {
+                let mut fields = base_fields.clone();
+                for extra in extra_fields {
+                    if let Some(existing) = fields.iter_mut().find(|f| f.name == extra.name) {
+                        *existing = extra.clone();
+                    } else {
+                        fields.push(extra.clone());
+                    }
+                }
+                Schema::of(Node::Object {
+                    fields,
+                    allow_unknown: *base_unknown || *extra_unknown,
+                })
+            }
+            _ => other.clone(),
+        }
+    }
+}
+
+/// Recursively merge two JSON configuration values (`Config.merge` parity).
+///
+/// When both `base` and `overlay` are JSON objects, keys are merged
+/// recursively with `overlay` winning on conflicts; otherwise `overlay`
+/// replaces `base`.
+#[must_use]
+pub fn merge_config(base: &Value, overlay: &Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(base_map), Value::Object(overlay_map)) => {
+            let mut merged = base_map.clone();
+            for (key, value) in overlay_map {
+                match merged.get(key) {
+                    Some(existing) if existing.is_object() && value.is_object() => {
+                        merged.insert(key.clone(), merge_config(existing, value));
+                    }
+                    _ => {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            Value::Object(merged)
+        }
+        _ => overlay.clone(),
+    }
+}
+
+fn merge_with_schema(schema: &Schema, base: &Value, overlay: &Value) -> Value {
+    match (schema.node.as_ref(), base, overlay) {
+        (Node::Object { fields, .. }, Value::Object(base_map), Value::Object(overlay_map)) => {
+            let mut merged = base_map.clone();
+            for (key, value) in overlay_map {
+                let field_schema = fields.iter().find(|f| &f.name == key).map(|f| &f.schema);
+                match (merged.get(key), field_schema) {
+                    (Some(existing), Some(sub)) => {
+                        merged.insert(key.clone(), merge_with_schema(sub, existing, value));
+                    }
+                    (Some(existing), None) if existing.is_object() && value.is_object() => {
+                        merged.insert(key.clone(), merge_config(existing, value));
+                    }
+                    _ => {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            Value::Object(merged)
+        }
+        (Node::Any, _, _) => merge_config(base, overlay),
+        _ => overlay.clone(),
+    }
 }
 
 /// Builder for an object schema.
