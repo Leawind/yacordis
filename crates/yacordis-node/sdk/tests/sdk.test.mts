@@ -1,0 +1,317 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import type { WireFrame } from '../dist/protocol.mjs'
+import {
+  Context,
+  type ContextFiber,
+  type FiberState,
+  type InjectDeclaration,
+  logLevel,
+  normalizeComponent,
+  normalizeInject,
+  type RuntimeBridge,
+  Service,
+  type StandardSchemaV1,
+  validateConfig,
+} from '../dist/sdk.mjs'
+
+interface RecordedCall {
+  op: string
+  params: Record<string, unknown>
+  ctxId: number
+  binary?: Buffer
+}
+
+class MockRuntime implements RuntimeBridge {
+  calls: RecordedCall[] = []
+  disposedHandles: number[] = []
+  disposedFibers: number[] = []
+  handlers = new Map<string, (args: unknown, caller?: Context) => unknown>()
+  services = new Map<string, unknown>()
+  #nextHandle = 1
+  #nextRpc = 1
+  #nextCtx = 2
+  #nextCb = 1
+  callbacks = new Map<number, unknown>()
+
+  nextHandleId(): number {
+    return this.#nextHandle++
+  }
+
+  nextRpcId(): number {
+    return this.#nextRpc++
+  }
+
+  nextContextId(): number {
+    const id = this.#nextCtx
+    this.#nextCtx += 2
+    return id
+  }
+
+  currentCaller(): Context | undefined {
+    return undefined
+  }
+
+  registerCallback(entry: unknown): number {
+    const id = this.#nextCb++
+    this.callbacks.set(id, entry)
+    return id
+  }
+
+  inheritContextSignal(_newCtxId: number, _parentCtxId: number): void {}
+
+  async callRaw(
+    op: string,
+    params: Record<string, unknown>,
+    ctxId: number,
+    binary?: Buffer,
+  ): Promise<WireFrame> {
+    this.calls.push({ op, params, ctxId, binary })
+    if (op === 'blob_read') {
+      const ref = params.reference as { $blob: number }
+      if (ref.$blob === 99) {
+        return { header: { value: { found: false } }, binary: Buffer.alloc(0) }
+      }
+      return { header: { value: { found: true } }, binary: Buffer.from([10, 20, 30]) }
+    }
+    return { header: { value: undefined }, binary: Buffer.alloc(0) }
+  }
+
+  async call(
+    op: string,
+    params: Record<string, unknown>,
+    ctxId: number,
+    binary?: Buffer,
+  ): Promise<unknown> {
+    this.calls.push({ op, params, ctxId, binary })
+    if (op === 'provide' || op === 'set') {
+      this.services.set(String(params.name), params.value)
+      return undefined
+    }
+    if (op === 'get') {
+      const name = String(params.name)
+      return this.services.has(name)
+        ? { found: true, value: this.services.get(name) }
+        : { found: false }
+    }
+    if (op === 'has') {
+      return this.services.has(String(params.name))
+    }
+    if (op === 'bail') {
+      const handler = this.handlers.get(String(params.name))
+      if (!handler) return { bailed: false }
+      const value = await handler(params.args)
+      return value === undefined ? { bailed: false } : { bailed: true, value }
+    }
+    if (op === 'blob_write') {
+      return { $blob: 7, len: binary?.byteLength ?? 0 }
+    }
+    if (op === 'blob_release') {
+      return true
+    }
+    return undefined
+  }
+
+  async callOptimistic(
+    op: string,
+    params: Record<string, unknown>,
+    ctxId: number,
+  ): Promise<unknown> {
+    if (op === 'on') {
+      const cb = this.callbacks.get(Number(params.callback_id)) as (args: unknown) => unknown
+      this.handlers.set(String(params.name), cb)
+    }
+    return await this.call(op, params, ctxId)
+  }
+
+  async disposeHandle(handleId: number): Promise<boolean> {
+    this.disposedHandles.push(handleId)
+    return true
+  }
+
+  async disposeFiber(handleId: number): Promise<boolean> {
+    this.disposedFibers.push(handleId)
+    return true
+  }
+
+  async updateFiber(_handleId: number, _config: unknown): Promise<void> {}
+  async setFiberInject(_handleId: number, _deps: InjectDeclaration): Promise<void> {}
+  async fiberState(_handleId: number): Promise<FiberState> {
+    return 'active'
+  }
+}
+
+function makeTestContext(runtime: MockRuntime): Context {
+  const controller = new AbortController()
+  const fiber: ContextFiber = {
+    signal: controller.signal,
+    middleware: () => {
+      throw new Error('unused')
+    },
+    onUpdate: () => {
+      throw new Error('unused')
+    },
+    setInject: async () => {},
+  }
+  return new Context(runtime, 1, fiber)
+}
+
+test('normalizeInject handles all accepted shapes and rejects invalid input', () => {
+  assert.deepEqual(normalizeInject(null), { required: [], optional: [] })
+  assert.deepEqual(normalizeInject(undefined), { required: [], optional: [] })
+  assert.deepEqual(normalizeInject(['db', 'cache']), { required: ['db', 'cache'], optional: [] })
+  assert.deepEqual(normalizeInject({ required: ['db'], optional: ['metrics'] }), {
+    required: ['db'],
+    optional: ['metrics'],
+  })
+  assert.deepEqual(normalizeInject({ db: true, cache: false, logger: {} }), {
+    required: ['db', 'logger'],
+    optional: ['cache'],
+  })
+  assert.throws(() => normalizeInject('db' as unknown as InjectDeclaration), TypeError)
+})
+
+test('normalizeComponent handles module, object, function, and class shapes', async () => {
+  const runtime = new MockRuntime()
+  const ctx = makeTestContext(runtime)
+
+  const modShape = normalizeComponent({
+    name: 'mod',
+    inject: ['db'],
+    provides: ['svc'],
+    apply: (_c: Context, cfg: { v: number }) => cfg.v + 1,
+  })
+  assert.deepEqual(modShape.manifest, {
+    name: 'mod',
+    inject: { required: ['db'], optional: [] },
+    provides: ['svc'],
+  })
+  assert.equal(modShape.apply(ctx, { v: 41 }), 42)
+
+  const objShape = normalizeComponent({
+    default: {
+      name: 'obj',
+      apply: () => 'ok',
+    },
+  })
+  assert.equal(objShape.manifest.name, 'obj')
+  assert.equal(objShape.apply(ctx, null), 'ok')
+
+  const fnShape = normalizeComponent(function myFn(_c: Context, cfg: string) {
+    return cfg.toUpperCase()
+  })
+  assert.equal(fnShape.manifest.name, 'myFn')
+  assert.equal(fnShape.apply(ctx, 'hi'), 'HI')
+
+  let initialized = false
+  class MyService {
+    static name = 'my-svc'
+    async [Service.init]() {
+      initialized = true
+      return 'ready'
+    }
+  }
+  const clsShape = normalizeComponent(MyService)
+  assert.equal(await clsShape.apply(ctx, null), 'ready')
+  assert.equal(initialized, true)
+
+  assert.throws(() => normalizeComponent(123), TypeError)
+  assert.throws(() => normalizeComponent({ provides: 'not-array', apply: () => {} }), TypeError)
+})
+
+test('validateConfig supports Standard Schema v1 sync/async and function schemas', async () => {
+  assert.deepEqual(await validateConfig(null, { a: 1 }), { a: 1 })
+
+  const syncSchema: StandardSchemaV1<{ n: number }> = {
+    '~standard': {
+      version: 1,
+      vendor: 'test',
+      validate(value) {
+        if (typeof value === 'object' && value !== null && 'n' in value && typeof value.n === 'number') {
+          return { value: { n: value.n * 2 } }
+        }
+        return {
+          issues: [{ message: 'expected number', path: ['nested', { key: 'n' }] }],
+        }
+      },
+    },
+  }
+  assert.deepEqual(await validateConfig(syncSchema, { n: 21 }), { n: 42 })
+  await assert.rejects(
+    () => validateConfig(syncSchema, { n: 'bad' }),
+    /config validation failed: at `nested\.n`: expected number/,
+  )
+
+  const asyncSchema: StandardSchemaV1<string> = {
+    '~standard': {
+      version: 1,
+      vendor: 'test',
+      async validate(value) {
+        return typeof value === 'string'
+          ? { value: value.trim() }
+          : { issues: [{ message: 'must be string' }] }
+      },
+    },
+  }
+  assert.equal(await validateConfig(asyncSchema, ' ok '), 'ok')
+  await assert.rejects(() => validateConfig(asyncSchema, 42), /must be string/)
+
+  assert.equal(await validateConfig(async (v: unknown) => `${String(v)}!`, 'yo'), 'yo!')
+})
+
+test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and blobs', async () => {
+  const runtime = new MockRuntime()
+  const ctx = makeTestContext(runtime)
+
+  await ctx.provideService('math', {
+    add(a: number, b: number) {
+      return a + b
+    },
+    fail() {
+      throw new Error('boom')
+    },
+  })
+  const math = ctx.service<{ add(a: number, b: number): number; fail(): void; missing(): void }>('math')
+  assert.equal((math as unknown as Record<string, unknown>).then, undefined)
+  assert.equal((math as unknown as Record<string, unknown>).toJSON, undefined)
+  assert.equal(await math.add(20, 22), 42)
+  await assert.rejects(() => math.fail(), /boom/)
+  await assert.rejects(() => math.missing(), /unknown method "missing"/)
+
+  const eff1 = ctx.effect(() => {})
+  const eff2 = ctx.effect('labeled', () => {})
+  await eff1()
+  await eff2()
+  assert.equal(runtime.disposedHandles.length, 2)
+
+  ctx.log('warn', 'hello', 'unit')
+  ctx.log(logLevel.ERROR, 'err')
+  assert.equal(
+    runtime.calls.find((c) => c.op === 'log' && c.params.message === 'hello')?.params.level,
+    logLevel.WARN,
+  )
+
+  const backing = new Uint8Array([0, 1, 2, 3, 4, 5])
+  const sub = backing.subarray(2, 5)
+  const blobRef = await ctx.writeBlob(sub)
+  assert.deepEqual(blobRef, { $blob: 7, len: 3 })
+  assert.deepEqual(runtime.calls.find((c) => c.op === 'blob_write')?.binary, Buffer.from([2, 3, 4]))
+
+  const readOk = await ctx.readBlob(blobRef)
+  assert.deepEqual(readOk, new Uint8Array([10, 20, 30]))
+  assert.equal(await ctx.readBlob({ $blob: 99, len: 0 }), undefined)
+  await assert.rejects(() => ctx.writeBlob('bad' as unknown as Uint8Array), TypeError)
+
+  const isolated = ctx.isolate('db')
+  await isolated.has('db')
+  assert.equal(runtime.calls.find((c) => c.op === 'has')?.ctxId, 2)
+
+  // Awaiting disposables and fiber handles must resolve cleanly without
+  // infinite thenable unwrapping.
+  const off = await ctx.on('ping', () => {})
+  assert.equal(await off(), true)
+  const fiberHandle = await ctx.use({ apply: () => {} })
+  assert.equal(await fiberHandle.state(), 'active')
+  assert.equal(await fiberHandle.dispose(), true)
+})

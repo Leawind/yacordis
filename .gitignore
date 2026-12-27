@@ -33,3 +33,5 @@ AGENTS-*.md
 .vs/
 target/
 node_modules/
+crates/yacordis-node/sdk/dist/
+crates/yacordis-node/sdk/dist-tests/

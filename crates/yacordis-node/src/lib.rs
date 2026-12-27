@@ -15,9 +15,9 @@ use std::sync::OnceLock;
 pub use yacordis_ipc::{IpcComponentHost, IpcError, IpcOptions, LogSink, TransportKind, log_level};
 pub use yacordis_loader::{ComponentManifest, UnloadError};
 
-const PROTOCOL_MJS: &str = include_str!("../runtime/protocol.mjs");
-const SDK_MJS: &str = include_str!("../runtime/sdk.mjs");
-const RUNNER_MJS: &str = include_str!("../runtime/runner.mjs");
+const PROTOCOL_MJS: &str = include_str!("../sdk/dist/protocol.mjs");
+const SDK_MJS: &str = include_str!("../sdk/dist/sdk.mjs");
+const RUNNER_MJS: &str = include_str!("../sdk/dist/runner.mjs");
 
 /// Metadata returned by [`NodeLoader::detect_node`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,29 +215,4 @@ fn write_if_missing_atomic(target: &Path, bytes: &[u8]) -> Result<(), IpcError> 
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    #[test]
-    fn embedded_runtime_matches_packages_yacordis_sdk() {
-        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sdk_src = crate_dir.join("../../packages/yacordis-sdk/src");
-        for (name, embedded) in [
-            ("protocol.mjs", super::PROTOCOL_MJS),
-            ("sdk.mjs", super::SDK_MJS),
-            ("runner.mjs", super::RUNNER_MJS),
-        ] {
-            let disk = std::fs::read_to_string(sdk_src.join(name))
-                .unwrap_or_else(|e| panic!("failed to read {name}: {e}"));
-            let norm_disk = disk.replace("\r\n", "\n");
-            let norm_embedded = embedded.replace("\r\n", "\n");
-            assert_eq!(
-                norm_embedded, norm_disk,
-                "embedded runtime/{name} drifted from packages/yacordis-sdk/src/{name}"
-            );
-        }
-    }
 }

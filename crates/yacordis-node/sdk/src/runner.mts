@@ -10,9 +10,22 @@ import {
   connectEndpoint,
   FrameReader,
   PROTOCOL_VERSION,
+  type WireFrame,
+  type WireHeader,
   writeFrame,
 } from './protocol.mjs'
-import { Context, normalizeComponent, normalizeInject, validateConfig } from './sdk.mjs'
+import {
+  Context,
+  type ContextFiber,
+  type FiberState,
+  type InjectDeclaration,
+  type MiddlewareHandler,
+  type MiddlewareOptions,
+  normalizeComponent,
+  type NormalizedComponent,
+  normalizeInject,
+  validateConfig,
+} from './sdk.mjs'
 
 const SDK_SPECIFIER = '@yacordis/sdk'
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -30,8 +43,71 @@ if (typeof module.registerHooks === 'function') {
   })
 }
 
-async function flushPending(pendingOps) {
-  let firstError = null
+interface PendingReply {
+  resolve: (frame: WireFrame) => void
+  reject: (err: Error) => void
+}
+
+interface InvokeStore {
+  frameId: number
+  signal: AbortSignal
+  pendingOps: Promise<unknown>[]
+  callerCtx: Context | undefined
+}
+
+interface WelcomeMessage extends WireHeader {
+  type: 'welcome'
+  protocol: number
+}
+
+interface HostReplyMessage extends WireHeader {
+  type: 'host_reply'
+  req_id: number
+  ok: boolean
+  error?: string
+  value?: unknown
+}
+
+interface InvokeMessage extends WireHeader {
+  type: 'invoke'
+  frame_id: number
+  kind: 'apply' | 'effect' | 'listener' | 'middleware' | 'disposer'
+  callback_id: number
+  ctx_id: number
+  caller_ctx_id?: number
+  args: unknown
+}
+
+interface CancelMessage extends WireHeader {
+  type: 'cancel'
+  frame_id?: number
+  ctx_id?: number
+}
+
+interface DropCallbackMessage extends WireHeader {
+  type: 'drop_callback'
+  callback_id: number
+}
+
+interface ShutdownMessage extends WireHeader {
+  type: 'shutdown'
+}
+
+type IncomingMessage =
+  | HostReplyMessage
+  | InvokeMessage
+  | CancelMessage
+  | DropCallbackMessage
+  | ShutdownMessage
+  | WireHeader
+
+interface RegisteredComponent {
+  apply: (ctx: Context, config: unknown) => unknown
+  configSchema: unknown
+}
+
+async function flushPending(pendingOps: Promise<unknown>[]): Promise<void> {
+  let firstError: unknown = null
   while (pendingOps.length > 0) {
     const batch = pendingOps.splice(0, pendingOps.length)
     const results = await Promise.allSettled(batch)
@@ -46,7 +122,7 @@ async function flushPending(pendingOps) {
   }
 }
 
-function formatError(err) {
+function formatError(err: unknown): string {
   if (err instanceof Error) {
     return err.message || String(err)
   }
@@ -54,60 +130,63 @@ function formatError(err) {
 }
 
 class GuestRuntime {
-  #socket
-  #als = new AsyncLocalStorage()
+  #socket: Parameters<typeof writeFrame>[0] & { end: (cb?: () => void) => void }
+  #als = new AsyncLocalStorage<InvokeStore>()
   #nextReqId = 1
   #nextHandleId = 1
   #nextCallbackId = 1
   #nextRpcId = 1
   // Guest mints even context ids (2, 4, 6, ...); host mints odd (1, 3, 5, ...).
   #nextCtxId = 2
-  #pendingReplies = new Map()
-  #callbacks = new Map()
-  #frameControllers = new Map()
-  #ctxControllers = new Map()
-  #ctxToRoot = new Map()
-  #ownCtxIds = new Set()
-  #rootComponent
+  #pendingReplies = new Map<number, PendingReply>()
+  #callbacks = new Map<number, unknown>()
+  #frameControllers = new Map<number, AbortController>()
+  #ctxControllers = new Map<number, AbortController>()
+  #ctxToRoot = new Map<number, number>()
+  #ownCtxIds = new Set<number>()
+  #rootComponent: NormalizedComponent
   #shuttingDown = false
 
-  constructor(socket, rootComponent) {
+  constructor(
+    socket: Parameters<typeof writeFrame>[0] & { end: (cb?: () => void) => void },
+    rootComponent: NormalizedComponent,
+  ) {
     this.#socket = socket
     this.#rootComponent = rootComponent
   }
 
-  nextHandleId() {
+  nextHandleId(): number {
     return this.#nextHandleId++
   }
 
-  nextRpcId() {
+  nextRpcId(): number {
     return this.#nextRpcId++
   }
 
-  currentCaller() {
+  currentCaller(): Context | undefined {
     const store = this.#als.getStore()
     return store ? store.callerCtx : undefined
   }
 
-  nextContextId() {
+  nextContextId(): number {
     const id = this.#nextCtxId
     this.#nextCtxId += 2
     return id
   }
 
-  registerCallback(entry) {
+  registerCallback(entry: unknown): number {
     const id = this.#nextCallbackId++
     this.#callbacks.set(id, entry)
     return id
   }
 
-  inheritContextSignal(newCtxId, parentCtxId) {
+  inheritContextSignal(newCtxId: number, parentCtxId: number): void {
     const rootId = this.#ctxToRoot.get(parentCtxId) ?? parentCtxId
     this.#ctxToRoot.set(newCtxId, rootId)
     this.#ownCtxIds.add(newCtxId)
   }
 
-  #getContextController(ctxId) {
+  #getContextController(ctxId: number): AbortController {
     const rootId = this.#ctxToRoot.get(ctxId) ?? ctxId
     let controller = this.#ctxControllers.get(rootId)
     if (!controller) {
@@ -117,21 +196,27 @@ class GuestRuntime {
     return controller
   }
 
-  #makeContext(ctxId, { isTransient = false } = {}) {
+  #makeContext(ctxId: number, { isTransient = false }: { isTransient?: boolean } = {}): Context {
     const controller = this.#getContextController(ctxId)
-    const runtime = this
-    const fiber = Object.freeze({
+    const fiber: ContextFiber = Object.freeze({
       signal: controller.signal,
-      middleware(name, handler, options = {}) {
-        const ctx = new Context(runtime, ctxId, fiber)
+      middleware: <Value = unknown, Ret = Value>(
+        name: string,
+        handler: MiddlewareHandler<Value, Ret>,
+        options: Omit<MiddlewareOptions, 'scope'> = {},
+      ) => {
+        const ctx = new Context(this, ctxId, fiber)
         return ctx.middleware(name, handler, { ...options, scope: 'fiber' })
       },
-      onUpdate(handler, options = {}) {
-        const ctx = new Context(runtime, ctxId, fiber)
+      onUpdate: <Config = unknown, Ret = Config>(
+        handler: MiddlewareHandler<Config, Ret>,
+        options: Omit<MiddlewareOptions, 'scope'> = {},
+      ) => {
+        const ctx = new Context(this, ctxId, fiber)
         return ctx.middleware('update', handler, { ...options, scope: 'fiber' })
       },
-      setInject(deps) {
-        return runtime.setContextInject(ctxId, deps)
+      setInject: (deps: InjectDeclaration) => {
+        return this.setContextInject(ctxId, deps)
       },
     })
     if (!isTransient) {
@@ -140,7 +225,12 @@ class GuestRuntime {
     return new Context(this, ctxId, fiber)
   }
 
-  callRaw(op, params, ctxId, binary) {
+  callRaw(
+    op: string,
+    params: Record<string, unknown>,
+    ctxId: number,
+    binary?: Buffer,
+  ): Promise<WireFrame> {
     if (this.#shuttingDown) {
       return Promise.reject(new Error('component host is shutting down'))
     }
@@ -164,12 +254,17 @@ class GuestRuntime {
     })
   }
 
-  async call(op, params, ctxId, binary) {
+  async call(
+    op: string,
+    params: Record<string, unknown>,
+    ctxId: number,
+    binary?: Buffer,
+  ): Promise<unknown> {
     const { header } = await this.callRaw(op, params, ctxId, binary)
     return header ? header.value : undefined
   }
 
-  callOptimistic(op, params, ctxId) {
+  callOptimistic(op: string, params: Record<string, unknown>, ctxId: number): Promise<unknown> {
     const promise = this.call(op, params, ctxId)
     promise.catch(() => {})
     const store = this.#als.getStore()
@@ -179,64 +274,64 @@ class GuestRuntime {
     return promise
   }
 
-  async disposeHandle(handleId) {
+  async disposeHandle(handleId: number): Promise<boolean> {
     return Boolean(await this.call('dispose_handle', { handle_id: handleId }, 0))
   }
 
-  async disposeFiber(handleId) {
+  async disposeFiber(handleId: number): Promise<boolean> {
     return Boolean(await this.call('fiber_dispose', { handle_id: handleId }, 0))
   }
 
-  async updateFiber(handleId, config) {
+  async updateFiber(handleId: number, config: unknown): Promise<void> {
     await this.call('fiber_update', { handle_id: handleId, config }, 0)
   }
 
-  async setFiberInject(handleId, deps) {
+  async setFiberInject(handleId: number, deps: InjectDeclaration): Promise<void> {
     await this.call('fiber_set_inject', { handle_id: handleId, inject: normalizeInject(deps) }, 0)
   }
 
-  async setContextInject(ctxId, deps) {
+  async setContextInject(ctxId: number, deps: InjectDeclaration): Promise<void> {
     await this.call('fiber_set_inject', { inject: normalizeInject(deps) }, ctxId)
   }
 
-  async fiberState(handleId) {
+  async fiberState(handleId: number): Promise<FiberState> {
     const state = await this.call('fiber_state', { handle_id: handleId }, 0)
-    return state ?? 'disposed'
+    return (state as FiberState | undefined) ?? 'disposed'
   }
 
-  handleMessage(header, binary) {
+  handleMessage(header: IncomingMessage, binary: Buffer): void {
     switch (header.type) {
       case 'host_reply': {
-        const pending = this.#pendingReplies.get(header.req_id)
+        const msg = header as HostReplyMessage
+        const pending = this.#pendingReplies.get(msg.req_id)
         if (!pending) return
-        this.#pendingReplies.delete(header.req_id)
-        if (header.ok) {
-          pending.resolve({ header, binary })
+        this.#pendingReplies.delete(msg.req_id)
+        if (msg.ok) {
+          pending.resolve({ header: msg, binary })
         } else {
-          pending.reject(new Error(header.error || 'host call failed'))
+          pending.reject(new Error(msg.error || 'host call failed'))
         }
         break
       }
       case 'invoke': {
-        void this.#handleInvoke(header)
+        void this.#handleInvoke(header as InvokeMessage)
         break
       }
       case 'cancel': {
-        if (header.frame_id && this.#frameControllers.has(header.frame_id)) {
-          this.#frameControllers.get(header.frame_id).abort()
+        const msg = header as CancelMessage
+        if (msg.frame_id) {
+          this.#frameControllers.get(msg.frame_id)?.abort()
         }
-        if (header.ctx_id !== undefined) {
-          const rootId = this.#ctxToRoot.get(header.ctx_id) ?? header.ctx_id
-          const controller = this.#ctxControllers.get(rootId)
-          if (controller) {
-            controller.abort()
-          }
+        if (msg.ctx_id !== undefined) {
+          const rootId = this.#ctxToRoot.get(msg.ctx_id) ?? msg.ctx_id
+          this.#ctxControllers.get(rootId)?.abort()
         }
         break
       }
       case 'drop_callback': {
-        if (header.callback_id !== 0) {
-          this.#callbacks.delete(header.callback_id)
+        const msg = header as DropCallbackMessage
+        if (msg.callback_id !== 0) {
+          this.#callbacks.delete(msg.callback_id)
         }
         break
       }
@@ -249,7 +344,7 @@ class GuestRuntime {
     }
   }
 
-  async #handleInvoke(msg) {
+  async #handleInvoke(msg: InvokeMessage): Promise<void> {
     const {
       frame_id: frameId,
       kind,
@@ -260,12 +355,12 @@ class GuestRuntime {
     } = msg
     const frameController = new AbortController()
     this.#frameControllers.set(frameId, frameController)
-    const pendingOps = []
+    const pendingOps: Promise<unknown>[] = []
     const isTransientCaller = callerCtxId !== undefined && callerCtxId !== ctxId && !this.#ownCtxIds.has(callerCtxId)
     const callerCtx = callerCtxId !== undefined
       ? this.#makeContext(callerCtxId, { isTransient: isTransientCaller })
       : undefined
-    const store = {
+    const store: InvokeStore = {
       frameId,
       signal: frameController.signal,
       pendingOps,
@@ -279,9 +374,9 @@ class GuestRuntime {
           this.#ctxToRoot.set(ctxId, ctxId)
           this.#ctxControllers.set(ctxId, new AbortController())
 
-          const component = callbackId === 0
+          const component = (callbackId === 0
             ? this.#rootComponent
-            : this.#callbacks.get(callbackId)
+            : this.#callbacks.get(callbackId)) as RegisteredComponent | undefined
           if (!component) {
             throw new Error(`unknown component callback id ${callbackId}`)
           }
@@ -297,7 +392,7 @@ class GuestRuntime {
           if (typeof setup !== 'function') {
             throw new Error(`unknown effect callback id ${callbackId}`)
           }
-          const ret = await setup()
+          const ret: unknown = await setup()
           await flushPending(pendingOps)
           const disposers = this.#collectDisposers(ret)
           return { ok: true, disposers }
@@ -308,7 +403,7 @@ class GuestRuntime {
           if (typeof listener !== 'function') {
             throw new Error(`unknown listener callback id ${callbackId}`)
           }
-          const ret = await listener(args, callerCtx)
+          const ret: unknown = await listener(args, callerCtx)
           await flushPending(pendingOps)
           if (ret !== undefined && ret !== null) {
             return { ok: true, bailed: true, value: ret }
@@ -321,11 +416,11 @@ class GuestRuntime {
           if (typeof handler !== 'function') {
             throw new Error(`unknown middleware callback id ${callbackId}`)
           }
-          const next = async (...nextArgs) => {
+          const next = async (...nextArgs: unknown[]) => {
             const nextValue = nextArgs.length > 0 ? nextArgs[0] : args
             return await this.call('middleware_next', { value: nextValue }, ctxId)
           }
-          const ret = await handler(args, next, callerCtx)
+          const ret: unknown = await handler(args, next, callerCtx)
           await flushPending(pendingOps)
           return { ok: true, value: ret === undefined ? null : ret }
         }
@@ -340,7 +435,7 @@ class GuestRuntime {
           return { ok: true }
         }
 
-        throw new Error(`unknown invoke kind: ${kind}`)
+        throw new Error(`unknown invoke kind: ${String(kind)}`)
       })
 
       if (!this.#shuttingDown) {
@@ -366,14 +461,14 @@ class GuestRuntime {
       }
     } finally {
       this.#frameControllers.delete(frameId)
-      if (isTransientCaller) {
+      if (isTransientCaller && callerCtxId !== undefined) {
         this.#ctxControllers.delete(callerCtxId)
         this.#ctxToRoot.delete(callerCtxId)
       }
     }
   }
 
-  #normalizeApplyReturn(ret) {
+  #normalizeApplyReturn(ret: unknown): Record<string, unknown> {
     const disposers = this.#collectDisposers(ret)
     if (disposers.length > 0) {
       return { ok: true, disposers }
@@ -381,12 +476,12 @@ class GuestRuntime {
     return { ok: true }
   }
 
-  #collectDisposers(ret) {
+  #collectDisposers(ret: unknown): number[] {
     if (typeof ret === 'function') {
       return [this.registerCallback(ret)]
     }
     if (Array.isArray(ret)) {
-      const ids = []
+      const ids: number[] = []
       for (const item of ret) {
         if (typeof item === 'function') {
           ids.push(this.registerCallback(item))
@@ -397,7 +492,7 @@ class GuestRuntime {
     return []
   }
 
-  #shutdown() {
+  #shutdown(): void {
     if (this.#shuttingDown) return
     this.#shuttingDown = true
     for (const controller of this.#frameControllers.values()) {
@@ -422,7 +517,7 @@ class GuestRuntime {
   }
 }
 
-async function main() {
+async function main(): Promise<void> {
   const entryPath = process.argv[2]
   if (!entryPath) {
     throw new Error('missing component entry path argument')
@@ -438,7 +533,7 @@ async function main() {
   }
 
   const absoluteEntry = path.resolve(entryPath)
-  const mod = await import(pathToFileURL(absoluteEntry).href)
+  const mod: unknown = await import(pathToFileURL(absoluteEntry).href)
   const rootComponent = normalizeComponent(mod)
 
   const socket = await connectEndpoint(endpoint)
@@ -446,8 +541,8 @@ async function main() {
   const reader = new FrameReader()
   let welcomed = false
 
-  const welcomePromise = new Promise((resolve, reject) => {
-    const onError = (err) => reject(err)
+  const welcomePromise = new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => reject(err)
     const onClose = () => {
       if (!welcomed) {
         reject(new Error('IPC socket closed before welcome'))
@@ -457,8 +552,8 @@ async function main() {
     }
     socket.on('error', onError)
     socket.on('close', onClose)
-    socket.on('data', (chunk) => {
-      let frames
+    socket.on('data', (chunk: Buffer) => {
+      let frames: WireFrame[]
       try {
         frames = reader.push(chunk)
       } catch (err) {
@@ -471,12 +566,13 @@ async function main() {
       }
       for (const frame of frames) {
         if (!welcomed) {
-          if (frame.header.type !== 'welcome') {
-            reject(new Error(`expected welcome message, got ${frame.header.type}`))
+          const msg = frame.header as Partial<WelcomeMessage>
+          if (msg.type !== 'welcome') {
+            reject(new Error(`expected welcome message, got ${String(msg.type)}`))
             return
           }
-          if (frame.header.protocol !== PROTOCOL_VERSION) {
-            reject(new Error(`protocol mismatch in welcome: ${frame.header.protocol}`))
+          if (msg.protocol !== PROTOCOL_VERSION) {
+            reject(new Error(`protocol mismatch in welcome: ${String(msg.protocol)}`))
             return
           }
           welcomed = true

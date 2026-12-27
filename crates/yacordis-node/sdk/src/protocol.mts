@@ -3,14 +3,24 @@
 
 import net from 'node:net'
 
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 1 as const
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024
 
-const EMPTY_BUFFER = Buffer.alloc(0)
+export type WireHeader = Record<string, unknown>
 
-export function connectEndpoint(endpoint) {
+export interface WireFrame<H extends WireHeader = WireHeader> {
+  header: H
+  binary: Buffer
+}
+
+export type BinaryInput = Uint8Array | ArrayBufferView | ArrayBuffer
+
+const EMPTY_BUFFER = Buffer.alloc(0)
+const INLINE_BINARY_LIMIT = 65536
+
+export function connectEndpoint(endpoint: string): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
-    let socket
+    let socket: net.Socket
     if (endpoint.startsWith('tcp://')) {
       const rest = endpoint.slice('tcp://'.length)
       const colon = rest.lastIndexOf(':')
@@ -34,7 +44,7 @@ export function connectEndpoint(endpoint) {
       return
     }
 
-    const onError = (err) => {
+    const onError = (err: Error) => {
       socket.off('connect', onConnect)
       reject(err)
     }
@@ -48,21 +58,21 @@ export function connectEndpoint(endpoint) {
 }
 
 export class FrameReader {
-  #chunks = []
+  #chunks: Buffer[] = []
   #buffered = 0
-  #maxBytes
+  #maxBytes: number
 
-  constructor(maxBytes = MAX_FRAME_BYTES) {
+  constructor(maxBytes: number = MAX_FRAME_BYTES) {
     this.#maxBytes = maxBytes
   }
 
-  push(chunk) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+  push(chunk: Buffer | Uint8Array): WireFrame[] {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
     if (buf.byteLength === 0) return []
     this.#chunks.push(buf)
     this.#buffered += buf.byteLength
 
-    const frames = []
+    const frames: WireFrame[] = []
     while (this.#buffered >= 8) {
       const prefix = this.#peek(8)
       const totalLen = prefix.readUInt32BE(0)
@@ -81,15 +91,16 @@ export class FrameReader {
       const jsonBuf = this.#consume(jsonLen)
       const binLen = totalLen - jsonLen
       const binary = binLen > 0 ? this.#consume(binLen) : EMPTY_BUFFER
-      const header = JSON.parse(jsonBuf.toString('utf8'))
+      const header = JSON.parse(jsonBuf.toString('utf8')) as WireHeader
       frames.push({ header, binary })
     }
     return frames
   }
 
-  #peek(length) {
-    if (this.#chunks[0].byteLength >= length) {
-      return this.#chunks[0].subarray(0, length)
+  #peek(length: number): Buffer {
+    const first = this.#chunks[0]
+    if (first && first.byteLength >= length) {
+      return first.subarray(0, length)
     }
     const out = Buffer.allocUnsafe(length)
     let copied = 0
@@ -102,16 +113,19 @@ export class FrameReader {
     return out
   }
 
-  #consume(length) {
+  #consume(length: number): Buffer {
     if (length === 0) return EMPTY_BUFFER
-    if (this.#chunks[0].byteLength === length) {
-      this.#buffered -= length
-      return this.#chunks.shift()
+    const first = this.#chunks[0]
+    if (!first) {
+      return EMPTY_BUFFER
     }
-    if (this.#chunks[0].byteLength > length) {
-      const head = this.#chunks[0]
-      const slice = head.subarray(0, length)
-      this.#chunks[0] = head.subarray(length)
+    if (first.byteLength === length) {
+      this.#buffered -= length
+      return this.#chunks.shift() ?? EMPTY_BUFFER
+    }
+    if (first.byteLength > length) {
+      const slice = first.subarray(0, length)
+      this.#chunks[0] = first.subarray(length)
       this.#buffered -= length
       return slice
     }
@@ -120,6 +134,7 @@ export class FrameReader {
     let copied = 0
     while (copied < length) {
       const head = this.#chunks[0]
+      if (!head) break
       const need = length - copied
       if (head.byteLength <= need) {
         head.copy(out, copied)
@@ -131,16 +146,27 @@ export class FrameReader {
         copied += need
       }
     }
-    this.#buffered -= length
+    this.#buffered -= copied
     return out
   }
 }
 
-export function writeFrame(socket, header, binary = EMPTY_BUFFER) {
+function toBuffer(binary?: BinaryInput): Buffer {
+  if (!binary) return EMPTY_BUFFER
+  if (Buffer.isBuffer(binary)) return binary
+  if (ArrayBuffer.isView(binary)) {
+    return Buffer.from(binary.buffer, binary.byteOffset, binary.byteLength)
+  }
+  return Buffer.from(binary)
+}
+
+export function writeFrame(
+  socket: Pick<net.Socket, 'write'>,
+  header: WireHeader,
+  binary?: BinaryInput,
+): void {
   const jsonBuf = Buffer.from(JSON.stringify(header), 'utf8')
-  const binBuf = binary
-    ? (Buffer.isBuffer(binary) ? binary : Buffer.from(binary.buffer ?? binary, binary.byteOffset ?? 0, binary.byteLength))
-    : EMPTY_BUFFER
+  const binBuf = toBuffer(binary)
   const totalLen = jsonBuf.byteLength + binBuf.byteLength
   const prefix = Buffer.allocUnsafe(8)
   prefix.writeUInt32BE(totalLen, 0)
@@ -148,7 +174,7 @@ export function writeFrame(socket, header, binary = EMPTY_BUFFER) {
 
   if (binBuf.byteLength === 0) {
     socket.write(Buffer.concat([prefix, jsonBuf]))
-  } else if (binBuf.byteLength <= 65536) {
+  } else if (binBuf.byteLength <= INLINE_BINARY_LIMIT) {
     socket.write(Buffer.concat([prefix, jsonBuf, binBuf]))
   } else {
     socket.write(prefix)

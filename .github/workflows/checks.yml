@@ -25,6 +25,20 @@ jobs:
       - run: npm install --global dprint
       - run: dprint check
 
+  sdk:
+    name: sdk (typecheck + lint + test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: crates/yacordis-node/sdk/package-lock.json
+      - run: npm --prefix crates/yacordis-node/sdk ci
+      - run: npm --prefix crates/yacordis-node/sdk run check
+
   test:
     name: clippy + test (${{ matrix.os }})
     strategy:
@@ -35,6 +49,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: crates/yacordis-node/sdk/package-lock.json
+      - run: npm --prefix crates/yacordis-node/sdk ci
+      - run: npm --prefix crates/yacordis-node/sdk run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -50,6 +71,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: crates/yacordis-node/sdk/package-lock.json
+      - run: npm --prefix crates/yacordis-node/sdk ci
+      - run: npm --prefix crates/yacordis-node/sdk run build
       - uses: dtolnay/rust-toolchain@1.85.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
@@ -62,6 +90,13 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: crates/yacordis-node/sdk/package-lock.json
+      - run: npm --prefix crates/yacordis-node/sdk ci
+      - run: npm --prefix crates/yacordis-node/sdk run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps --locked
@@ -85,6 +120,13 @@ jobs:
     if: github.event_name == 'pull_request'
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: crates/yacordis-node/sdk/package-lock.json
+      - run: npm --prefix crates/yacordis-node/sdk ci
+      - run: npm --prefix crates/yacordis-node/sdk run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: obi1kenobi/cargo-semver-checks-action@v2

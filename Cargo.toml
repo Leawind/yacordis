@@ -9,6 +9,17 @@ members = [
   "crates/yacordis-macros",
   "crates/yacordis-node",
   "crates/yacordis-timer",
+  "xtask",
+]
+default-members = [
+  "crates/yacordis",
+  "crates/yacordis-component-api",
+  "crates/yacordis-ipc",
+  "crates/yacordis-loader",
+  "crates/yacordis-logger",
+  "crates/yacordis-macros",
+  "crates/yacordis-node",
+  "crates/yacordis-timer",
 ]
 
 [workspace.package]

@@ -9,11 +9,13 @@ Formatting: `dprint fmt` / `dprint check` (configured in `dprint.json`).
 
 ## Testing
 
-- Default fast regression & invariant gate: `cargo test --workspace --locked`
+- Build `@yacordis/sdk` runtime artifacts before compiling `yacordis-node`: `cargo xtask build-sdk`
+- Default fast regression & invariant gate (builds SDK then runs Rust tests): `cargo xtask test` (or `cargo test --workspace --locked` once built)
 - Heavy soak and isolated rebuild tests are marked `#[ignore = "slow: ..."]` (still compiled by default, skipped during routine runs).
 - Run one suite including slow tests: `cargo test -p <crate> --test <name> -- --include-ignored`
-- Full gate (matches CI): `cargo test --workspace --locked -- --include-ignored`
+- Full gate (matches CI): `cargo xtask test --all` / `cargo xtask check`
 - Loader integration tests share `target/loader-fixtures` via `crates/yacordis-loader/tests/common/mod.rs`; keep `yacordis-component-api` unit tests Miri-clean.
+- TypeScript SDK checks (build, typecheck, lint, unit tests): `cargo xtask check-sdk` (or `npm --prefix crates/yacordis-node/sdk run check`)
 
 ## Concept Mapping (Paper ↔ cordis v4 ↔ yacordis)
 

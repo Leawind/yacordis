@@ -1,0 +1,4 @@
+[[package]]
+name = "yacordis-node"
+# sdk/dist/*.mjs are built in CI before release and intentionally kept out of git.
+publish_allow_dirty = true

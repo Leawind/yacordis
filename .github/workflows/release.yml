@@ -24,6 +24,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: crates/yacordis-node/sdk/package-lock.json
+      - run: npm --prefix crates/yacordis-node/sdk ci
+      - run: npm --prefix crates/yacordis-node/sdk run build
       - uses: dtolnay/rust-toolchain@stable
       - id: crates-io-auth
         uses: rust-lang/crates-io-auth-action@v1

@@ -2,6 +2,15 @@
 name = "yacordis-node"
 version = "0.1.0"
 edition.workspace = true
+include = [
+  "Cargo.toml",
+  "build.rs",
+  "src/**",
+  "tests/**",
+  "sdk/dist/protocol.mjs",
+  "sdk/dist/sdk.mjs",
+  "sdk/dist/runner.mjs",
+]
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
