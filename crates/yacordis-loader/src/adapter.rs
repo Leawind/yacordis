@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use yacordis_component_api::{Callback, RawBuffer, RawCallbacks};
+use yacordis_component_api::{Callback, RawBuffer, RawCallbacks, RawSlice};
 
 use crate::frames::RootFrame;
 use crate::handles::{HandleTable, HostObject};
@@ -118,10 +118,17 @@ impl SendCallback {
             return Invocation::Failed(message.into());
         }
         let mut frame = RootFrame::enter();
-        // Ownership: the trampoline frees `args_buf` (shared allocator);
+        // Borrowed input slice: caller keeps ownership for the call duration;
         // output buffers are freed here after reading.
-        let args_buf =
-            yacordis_component_api::buffer_from_vec(serde_json::to_vec(args).unwrap_or_default());
+        let owned_args = if args.is_null() {
+            None
+        } else {
+            Some(serde_json::to_vec(args).unwrap_or_default())
+        };
+        let args_slice = match &owned_args {
+            Some(bytes) => RawSlice::from_bytes(bytes),
+            None => RawSlice::from_bytes(b"null"),
+        };
         let mut out_json = RawBuffer::EMPTY;
         let mut out_callbacks = RawCallbacks::EMPTY;
         // The thread-local lease covers the whole call, including the
@@ -132,15 +139,12 @@ impl SendCallback {
             None => Self::call(
                 &callback,
                 ctx_handle,
-                args_buf,
+                args_slice,
                 &mut out_json,
                 &mut out_callbacks,
             ),
             Some(lease) => {
                 let Some(_gate) = lease.enter(kind) else {
-                    // Closed library: the args buffer was never delivered,
-                    // so the host frees it itself.
-                    yacordis_component_api::free_buffer(args_buf);
                     return Invocation::Failed("component library is unloaded".into());
                 };
                 // The gate closes when the trampoline returns; everything
@@ -149,7 +153,7 @@ impl SendCallback {
                 Self::call(
                     &callback,
                     ctx_handle,
-                    args_buf,
+                    args_slice,
                     &mut out_json,
                     &mut out_callbacks,
                 )
@@ -187,7 +191,7 @@ impl SendCallback {
     fn call(
         callback: &Callback,
         ctx_handle: u64,
-        args_buf: RawBuffer,
+        args_slice: RawSlice,
         out_json: &mut RawBuffer,
         out_callbacks: &mut RawCallbacks,
     ) -> i32 {
@@ -199,7 +203,7 @@ impl SendCallback {
                 callback.user_data,
                 &HOST_VTABLE,
                 ctx_handle,
-                args_buf,
+                args_slice,
                 out_json,
                 out_callbacks,
             )

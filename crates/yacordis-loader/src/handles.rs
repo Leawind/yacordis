@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 use yacordis::{Context, EffectHandle, FiberHandle, WorkHandle};
 
@@ -52,14 +52,14 @@ fn sweep_locked(state: &mut TableState) -> Vec<HostObject> {
 
 pub(crate) struct HandleTable {
     next: AtomicU64,
-    state: Mutex<TableState>,
+    state: RwLock<TableState>,
 }
 
 impl HandleTable {
     fn new() -> Self {
         Self {
             next: AtomicU64::new(1),
-            state: Mutex::new(TableState {
+            state: RwLock::new(TableState {
                 map: HashMap::new(),
                 sweep_at: SWEEP_FLOOR,
             }),
@@ -75,7 +75,7 @@ impl HandleTable {
     pub(crate) fn insert(&self, object: HostObject) -> u64 {
         let id = self.next_id();
         let removed = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.write().unwrap();
             let removed = if state.map.len() >= state.sweep_at {
                 sweep_locked(&mut state)
             } else {
@@ -96,11 +96,11 @@ impl HandleTable {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.state.lock().unwrap().map.len()
+        self.state.read().unwrap().map.len()
     }
 
     pub(crate) fn context_alive(&self, id: u64) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.read().unwrap();
         matches!(state.map.get(&id), Some(HostObject::Context(ctx)) if ctx.fiber_alive())
     }
 
@@ -109,7 +109,7 @@ impl HandleTable {
     /// the blob table if due. Safe: stale handles resolve to nothing.
     pub(crate) fn sweep_dead_contexts(&self) {
         let removed = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.write().unwrap();
             sweep_locked(&mut state)
         };
         // Drop handles outside the table lock: a dropped context may tear
@@ -122,29 +122,30 @@ impl HandleTable {
     /// are garbage-collected on sight, so the table cannot grow without
     /// bound across install/dispose cycles.
     pub(crate) fn get_context(&self, id: u64) -> Option<Context> {
-        let mut removed = None;
-        let result = {
-            let mut state = self.state.lock().unwrap();
+        {
+            let state = self.state.read().unwrap();
             match state.map.get(&id) {
-                Some(HostObject::Context(ctx)) => {
-                    if ctx.fiber_alive() {
-                        Some(ctx.clone())
-                    } else {
-                        removed = state.map.remove(&id);
-                        None
-                    }
-                }
+                Some(HostObject::Context(ctx)) if ctx.fiber_alive() => return Some(ctx.clone()),
+                Some(HostObject::Context(_)) => {}
+                _ => return None,
+            }
+        }
+        let removed = {
+            let mut state = self.state.write().unwrap();
+            match state.map.get(&id) {
+                Some(HostObject::Context(ctx)) if ctx.fiber_alive() => return Some(ctx.clone()),
+                Some(HostObject::Context(_)) => state.map.remove(&id),
                 _ => None,
             }
         };
         drop(removed);
-        result
+        None
     }
 
     /// Remove a handle, returning the owned effect/fiber/work handle
     /// when the entry held one. Context handles are simply forgotten.
     pub(crate) fn take_lifecycle(&self, id: u64) -> Option<LifecycleHandle> {
-        match self.state.lock().unwrap().map.remove(&id)? {
+        match self.state.write().unwrap().map.remove(&id)? {
             HostObject::Effect(e) => Some(LifecycleHandle::Effect(e)),
             HostObject::Fiber(f) => Some(LifecycleHandle::Fiber(f)),
             HostObject::Work(w) => Some(LifecycleHandle::Work(w)),
@@ -168,7 +169,7 @@ impl HandleTable {
     /// entries recorded.
     pub(crate) fn audit_fiber(&self, fiber_id: u64) -> usize {
         let removed: Vec<HostObject> = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.write().unwrap();
             let stale: Vec<u64> = state
                 .map
                 .iter()

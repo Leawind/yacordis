@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use crate::abi::{BLOB_KEY, Callback, HostVTable, RawBuffer, log_level};
+use crate::abi::{BLOB_KEY, Callback, HostVTable, RawBuffer, RawSlice, log_level};
 use crate::buffer;
 use crate::callback::Disposable;
 use crate::component::{Component, Inject};
@@ -15,6 +15,15 @@ pub struct Context {
     pub(crate) handle: u64,
 }
 
+fn with_json_slice<R>(value: &Value, f: impl FnOnce(RawSlice) -> R) -> R {
+    if value.is_null() {
+        f(RawSlice::from_bytes(b"null"))
+    } else {
+        let bytes = serde_json::to_vec(value).unwrap_or_default();
+        f(RawSlice::from_bytes(&bytes))
+    }
+}
+
 impl Context {
     pub(crate) fn from_raw(env: *const HostVTable, handle: u64) -> Self {
         Self { env, handle }
@@ -24,18 +33,6 @@ impl Context {
     #[must_use]
     pub fn handle(&self) -> u64 {
         self.handle
-    }
-
-    fn alloc_slice(&self, bytes: &[u8]) -> RawBuffer {
-        buffer::buffer_from_slice_with(self.env, bytes)
-    }
-
-    fn alloc_json(&self, value: &Value) -> RawBuffer {
-        buffer::buffer_from_vec_with(self.env, serde_json::to_vec(value).unwrap_or_default())
-    }
-
-    fn name_buf(&self, name: &str) -> RawBuffer {
-        self.alloc_slice(name.as_bytes())
     }
 
     fn free(&self, buffer: RawBuffer) {
@@ -62,9 +59,13 @@ impl Context {
     where
         F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
     {
-        // The host frees `name_buf` inside the call (callee frees inputs).
-        let name_buf = self.name_buf(name);
-        let id = unsafe { ((*self.env).on)(self.handle, name_buf, Callback::listener(listener)) };
+        let id = unsafe {
+            ((*self.env).on)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                Callback::listener(listener),
+            )
+        };
         ListenerHandle::new(self.env, id).ok_or_else(|| self.last_error("yacordis: ctx.on failed"))
     }
 
@@ -73,8 +74,13 @@ impl Context {
     where
         F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
     {
-        let name_buf = self.name_buf(name);
-        let id = unsafe { ((*self.env).once)(self.handle, name_buf, Callback::listener(listener)) };
+        let id = unsafe {
+            ((*self.env).once)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                Callback::listener(listener),
+            )
+        };
         ListenerHandle::new(self.env, id)
             .ok_or_else(|| self.last_error("yacordis: ctx.once failed"))
     }
@@ -87,18 +93,26 @@ impl Context {
             + Send
             + 'static,
     {
-        let label_buf = self.name_buf(label);
-        let id =
-            unsafe { ((*self.env).effect)(self.handle, label_buf, Callback::effect_setup(setup)) };
+        let id = unsafe {
+            ((*self.env).effect)(
+                self.handle,
+                RawSlice::from_bytes(label.as_bytes()),
+                Callback::effect_setup(setup),
+            )
+        };
         EffectHandle::new(self.env, id)
             .ok_or_else(|| self.last_error("yacordis: ctx.effect failed"))
     }
 
     /// Provide a JSON service from this context's fiber.
     pub fn provide(&self, name: &str, value: Value) -> Result<(), String> {
-        let name_buf = self.name_buf(name);
-        let value_buf = self.alloc_json(&value);
-        let code = unsafe { ((*self.env).provide)(self.handle, name_buf, value_buf) };
+        let code = with_json_slice(&value, |value_slice| unsafe {
+            ((*self.env).provide)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                value_slice,
+            )
+        });
         if code == 0 {
             Ok(())
         } else {
@@ -108,9 +122,13 @@ impl Context {
 
     /// Replace the value of a service provided by the same fiber.
     pub fn set(&self, name: &str, value: Value) -> Result<(), String> {
-        let name_buf = self.name_buf(name);
-        let value_buf = self.alloc_json(&value);
-        let code = unsafe { ((*self.env).set)(self.handle, name_buf, value_buf) };
+        let code = with_json_slice(&value, |value_slice| unsafe {
+            ((*self.env).set)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                value_slice,
+            )
+        });
         if code == 0 {
             Ok(())
         } else {
@@ -124,9 +142,14 @@ impl Context {
     /// non-object layers replace). The entry is an effect of this fiber —
     /// unload removes it — and never affects epochs or notifications.
     pub fn intercept(&self, name: &str, value: impl Into<Value>) -> Result<(), String> {
-        let name_buf = self.name_buf(name);
-        let value_buf = self.alloc_json(&value.into());
-        let code = unsafe { ((*self.env).intercept)(self.handle, name_buf, value_buf) };
+        let value = value.into();
+        let code = with_json_slice(&value, |value_slice| unsafe {
+            ((*self.env).intercept)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                value_slice,
+            )
+        });
         if code == 0 {
             Ok(())
         } else {
@@ -137,9 +160,10 @@ impl Context {
     /// Read a service as JSON; `None` when absent or not JSON-typed.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Value> {
-        let name_buf = self.name_buf(name);
         let mut out = RawBuffer::EMPTY;
-        let found = unsafe { ((*self.env).get)(self.handle, name_buf, &mut out) };
+        let found = unsafe {
+            ((*self.env).get)(self.handle, RawSlice::from_bytes(name.as_bytes()), &mut out)
+        };
         if found {
             let value = buffer::buffer_to_json(out);
             self.free(out);
@@ -152,25 +176,32 @@ impl Context {
     /// Whether a service is resolvable from this context.
     #[must_use]
     pub fn has(&self, name: &str) -> bool {
-        // The host frees `name_buf` inside the call (callee frees inputs).
-        let name_buf = self.name_buf(name);
-        unsafe { ((*self.env).has)(self.handle, name_buf) }
+        unsafe { ((*self.env).has)(self.handle, RawSlice::from_bytes(name.as_bytes())) }
     }
 
     /// Dispatch an event.
     pub fn emit(&self, name: &str, args: &Value) {
-        let name_buf = self.name_buf(name);
-        let args_buf = self.alloc_json(args);
-        unsafe { ((*self.env).emit)(self.handle, name_buf, args_buf) };
+        with_json_slice(args, |args_slice| unsafe {
+            ((*self.env).emit)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                args_slice,
+            );
+        });
     }
 
     /// Dispatch with bail semantics: first non-null listener result wins.
     #[must_use]
     pub fn bail(&self, name: &str, args: &Value) -> Option<Value> {
-        let name_buf = self.name_buf(name);
-        let args_buf = self.alloc_json(args);
         let mut out = RawBuffer::EMPTY;
-        let filled = unsafe { ((*self.env).bail)(self.handle, name_buf, args_buf, &mut out) };
+        let filled = with_json_slice(args, |args_slice| unsafe {
+            ((*self.env).bail)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                args_slice,
+                &mut out,
+            )
+        });
         if filled {
             let value = buffer::buffer_to_json(out);
             self.free(out);
@@ -183,16 +214,18 @@ impl Context {
     /// Install a sub-component from inside this component; returns the child
     /// fiber handle (usable with [`Context::fiber_dispose`]).
     pub fn component<P: Component>(&self, component: P, config: &Value) -> Result<u64, String> {
-        let manifest = build_manifest_with(
-            self.env,
-            component.name(),
-            &component.inject(),
-            &component.provides(),
-        );
+        let manifest_bytes =
+            build_manifest_bytes(component.name(), &component.inject(), &component.provides());
         let apply =
             Callback::apply(move |ctx, config| component.apply(ctx, config).map_err(|e| e.0));
-        let config_buf = self.alloc_json(config);
-        let fiber = unsafe { ((*self.env).component)(self.handle, manifest, apply, config_buf) };
+        let fiber = with_json_slice(config, |config_slice| unsafe {
+            ((*self.env).component)(
+                self.handle,
+                RawSlice::from_bytes(&manifest_bytes),
+                apply,
+                config_slice,
+            )
+        });
         if fiber == 0 {
             Err(self.last_error("yacordis: child component install failed"))
         } else {
@@ -212,9 +245,14 @@ impl Context {
 
     /// Write a log line into the host's logger.
     pub fn log(&self, level: LogLevel, message: &str) {
-        let target = self.name_buf("component");
-        let message_buf = self.name_buf(message);
-        unsafe { ((*self.env).log)(self.handle, level as i32, target, message_buf) };
+        unsafe {
+            ((*self.env).log)(
+                self.handle,
+                level as i32,
+                RawSlice::from_bytes(b"component"),
+                RawSlice::from_bytes(message.as_bytes()),
+            );
+        }
     }
 
     /// Run blocking work on a framework thread (I1, single scheduling domain: work is
@@ -231,7 +269,6 @@ impl Context {
         // SAFETY: env is the process-static host vtable handed to every
         // component callback.
         let env: &'static HostVTable = unsafe { &*self.env };
-        let label_buf = self.name_buf(label);
         let work_cb = Callback::work_fn(move |token_raw, env| {
             work(&WorkToken {
                 raw: token_raw,
@@ -260,7 +297,14 @@ impl Context {
             on_done(ctx, outcome);
             None
         });
-        let handle = unsafe { (env.run_blocking)(self.handle, label_buf, work_cb, on_done_cb) };
+        let handle = unsafe {
+            (env.run_blocking)(
+                self.handle,
+                RawSlice::from_bytes(label.as_bytes()),
+                work_cb,
+                on_done_cb,
+            )
+        };
         if handle == 0 {
             Err(self.last_error("yacordis: run_blocking failed"))
         } else {
@@ -429,14 +473,7 @@ impl EffectHandle {
     }
 }
 
-/// Serialize a component manifest for the boundary using `env`'s allocator
-/// (or the local allocator when `env` is null).
-pub(crate) fn build_manifest_with(
-    env: *const HostVTable,
-    name: Option<&str>,
-    inject: &Inject,
-    provides: &[String],
-) -> RawBuffer {
+fn build_manifest_bytes(name: Option<&str>, inject: &Inject, provides: &[String]) -> Vec<u8> {
     let required: Vec<&str> = inject.required_names().collect();
     let optional: Vec<&str> = inject.optional_names().collect();
     let doc = json!({
@@ -445,7 +482,18 @@ pub(crate) fn build_manifest_with(
         "provides": provides,
         "abi": crate::ABI_VERSION,
     });
-    buffer::buffer_from_vec_with(env, serde_json::to_vec(&doc).unwrap_or_default())
+    serde_json::to_vec(&doc).unwrap_or_default()
+}
+
+/// Serialize a component manifest for the boundary using `env`'s allocator
+/// (or the local allocator when `env` is null).
+pub(crate) fn build_manifest_with(
+    env: *const HostVTable,
+    name: Option<&str>,
+    inject: &Inject,
+    provides: &[String],
+) -> RawBuffer {
+    buffer::buffer_from_vec_with(env, build_manifest_bytes(name, inject, provides))
 }
 
 #[cfg(test)]
@@ -455,7 +503,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Context, LogLevel};
-    use crate::abi::{ABI_VERSION, Callback, HostVTable, RawBuffer};
+    use crate::abi::{ABI_VERSION, Callback, HostVTable, RawBuffer, RawSlice};
     use crate::buffer;
     use crate::component::ComponentResult;
 
@@ -471,18 +519,6 @@ mod tests {
         let ptr = buffer::alloc_buffer(len);
         HOST_ALLOCS.with_borrow_mut(|allocs| allocs.push(ptr as usize));
         ptr
-    }
-
-    /// The host's half of the buffer rule: the callee frees its inputs.
-    fn take(buffer: RawBuffer) {
-        let address = buffer.ptr as usize;
-        HOST_ALLOCS.with_borrow_mut(|allocs| {
-            let Some(at) = allocs.iter().position(|alloc| *alloc == address) else {
-                panic!("the host received a buffer not allocated through HostVTable::alloc_buffer ({address:#x})");
-            };
-            allocs.swap_remove(at);
-        });
-        buffer::free_buffer(buffer);
     }
 
     /// The host's `free_buffer`: only an output buffer may come back.
@@ -544,13 +580,9 @@ mod tests {
         unsafe { drop_fn(callback.user_data) };
     }
 
-    unsafe extern "C" fn log(_ctx: u64, _level: i32, target: RawBuffer, message: RawBuffer) {
-        take(target);
-        take(message);
-    }
+    unsafe extern "C" fn log(_ctx: u64, _level: i32, _target: RawSlice, _message: RawSlice) {}
 
-    unsafe extern "C" fn register(_ctx: u64, name: RawBuffer, callback: Callback) -> u64 {
-        take(name);
+    unsafe extern "C" fn register(_ctx: u64, _name: RawSlice, callback: Callback) -> u64 {
         // SAFETY: the callback state was created by the constructors.
         unsafe { drop_callback(callback) };
         1
@@ -564,43 +596,32 @@ mod tests {
         -1
     }
 
-    unsafe extern "C" fn provide(_ctx: u64, name: RawBuffer, value: RawBuffer) -> i32 {
-        take(name);
-        take(value);
+    unsafe extern "C" fn provide(_ctx: u64, _name: RawSlice, _value: RawSlice) -> i32 {
         0
     }
 
-    unsafe extern "C" fn intercept(_ctx: u64, name: RawBuffer, value: RawBuffer) -> i32 {
-        take(name);
-        take(value);
+    unsafe extern "C" fn intercept(_ctx: u64, _name: RawSlice, _value: RawSlice) -> i32 {
         0
     }
 
-    unsafe extern "C" fn get(_ctx: u64, name: RawBuffer, out: *mut RawBuffer) -> bool {
-        take(name);
+    unsafe extern "C" fn get(_ctx: u64, _name: RawSlice, out: *mut RawBuffer) -> bool {
         // SAFETY: the component side always passes a valid out-pointer.
         unsafe { answer(out, &json!({ "answer": 42 })) };
         true
     }
 
-    unsafe extern "C" fn has(_ctx: u64, name: RawBuffer) -> bool {
-        take(name);
+    unsafe extern "C" fn has(_ctx: u64, _name: RawSlice) -> bool {
         true
     }
 
-    unsafe extern "C" fn emit(_ctx: u64, name: RawBuffer, args: RawBuffer) {
-        take(name);
-        take(args);
-    }
+    unsafe extern "C" fn emit(_ctx: u64, _name: RawSlice, _args: RawSlice) {}
 
     unsafe extern "C" fn bail(
         _ctx: u64,
-        name: RawBuffer,
-        args: RawBuffer,
+        _name: RawSlice,
+        _args: RawSlice,
         out: *mut RawBuffer,
     ) -> bool {
-        take(name);
-        take(args);
         // SAFETY: the component side always passes a valid out-pointer.
         unsafe { answer(out, &json!("reply")) };
         true
@@ -608,24 +629,21 @@ mod tests {
 
     unsafe extern "C" fn component(
         _ctx: u64,
-        manifest: RawBuffer,
+        _manifest: RawSlice,
         apply: Callback,
-        config: RawBuffer,
+        _config: RawSlice,
     ) -> u64 {
-        take(manifest);
         // SAFETY: the callback state was created by the constructors.
         unsafe { drop_callback(apply) };
-        take(config);
         3
     }
 
     unsafe extern "C" fn run_blocking(
         _ctx: u64,
-        label: RawBuffer,
+        _label: RawSlice,
         work: Callback,
         on_done: Callback,
     ) -> u64 {
-        take(label);
         // SAFETY: the callback states were created by the constructors.
         unsafe {
             drop_callback(work);

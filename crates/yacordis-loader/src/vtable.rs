@@ -1,19 +1,19 @@
 //! The single static host vtable handed to every component callback, and
 //! the `extern "C"` functions behind it.
 //!
-//! Buffer ownership recap (see `yacordis-component-api`): every buffer is
-//! freed exactly once with the shared allocator, by whoever is done
-//! with it. Input buffers handed to us by components are freed here after
-//! parsing; output buffers we fill are freed by the component after
-//! reading.
+//! Buffer ownership recap (see `yacordis-component-api`): synchronous
+//! read-only inputs arrive as borrowed `RawSlice` views owned by the caller
+//! and are never freed by the host; output `RawBuffer`s filled by the host
+//! are freed once by the component via `free_buffer`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{Value, json};
-use yacordis_component_api::{ABI_VERSION, Callback, HostVTable, RawBuffer, log_level};
+use yacordis_component_api::{ABI_VERSION, Callback, HostVTable, RawBuffer, RawSlice, log_level};
 
 use crate::adapter::{Invocation, SendCallback};
 use crate::blobs::blobs;
@@ -52,16 +52,18 @@ fn component_log(target: &str, level: i32, message: &str) {
     eprintln!("[{name}] [{target}] {message}");
 }
 
-fn take_string(buffer: RawBuffer) -> String {
-    let text = yacordis_component_api::buffer_to_string(buffer);
-    yacordis_component_api::free_buffer(buffer);
-    text
+fn slice_to_str<'a>(slice: RawSlice) -> Cow<'a, str> {
+    // SAFETY: caller keeps `slice` valid and immutable for the duration of the call.
+    String::from_utf8_lossy(unsafe { slice.as_bytes() })
 }
 
-fn take_json(buffer: RawBuffer) -> Value {
-    let value = yacordis_component_api::buffer_to_json(buffer).unwrap_or(Value::Null);
-    yacordis_component_api::free_buffer(buffer);
-    value
+fn slice_to_json(slice: RawSlice) -> Value {
+    // SAFETY: caller keeps `slice` valid and immutable for the duration of the call.
+    let bytes = unsafe { slice.as_bytes() };
+    if bytes.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_slice(bytes).unwrap_or(Value::Null)
 }
 
 fn make_json(value: &Value) -> RawBuffer {
@@ -88,23 +90,23 @@ unsafe extern "C" fn v_take_last_error(out: *mut RawBuffer) -> bool {
     true
 }
 
-unsafe extern "C" fn v_log(ctx_handle: u64, level: i32, target: RawBuffer, message: RawBuffer) {
-    let target = take_string(target);
-    let message = take_string(message);
-    let resolved_target = if target.is_empty() || target == "component" {
-        handles()
+unsafe extern "C" fn v_log(ctx_handle: u64, level: i32, target: RawSlice, message: RawSlice) {
+    let target = slice_to_str(target);
+    let message = slice_to_str(message);
+    if target.is_empty() || target == "component" {
+        let resolved_target = handles()
             .get_context(ctx_handle)
             .and_then(|ctx| ctx.fiber().name())
-            .unwrap_or_else(|| "cordis/component".to_owned())
+            .unwrap_or_else(|| "cordis/component".to_owned());
+        component_log(&resolved_target, level, &message);
     } else {
-        target
-    };
-    component_log(&resolved_target, level, &message);
+        component_log(&target, level, &message);
+    }
 }
 
-unsafe extern "C" fn v_effect(ctx_handle: u64, label: RawBuffer, setup: Callback) -> u64 {
+unsafe extern "C" fn v_effect(ctx_handle: u64, label: RawSlice, setup: Callback) -> u64 {
     clear_last_error();
-    let label = take_string(label);
+    let label = slice_to_str(label).into_owned();
     let setup = SendCallback::capture(setup);
     let Some(ctx) = handles().get_context(ctx_handle) else {
         set_last_error("yacordis: context handle is not live");
@@ -128,28 +130,28 @@ unsafe extern "C" fn v_effect(ctx_handle: u64, label: RawBuffer, setup: Callback
     }
 }
 
-unsafe extern "C" fn v_on(ctx_handle: u64, name: RawBuffer, listener: Callback) -> u64 {
+unsafe extern "C" fn v_on(ctx_handle: u64, name: RawSlice, listener: Callback) -> u64 {
     on_impl(ctx_handle, name, listener, false)
 }
 
-unsafe extern "C" fn v_once(ctx_handle: u64, name: RawBuffer, listener: Callback) -> u64 {
+unsafe extern "C" fn v_once(ctx_handle: u64, name: RawSlice, listener: Callback) -> u64 {
     on_impl(ctx_handle, name, listener, true)
 }
 
-fn on_impl(ctx_handle: u64, name: RawBuffer, listener: Callback, once: bool) -> u64 {
+fn on_impl(ctx_handle: u64, name: RawSlice, listener: Callback, once: bool) -> u64 {
     clear_last_error();
-    let name = take_string(name);
+    let name = slice_to_str(name);
     let listener = SendCallback::capture(listener);
     let Some(ctx) = handles().get_context(ctx_handle) else {
         set_last_error("yacordis: context handle is not live");
         return 0;
     };
     let registration_result = if once {
-        ctx.once(&name, move |_, args| {
+        ctx.once(name.as_ref(), move |_, args| {
             invoke_listener(&listener, ctx_handle, args)
         })
     } else {
-        ctx.on(&name, move |_, args| {
+        ctx.on(name.as_ref(), move |_, args| {
             invoke_listener(&listener, ctx_handle, args)
         })
     };
@@ -196,15 +198,15 @@ unsafe extern "C" fn v_dispose_handle(handle: u64) -> i32 {
     }
 }
 
-unsafe extern "C" fn v_provide(ctx_handle: u64, name: RawBuffer, value: RawBuffer) -> i32 {
+unsafe extern "C" fn v_provide(ctx_handle: u64, name: RawSlice, value: RawSlice) -> i32 {
     clear_last_error();
-    let name = take_string(name);
-    let value: Value = take_json(value);
+    let name = slice_to_str(name);
+    let value: Value = slice_to_json(value);
     let Some(ctx) = handles().get_context(ctx_handle) else {
         set_last_error("yacordis: context handle is not live");
         return -1;
     };
-    match ctx.provide(&name, Arc::new(value)) {
+    match ctx.provide(name.as_ref(), Arc::new(value)) {
         Ok(()) => 0,
         Err(err) => {
             set_last_error(err.to_string());
@@ -213,15 +215,15 @@ unsafe extern "C" fn v_provide(ctx_handle: u64, name: RawBuffer, value: RawBuffe
     }
 }
 
-unsafe extern "C" fn v_set(ctx_handle: u64, name: RawBuffer, value: RawBuffer) -> i32 {
+unsafe extern "C" fn v_set(ctx_handle: u64, name: RawSlice, value: RawSlice) -> i32 {
     clear_last_error();
-    let name = take_string(name);
-    let value: Value = take_json(value);
+    let name = slice_to_str(name);
+    let value: Value = slice_to_json(value);
     let Some(ctx) = handles().get_context(ctx_handle) else {
         set_last_error("yacordis: context handle is not live");
         return -1;
     };
-    match ctx.set(&name, Arc::new(value)) {
+    match ctx.set(name.as_ref(), Arc::new(value)) {
         Ok(()) => 0,
         Err(err) => {
             set_last_error(err.to_string());
@@ -230,15 +232,15 @@ unsafe extern "C" fn v_set(ctx_handle: u64, name: RawBuffer, value: RawBuffer) -
     }
 }
 
-unsafe extern "C" fn v_intercept(ctx_handle: u64, name: RawBuffer, value: RawBuffer) -> i32 {
+unsafe extern "C" fn v_intercept(ctx_handle: u64, name: RawSlice, value: RawSlice) -> i32 {
     clear_last_error();
-    let name = take_string(name);
-    let value: Value = take_json(value);
+    let name = slice_to_str(name);
+    let value: Value = slice_to_json(value);
     let Some(ctx) = handles().get_context(ctx_handle) else {
         set_last_error("yacordis: context handle is not live");
         return -1;
     };
-    match ctx.intercept(&name, value) {
+    match ctx.intercept(name.as_ref(), value) {
         Ok(()) => 0,
         Err(err) => {
             set_last_error(err.to_string());
@@ -247,13 +249,13 @@ unsafe extern "C" fn v_intercept(ctx_handle: u64, name: RawBuffer, value: RawBuf
     }
 }
 
-unsafe extern "C" fn v_get(ctx_handle: u64, name: RawBuffer, out: *mut RawBuffer) -> bool {
-    let name = take_string(name);
+unsafe extern "C" fn v_get(ctx_handle: u64, name: RawSlice, out: *mut RawBuffer) -> bool {
+    let name = slice_to_str(name);
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return false;
     };
     let found = ctx
-        .get_raw(&name)
+        .get_raw(name.as_ref())
         .and_then(|any| any.downcast::<Value>().ok())
         .map(|boxed| make_json(&boxed));
     match found {
@@ -268,34 +270,34 @@ unsafe extern "C" fn v_get(ctx_handle: u64, name: RawBuffer, out: *mut RawBuffer
     }
 }
 
-unsafe extern "C" fn v_has(ctx_handle: u64, name: RawBuffer) -> bool {
-    let name = take_string(name);
+unsafe extern "C" fn v_has(ctx_handle: u64, name: RawSlice) -> bool {
+    let name = slice_to_str(name);
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return false;
     };
-    ctx.has(&name)
+    ctx.has(name.as_ref())
 }
 
-unsafe extern "C" fn v_emit(ctx_handle: u64, name: RawBuffer, args: RawBuffer) {
-    let name = take_string(name);
-    let args = take_json(args);
+unsafe extern "C" fn v_emit(ctx_handle: u64, name: RawSlice, args: RawSlice) {
+    let name = slice_to_str(name);
+    let args = slice_to_json(args);
     if let Some(ctx) = handles().get_context(ctx_handle) {
-        ctx.emit(&name, &args);
+        ctx.emit(name.as_ref(), &args);
     }
 }
 
 unsafe extern "C" fn v_bail(
     ctx_handle: u64,
-    name: RawBuffer,
-    args: RawBuffer,
+    name: RawSlice,
+    args: RawSlice,
     out: *mut RawBuffer,
 ) -> bool {
-    let name = take_string(name);
-    let args = take_json(args);
+    let name = slice_to_str(name);
+    let args = slice_to_json(args);
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return false;
     };
-    match ctx.bail(&name, &args) {
+    match ctx.bail(name.as_ref(), &args) {
         Some(value) => {
             // SAFETY: the host always passes a valid out-pointer.
             unsafe {
@@ -309,13 +311,13 @@ unsafe extern "C" fn v_bail(
 
 unsafe extern "C" fn v_component(
     ctx_handle: u64,
-    manifest: RawBuffer,
+    manifest: RawSlice,
     apply: Callback,
-    config: RawBuffer,
+    config: RawSlice,
 ) -> u64 {
     clear_last_error();
-    let manifest = take_json(manifest);
-    let config = take_json(config);
+    let manifest = slice_to_json(manifest);
+    let config = slice_to_json(config);
     // Capture immediately so early returns still release the component-side
     // callback state through `SendCallback::drop`.
     let apply = SendCallback::capture(apply);
@@ -395,13 +397,13 @@ struct WorkToken {
     ctx: Context,
 }
 
-fn work_tokens() -> &'static Mutex<(AtomicU64, HashMap<u64, WorkToken>)> {
-    static TOKENS: OnceLock<Mutex<(AtomicU64, HashMap<u64, WorkToken>)>> = OnceLock::new();
-    TOKENS.get_or_init(|| Mutex::new((AtomicU64::new(1), HashMap::new())))
+fn work_tokens() -> &'static RwLock<(AtomicU64, HashMap<u64, WorkToken>)> {
+    static TOKENS: OnceLock<RwLock<(AtomicU64, HashMap<u64, WorkToken>)>> = OnceLock::new();
+    TOKENS.get_or_init(|| RwLock::new((AtomicU64::new(1), HashMap::new())))
 }
 
 fn register_token(cancellation: CancellationToken, ctx: &Context) -> u64 {
-    let mut tokens = work_tokens().lock().unwrap();
+    let mut tokens = work_tokens().write().unwrap();
     let id = tokens.0.fetch_add(1, Ordering::Relaxed);
     tokens.1.insert(
         id,
@@ -414,17 +416,17 @@ fn register_token(cancellation: CancellationToken, ctx: &Context) -> u64 {
 }
 
 fn forget_token(id: u64) {
-    work_tokens().lock().unwrap().1.remove(&id);
+    work_tokens().write().unwrap().1.remove(&id);
 }
 
 unsafe extern "C" fn v_run_blocking(
     ctx_handle: u64,
-    label: RawBuffer,
+    label: RawSlice,
     work: Callback,
     on_done: Callback,
 ) -> u64 {
     clear_last_error();
-    let label = take_string(label);
+    let label = slice_to_str(label).into_owned();
     let work = SendCallback::capture(work);
     let on_done = SendCallback::capture(on_done);
     let Some(ctx) = handles().get_context(ctx_handle) else {
@@ -433,7 +435,7 @@ unsafe extern "C" fn v_run_blocking(
     };
     let work_ctx = ctx.clone();
     let result = ctx.run_blocking(
-        &label,
+        label,
         move |token| {
             let token_id = register_token(token.clone(), &work_ctx);
             // The work callback's `ctx` argument is the token handle.
@@ -469,7 +471,7 @@ unsafe extern "C" fn v_run_blocking(
 }
 
 unsafe extern "C" fn v_work_cancelled(token: u64) -> i32 {
-    match work_tokens().lock().unwrap().1.get(&token) {
+    match work_tokens().read().unwrap().1.get(&token) {
         Some(entry) => i32::from(entry.cancellation.is_cancelled()),
         None => -1,
     }
@@ -501,7 +503,7 @@ unsafe extern "C" fn v_blob_alloc(ctx_handle: u64, len: usize, out: *mut RawBuff
 
 unsafe extern "C" fn v_work_blob_alloc(token: u64, len: usize, out: *mut RawBuffer) -> u64 {
     let ctx = work_tokens()
-        .lock()
+        .read()
         .unwrap()
         .1
         .get(&token)
@@ -537,7 +539,7 @@ unsafe extern "C" fn v_blob_release(handle: u64) -> i32 {
 
 unsafe extern "C" fn v_work_blob_open(token: u64, handle: u64, out: *mut RawBuffer) -> u64 {
     let ctx = work_tokens()
-        .lock()
+        .read()
         .unwrap()
         .1
         .get(&token)

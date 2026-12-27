@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 use yacordis_component_api::prelude::*;
-use yacordis_component_api::{__apply_callback, RawBuffer, RawCallbacks, buffer_from_vec};
+use yacordis_component_api::{__apply_callback, RawBuffer, RawCallbacks, RawSlice};
 
 thread_local! {
     /// Bytes currently allocated and not yet freed on this thread.
@@ -93,7 +93,7 @@ fn apply_callback_drop_fn_frees_its_heap_state_once() {
             callback.user_data,
             std::ptr::null(),
             0,
-            buffer_from_vec(b"null".to_vec()),
+            RawSlice::from_bytes(b"null"),
             &mut out_json,
             &mut out_callbacks,
         )

@@ -80,6 +80,7 @@ mod context;
 pub use abi::log_level;
 pub use abi::{
     ABI_VERSION, BLOB_KEY, CODE_PANIC, CODE_REUSED, Callback, HostVTable, RawBuffer, RawCallbacks,
+    RawSlice,
 };
 pub use blob::{Blob, visit_blobs};
 pub use buffer::{
@@ -185,15 +186,20 @@ extern "C" fn apply_trampoline_static(
     user_data: *mut std::os::raw::c_void,
     env: *const HostVTable,
     ctx: u64,
-    args: RawBuffer,
+    args: RawSlice,
     out_json: *mut RawBuffer,
     _out_callbacks: *mut RawCallbacks,
 ) -> i32 {
     // SAFETY: user_data is the leaked `&'static dyn Component` storage from
     // `__apply_callback`; env is the host vtable.
     let component = unsafe { &*user_data.cast::<&'static dyn Component>() };
-    let config = buffer::buffer_to_json(args).unwrap_or(Value::Null);
-    buffer::free_buffer_with(env, args);
+    // SAFETY: caller keeps `args` valid and immutable for the call duration.
+    let bytes = unsafe { args.as_bytes() };
+    let config = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(bytes).unwrap_or(Value::Null)
+    };
     let context = Context::from_raw(env, ctx);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         component.apply(&context, &config)
@@ -216,7 +222,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::buffer::{buffer_from_vec, buffer_to_json, free_buffer};
+    use crate::buffer::{buffer_to_json, free_buffer};
 
     struct ManifestComponent;
 
@@ -268,7 +274,7 @@ mod tests {
                 callback.user_data,
                 std::ptr::null(),
                 0,
-                buffer_from_vec(b"null".to_vec()),
+                RawSlice::from_bytes(b"null"),
                 &mut out_json,
                 &mut out_callbacks,
             )

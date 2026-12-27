@@ -1,7 +1,7 @@
 //! Local IPC transport: loopback TCP (`tcp://127.0.0.1:<port>`) and Unix
 //! domain sockets (`unix://<path>`).
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,7 @@ impl DuplexStream {
         let reader_stream = stream.try_clone()?;
         let closer_stream = stream.try_clone()?;
         Ok(Self {
-            reader: Box::new(reader_stream),
+            reader: Box::new(BufReader::with_capacity(16 * 1024, reader_stream)),
             writer: Box::new(stream),
             closer: Arc::new(move || {
                 let _ = closer_stream.shutdown(Shutdown::Both);
@@ -54,7 +54,7 @@ impl DuplexStream {
         let reader_stream = stream.try_clone()?;
         let closer_stream = stream.try_clone()?;
         Ok(Self {
-            reader: Box::new(reader_stream),
+            reader: Box::new(BufReader::with_capacity(16 * 1024, reader_stream)),
             writer: Box::new(stream),
             closer: Arc::new(move || {
                 let _ = closer_stream.shutdown(Shutdown::Both);

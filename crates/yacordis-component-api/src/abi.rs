@@ -14,17 +14,64 @@ use std::os::raw::c_void;
 /// added the blob host functions: `blob_alloc`, `work_blob_alloc`,
 /// `blob_open`, `work_blob_open` and `blob_release`; v6 added the service
 /// intercept host function (`intercept`); v7 added `alloc_buffer`,
-/// `take_last_error`, and the `ctx` argument on `log`.
-pub const ABI_VERSION: u32 = 7;
+/// `take_last_error`, and the `ctx` argument on `log`; v8 switched
+/// synchronous read-only inputs on `HostVTable` and `RawInvoke` to
+/// borrowed [`RawSlice`] views.
+pub const ABI_VERSION: u32 = 8;
 
 /// The JSON field that references a blob: `{"$blob": <handle>, "len": <bytes>}`.
 pub const BLOB_KEY: &str = "$blob";
 
-/// A byte buffer crossing the boundary.
+/// A borrowed read-only byte slice crossing the boundary synchronously.
 ///
-/// Allocated by one side (length `len`) and consumed by the other under the
-/// crate's buffer rule: the callee frees inputs and the caller frees outputs,
-/// through either side's free function.
+/// The caller keeps ownership of the backing memory for the duration of the
+/// call; the callee must not free or retain the pointer past return.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RawSlice {
+    /// Pointer to `len` readable bytes (may be null only when `len == 0`).
+    pub ptr: *const u8,
+    /// Length in bytes.
+    pub len: usize,
+}
+
+impl RawSlice {
+    /// An empty borrowed slice.
+    pub const EMPTY: RawSlice = RawSlice {
+        ptr: std::ptr::null(),
+        len: 0,
+    };
+
+    /// View a Rust byte slice as a [`RawSlice`].
+    #[must_use]
+    pub const fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            ptr: bytes.as_ptr(),
+            len: bytes.len(),
+        }
+    }
+
+    /// Reconstruct a Rust byte slice.
+    ///
+    /// # Safety
+    /// When `len > 0`, `ptr` must remain valid and immutable for `'a`.
+    #[must_use]
+    pub unsafe fn as_bytes<'a>(self) -> &'a [u8] {
+        if self.len == 0 || self.ptr.is_null() {
+            return &[];
+        }
+        // SAFETY: caller guarantees `ptr` points to `len` readable bytes for `'a`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+/// A heap-allocated byte buffer crossing the boundary.
+///
+/// Used for outputs and manifests: allocated through `HostVTable::alloc_buffer`
+/// (or the component allocator for pre-vtable manifests) and freed once by the
+/// caller through `HostVTable::free_buffer` (or `yacordis_component_free_buffer`
+/// for pre-vtable manifests). Synchronous read-only inputs use borrowed
+/// [`RawSlice`] views instead.
 ///
 /// A `RawBuffer` a blob function fills into its `out` pointer is a view of
 /// host bytes: it is released with `blob_release`, never through
@@ -101,12 +148,13 @@ pub struct Callback {
 ///
 /// `user_data` must have been produced by this crate's constructors.
 /// `env` must be the host vtable pointer the callback was registered
-/// with. The callee must free `args` through `env.free_buffer`.
+/// with. `args` is borrowed for the duration of the call and must not be
+/// freed or retained by the callee.
 pub type RawInvoke = unsafe extern "C" fn(
     user_data: *mut c_void,
     env: *const HostVTable,
     ctx: u64,
-    args: RawBuffer,
+    args: RawSlice,
     out_json: *mut RawBuffer,
     out_callbacks: *mut RawCallbacks,
 ) -> i32;
@@ -128,43 +176,39 @@ pub struct HostVTable {
     /// filled (caller frees `out` through `free_buffer`).
     pub take_last_error: unsafe extern "C" fn(out: *mut RawBuffer) -> bool,
     /// Forward a component log line into the host's logger.
-    pub log: unsafe extern "C" fn(ctx: u64, level: i32, target: RawBuffer, message: RawBuffer),
+    pub log: unsafe extern "C" fn(ctx: u64, level: i32, target: RawSlice, message: RawSlice),
     /// Register a revertible effect on the context's fiber; returns the
     /// effect handle id (0 on failure).
-    pub effect: unsafe extern "C" fn(ctx: u64, label: RawBuffer, setup: Callback) -> u64,
+    pub effect: unsafe extern "C" fn(ctx: u64, label: RawSlice, setup: Callback) -> u64,
     /// Register a listener; returns the listener handle id (0 on failure).
-    pub on: unsafe extern "C" fn(ctx: u64, name: RawBuffer, listener: Callback) -> u64,
+    pub on: unsafe extern "C" fn(ctx: u64, name: RawSlice, listener: Callback) -> u64,
     /// Register a one-shot listener; returns the handle id (0 on failure).
-    pub once: unsafe extern "C" fn(ctx: u64, name: RawBuffer, listener: Callback) -> u64,
+    pub once: unsafe extern "C" fn(ctx: u64, name: RawSlice, listener: Callback) -> u64,
     /// Remove a listener/effect handle previously returned by `on`/`once`/`effect`.
     pub dispose_handle: unsafe extern "C" fn(handle: u64) -> i32,
     /// Provide a JSON service from the context's fiber (0 on success).
-    pub provide: unsafe extern "C" fn(ctx: u64, name: RawBuffer, value: RawBuffer) -> i32,
+    pub provide: unsafe extern "C" fn(ctx: u64, name: RawSlice, value: RawSlice) -> i32,
     /// Replace the value of a service provided by the same fiber (0 on success).
-    pub set: unsafe extern "C" fn(ctx: u64, name: RawBuffer, value: RawBuffer) -> i32,
+    pub set: unsafe extern "C" fn(ctx: u64, name: RawSlice, value: RawSlice) -> i32,
     /// Set an intercept override for a JSON service as an effect of the
     /// context's fiber (0 on success).
-    pub intercept: unsafe extern "C" fn(ctx: u64, name: RawBuffer, value: RawBuffer) -> i32,
+    pub intercept: unsafe extern "C" fn(ctx: u64, name: RawSlice, value: RawSlice) -> i32,
     /// Read a service as JSON; returns false when absent or not JSON.
-    pub get: unsafe extern "C" fn(ctx: u64, name: RawBuffer, out: *mut RawBuffer) -> bool,
+    pub get: unsafe extern "C" fn(ctx: u64, name: RawSlice, out: *mut RawBuffer) -> bool,
     /// Whether a service is resolvable from this context.
-    pub has: unsafe extern "C" fn(ctx: u64, name: RawBuffer) -> bool,
+    pub has: unsafe extern "C" fn(ctx: u64, name: RawSlice) -> bool,
     /// Dispatch an event.
-    pub emit: unsafe extern "C" fn(ctx: u64, name: RawBuffer, args: RawBuffer),
+    pub emit: unsafe extern "C" fn(ctx: u64, name: RawSlice, args: RawSlice),
     /// Dispatch with bail semantics; returns true when `out` was filled.
-    pub bail: unsafe extern "C" fn(
-        ctx: u64,
-        name: RawBuffer,
-        args: RawBuffer,
-        out: *mut RawBuffer,
-    ) -> bool,
+    pub bail:
+        unsafe extern "C" fn(ctx: u64, name: RawSlice, args: RawSlice, out: *mut RawBuffer) -> bool,
     /// Install a sub-component (manifest + apply callback + JSON config);
     /// returns the child fiber handle id (0 on failure).
     pub component: unsafe extern "C" fn(
         ctx: u64,
-        manifest: RawBuffer,
+        manifest: RawSlice,
         apply: Callback,
-        config: RawBuffer,
+        config: RawSlice,
     ) -> u64,
     /// Dispose a fiber previously returned by `component` (0 = disposed now,
     /// 1 = already disposed, negative = error).
@@ -174,7 +218,7 @@ pub struct HostVTable {
     /// via `work_cancelled`), not a context handle. Returns the work
     /// handle id (0 on failure).
     pub run_blocking:
-        unsafe extern "C" fn(ctx: u64, label: RawBuffer, work: Callback, on_done: Callback) -> u64,
+        unsafe extern "C" fn(ctx: u64, label: RawSlice, work: Callback, on_done: Callback) -> u64,
     /// Whether a work cancellation token (the handle passed to the work
     /// callback as `ctx`) has been cancelled: 1 = cancelled, 0 = not,
     /// negative = unknown token.

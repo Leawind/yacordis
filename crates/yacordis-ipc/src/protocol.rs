@@ -37,26 +37,33 @@ pub struct Frame {
     pub binary: Vec<u8>,
 }
 
+const INLINE_BINARY_LIMIT: usize = 64 * 1024;
+
 /// Write a single frame with an optional binary payload.
 pub fn write_frame(writer: &mut impl Write, header: &Value, binary: &[u8]) -> io::Result<()> {
-    let json_bytes = serde_json::to_vec(header)
+    let mut buf = Vec::with_capacity(8 + 128 + binary.len().min(INLINE_BINARY_LIMIT));
+    buf.extend_from_slice(&[0u8; 8]);
+    serde_json::to_writer(&mut buf, header)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    let total_len = json_bytes
-        .len()
+    let json_len = buf.len() - 8;
+    let total_len = json_len
         .checked_add(binary.len())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame size overflow"))?;
     let total_u32 = u32::try_from(total_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame exceeds u32 max"))?;
-    let json_u32 = u32::try_from(json_bytes.len())
+    let json_u32 = u32::try_from(json_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "header exceeds u32 max"))?;
 
-    let mut prefix = [0u8; 8];
-    prefix[0..4].copy_from_slice(&total_u32.to_be_bytes());
-    prefix[4..8].copy_from_slice(&json_u32.to_be_bytes());
-    writer.write_all(&prefix)?;
-    writer.write_all(&json_bytes)?;
-    if !binary.is_empty() {
-        writer.write_all(binary)?;
+    buf[0..4].copy_from_slice(&total_u32.to_be_bytes());
+    buf[4..8].copy_from_slice(&json_u32.to_be_bytes());
+    if !binary.is_empty() && binary.len() <= INLINE_BINARY_LIMIT {
+        buf.extend_from_slice(binary);
+        writer.write_all(&buf)?;
+    } else {
+        writer.write_all(&buf)?;
+        if !binary.is_empty() {
+            writer.write_all(binary)?;
+        }
     }
     writer.flush()
 }

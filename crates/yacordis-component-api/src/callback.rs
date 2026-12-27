@@ -13,7 +13,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde_json::Value;
 
-use crate::abi::{CODE_PANIC, CODE_REUSED, Callback, HostVTable, RawBuffer, RawCallbacks};
+use crate::abi::{
+    CODE_PANIC, CODE_REUSED, Callback, HostVTable, RawBuffer, RawCallbacks, RawSlice,
+};
 use crate::buffer;
 use crate::context::Context;
 
@@ -47,7 +49,7 @@ fn erase_shared<F>(
         *mut c_void,
         *const HostVTable,
         u64,
-        RawBuffer,
+        RawSlice,
         *mut RawBuffer,
         *mut RawCallbacks,
     ) -> i32,
@@ -69,7 +71,7 @@ fn erase_oneshot<F>(
         *mut c_void,
         *const HostVTable,
         u64,
-        RawBuffer,
+        RawSlice,
         *mut RawBuffer,
         *mut RawCallbacks,
     ) -> i32,
@@ -151,12 +153,6 @@ fn write_error_message(env: *const HostVTable, out: *mut RawBuffer, message: &st
     }
 }
 
-/// Free the `args` buffer the host handed to us, through the host's
-/// allocator when available.
-fn release_args(env: *const HostVTable, args: RawBuffer) {
-    buffer::free_buffer_with(env, args);
-}
-
 impl Callback {
     /// A callback that never does anything (placeholder for empty
     /// protocol slots).
@@ -213,9 +209,9 @@ impl Callback {
 
 extern "C" fn disposer_trampoline<F>(
     user_data: *mut c_void,
-    env: *const HostVTable,
+    _env: *const HostVTable,
     _ctx: u64,
-    args: RawBuffer,
+    _args: RawSlice,
     _out_json: *mut RawBuffer,
     _out_callbacks: *mut RawCallbacks,
 ) -> i32
@@ -223,21 +219,19 @@ where
     F: FnOnce() + Send + 'static,
 {
     // SAFETY: state matches the constructor.
-    let code = unsafe {
+    unsafe {
         take_oneshot::<F>(user_data, |f| {
             f();
             0
         })
-    };
-    release_args(env, args);
-    code
+    }
 }
 
 extern "C" fn listener_trampoline<F>(
     user_data: *mut c_void,
     env: *const HostVTable,
     ctx: u64,
-    args: RawBuffer,
+    args: RawSlice,
     out_json: *mut RawBuffer,
     _out_callbacks: *mut RawCallbacks,
 ) -> i32
@@ -246,7 +240,7 @@ where
 {
     let payload = parse_args(args);
     // SAFETY: state matches the constructor.
-    let code = unsafe {
+    unsafe {
         with_shared::<F>(user_data, |f| {
             let context = Context::from_raw(env, ctx);
             match f(&context, &payload) {
@@ -257,16 +251,14 @@ where
                 None => 0,
             }
         })
-    };
-    release_args(env, args);
-    code
+    }
 }
 
 extern "C" fn apply_trampoline<F>(
     user_data: *mut c_void,
     env: *const HostVTable,
     ctx: u64,
-    args: RawBuffer,
+    args: RawSlice,
     out_json: *mut RawBuffer,
     _out_callbacks: *mut RawCallbacks,
 ) -> i32
@@ -278,7 +270,7 @@ where
 {
     let config = parse_args(args);
     // SAFETY: state matches the constructor.
-    let code = unsafe {
+    unsafe {
         with_shared::<F>(user_data, |f| {
             let context = Context::from_raw(env, ctx);
             match f(&context, &config) {
@@ -289,16 +281,14 @@ where
                 }
             }
         })
-    };
-    release_args(env, args);
-    code
+    }
 }
 
 extern "C" fn effect_setup_trampoline<F>(
     user_data: *mut c_void,
     env: *const HostVTable,
     ctx: u64,
-    args: RawBuffer,
+    _args: RawSlice,
     out_json: *mut RawBuffer,
     out_callbacks: *mut RawCallbacks,
 ) -> i32
@@ -308,7 +298,7 @@ where
         + 'static,
 {
     // SAFETY: state matches the constructor.
-    let code = unsafe {
+    unsafe {
         take_oneshot::<F>(user_data, |f| {
             let context = Context::from_raw(env, ctx);
             match f(&context) {
@@ -331,16 +321,14 @@ where
                 }
             }
         })
-    };
-    release_args(env, args);
-    code
+    }
 }
 
 extern "C" fn work_trampoline<F>(
     user_data: *mut c_void,
     env: *const HostVTable,
     ctx: u64,
-    args: RawBuffer,
+    _args: RawSlice,
     out_json: *mut RawBuffer,
     _out_callbacks: *mut RawCallbacks,
 ) -> i32
@@ -349,7 +337,7 @@ where
 {
     // SAFETY: the host passes the process-static vtable pointer.
     let env_ref: &'static HostVTable = unsafe { &*env };
-    let code = unsafe {
+    unsafe {
         with_shared::<F>(user_data, |f| match f(ctx, env_ref) {
             Ok(value) => {
                 write_json(env, out_json, &value);
@@ -360,13 +348,16 @@ where
                 3
             }
         })
-    };
-    release_args(env, args);
-    code
+    }
 }
 
-fn parse_args(args: RawBuffer) -> Value {
-    buffer::buffer_to_json(args).unwrap_or(Value::Null)
+fn parse_args(args: RawSlice) -> Value {
+    // SAFETY: caller keeps `args` valid and immutable for the call duration.
+    let bytes = unsafe { args.as_bytes() };
+    if bytes.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_slice(bytes).unwrap_or(Value::Null)
 }
 
 #[cfg(test)]
@@ -380,7 +371,8 @@ mod tests {
     use crate::abi::{CODE_PANIC, CODE_REUSED, RawCallbacks};
     use crate::context::Context;
 
-    fn invoke(callback: &Callback, args: RawBuffer) -> (i32, RawBuffer, RawCallbacks) {
+    fn invoke(callback: &Callback, args: &Value) -> (i32, RawBuffer, RawCallbacks) {
+        let bytes = serde_json::to_vec(args).expect("serialize test input");
         let mut out_json = RawBuffer::EMPTY;
         let mut out_callbacks = RawCallbacks::EMPTY;
         let invoke = callback.invoke.expect("callback has an entry point");
@@ -389,16 +381,12 @@ mod tests {
                 callback.user_data,
                 std::ptr::null(),
                 0,
-                args,
+                RawSlice::from_bytes(&bytes),
                 &mut out_json,
                 &mut out_callbacks,
             )
         };
         (code, out_json, out_callbacks)
-    }
-
-    fn json_buffer(value: &Value) -> RawBuffer {
-        buffer::buffer_from_vec(serde_json::to_vec(value).expect("serialize test input"))
     }
 
     fn drop_callback(callback: &Callback) {
@@ -417,9 +405,9 @@ mod tests {
         })
         .into_raw();
 
-        let (first, _, _) = invoke(&callback, json_buffer(&json!(null)));
+        let (first, _, _) = invoke(&callback, &json!(null));
         assert_eq!(first, 0);
-        let (second, _, _) = invoke(&callback, json_buffer(&json!(null)));
+        let (second, _, _) = invoke(&callback, &json!(null));
         assert_eq!(second, CODE_REUSED);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
 
@@ -440,11 +428,11 @@ mod tests {
             }
         });
 
-        let (panicked, out_json, _) = invoke(&callback, json_buffer(&json!({ "x": 1 })));
+        let (panicked, out_json, _) = invoke(&callback, &json!({ "x": 1 }));
         assert_eq!(panicked, CODE_PANIC);
         assert!(out_json.ptr.is_null());
 
-        let (finished, out_json, _) = invoke(&callback, json_buffer(&json!({ "x": 2 })));
+        let (finished, out_json, _) = invoke(&callback, &json!({ "x": 2 }));
         assert_eq!(finished, 1);
         let response: Value =
             serde_json::from_slice(&buffer::buffer_into_vec(out_json)).expect("json output");
@@ -467,12 +455,12 @@ mod tests {
             },
         );
 
-        let (failed, out_json, _) = invoke(&callback, json_buffer(&json!({ "fail": true })));
+        let (failed, out_json, _) = invoke(&callback, &json!({ "fail": true }));
         assert_eq!(failed, 3);
         assert_eq!(buffer::buffer_to_string(out_json), "bad config");
         buffer::free_buffer(out_json);
 
-        let (ok, out_json, _) = invoke(&callback, json_buffer(&json!({})));
+        let (ok, out_json, _) = invoke(&callback, &json!({}));
         assert_eq!(ok, 0);
         assert!(out_json.ptr.is_null());
 
@@ -499,8 +487,7 @@ mod tests {
                     .unwrap()
                     .clone()
                     .expect("callback handle");
-                let (code, out_json, _) =
-                    invoke(&cb.0, json_buffer(&json!({ "depth": depth - 1 })));
+                let (code, out_json, _) = invoke(&cb.0, &json!({ "depth": depth - 1 }));
                 assert_eq!(code, 1);
                 let inner: Value =
                     serde_json::from_slice(&buffer::buffer_into_vec(out_json)).expect("json");
@@ -518,7 +505,7 @@ mod tests {
                 let cb = Arc::clone(&callback);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    let (code, out_json, _) = invoke(&cb.0, json_buffer(&json!({ "depth": 2 })));
+                    let (code, out_json, _) = invoke(&cb.0, &json!({ "depth": 2 }));
                     assert_eq!(code, 1);
                     let response: Value =
                         serde_json::from_slice(&buffer::buffer_into_vec(out_json)).expect("json");
@@ -564,7 +551,7 @@ mod tests {
                 let cb = Arc::clone(&callback);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    invoke(&cb.0, json_buffer(&json!(null))).0
+                    invoke(&cb.0, &json!(null)).0
                 })
             })
             .collect();
