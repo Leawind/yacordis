@@ -6,7 +6,9 @@
 //! scenario ends by checking that the count came back to the baseline it
 //! started from.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,17 +20,11 @@ use yacordis_loader::{BuildOptions, Loader, live_blobs};
 const WAIT: Duration = Duration::from_secs(5);
 
 fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blob-component")
+    common::fixture_dir("blob-component")
 }
 
 fn build_options() -> BuildOptions {
-    BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/blob-integration"),
-        ),
-    }
+    common::fixture_build_options()
 }
 
 /// The service the blob component injects, provided by a fiber of its own

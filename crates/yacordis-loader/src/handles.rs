@@ -197,3 +197,64 @@ pub(crate) enum LifecycleHandle {
     Fiber(FiberHandle),
     Work(WorkHandle),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn concurrent_get_context_sweeps_dead_handle_safely_under_rwlock() {
+        let root = Context::new();
+        let live_slot: Arc<Mutex<Option<Context>>> = Arc::default();
+        let dead_slot: Arc<Mutex<Option<Context>>> = Arc::default();
+        let live_cap = live_slot.clone();
+        let dead_cap = dead_slot.clone();
+
+        let live_fiber = root
+            .component(
+                move |c: &Context, _: &serde_json::Value| {
+                    *live_cap.lock().unwrap() = Some(c.clone());
+                    Ok(())
+                },
+                json!(null),
+            )
+            .expect("live child");
+        let dead_fiber = root
+            .component(
+                move |c: &Context, _: &serde_json::Value| {
+                    *dead_cap.lock().unwrap() = Some(c.clone());
+                    Ok(())
+                },
+                json!(null),
+            )
+            .expect("dead child");
+
+        let table = Arc::new(HandleTable::new());
+        let live_id = table.insert(HostObject::Context(
+            live_slot.lock().unwrap().take().unwrap(),
+        ));
+        let dead_id = table.insert(HostObject::Context(
+            dead_slot.lock().unwrap().take().unwrap(),
+        ));
+        dead_fiber.dispose();
+
+        let barrier = Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let table = table.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..50 {
+                        assert!(table.get_context(live_id).is_some());
+                        assert!(table.get_context(dead_id).is_none());
+                    }
+                });
+            }
+        });
+        assert_eq!(table.len(), 1);
+        live_fiber.dispose();
+    }
+}

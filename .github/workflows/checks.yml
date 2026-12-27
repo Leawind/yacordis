@@ -42,7 +42,7 @@ jobs:
       # Without ast-grep the loader's lint contract tests silently skip.
       - run: npm install --global @ast-grep/cli
       - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked -- --include-ignored
 
   msrv:
     name: check (msrv 1.85)

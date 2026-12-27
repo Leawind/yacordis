@@ -1121,4 +1121,75 @@ mod tests {
         }
         panic!("cancelled future did not deliver Cancelled outcome");
     }
+
+    #[test]
+    fn blocking_pool_reuses_idle_worker_threads() {
+        let ctx = Context::new();
+        let mut threads = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let (tx, rx) = mpsc::channel();
+            ctx.run_blocking_typed(
+                "reuse",
+                |_| Ok(thread::current().id()),
+                move |_, outcome| {
+                    if let WorkOutcome::Done(tid) = outcome {
+                        let _ = tx.send(tid);
+                    }
+                },
+            )
+            .expect("run_blocking_typed");
+            threads.insert(rx.recv_timeout(Duration::from_secs(2)).expect("tid"));
+        }
+        assert!(
+            threads.len() <= 2,
+            "expected idle blocking pool threads to be reused, saw {}",
+            threads.len()
+        );
+    }
+
+    struct FailingExecutor;
+
+    impl WorkExecutor for FailingExecutor {
+        fn spawn_blocking(&self, _task: Box<dyn FnOnce() + Send>) -> Result<(), std::io::Error> {
+            Err(std::io::Error::other("rejected"))
+        }
+
+        fn spawn_future(
+            &self,
+            _id: u64,
+            _cancelled: Arc<AtomicBool>,
+            _future: Pin<Box<dyn Future<Output = ()> + Send>>,
+        ) -> Result<(), std::io::Error> {
+            Err(std::io::Error::other("rejected"))
+        }
+    }
+
+    #[test]
+    fn executor_submission_errors_leave_no_leaked_works_or_effects() {
+        let root = Context::with_executor(Arc::new(FailingExecutor));
+        let slot: Arc<Mutex<Option<Context>>> = Arc::default();
+        let slot_body = slot.clone();
+        let handle = root
+            .component(
+                move |ctx: &Context, _: &Value| -> Result<(), ComponentError> {
+                    *slot_body.lock().unwrap() = Some(ctx.clone());
+                    Ok(())
+                },
+                json!(null),
+            )
+            .expect("install");
+        let ctx = slot.lock().unwrap().clone().expect("ctx");
+        let fiber = ctx.fiber().upgrade().expect("fiber");
+
+        assert!(matches!(
+            ctx.run_blocking("fail-b", |_| Ok(json!(null)), |_, _| {}),
+            Err(CordisError::ComponentError(_))
+        ));
+        assert!(matches!(
+            ctx.spawn_future("fail-f", async { Ok(json!(null)) }, |_, _| {}),
+            Err(CordisError::ComponentError(_))
+        ));
+        assert!(fiber.inner.lock().unwrap().works.is_empty());
+        handle.dispose();
+    }
 }

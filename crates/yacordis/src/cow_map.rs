@@ -81,3 +81,59 @@ where
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ReentrantValue {
+        map: Arc<CowMap<String, Arc<ReentrantValue>>>,
+        drops: Arc<AtomicUsize>,
+        armed: bool,
+    }
+
+    impl Drop for ReentrantValue {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            let _ = self.map.get("marker");
+            let map = self.map.clone();
+            let drops = self.drops.clone();
+            self.map.update(|m| {
+                m.insert(
+                    "marker".to_owned(),
+                    Arc::new(ReentrantValue {
+                        map,
+                        drops,
+                        armed: false,
+                    }),
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn dropping_replaced_snapshot_outside_write_lock_allows_reentrant_update() {
+        let map: Arc<CowMap<String, Arc<ReentrantValue>>> = Arc::new(CowMap::new());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let armed = Arc::new(ReentrantValue {
+            map: map.clone(),
+            drops: drops.clone(),
+            armed: true,
+        });
+        map.update(|m| {
+            m.insert("item".to_owned(), armed);
+        });
+        // Removing from the cloned map drops only one Arc ref under the write
+        // lock; the final ref drops with `old` outside the lock so
+        // `ReentrantValue::drop` can re-enter `get` and `update` cleanly.
+        map.update(|m| {
+            m.remove("item");
+        });
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(map.contains_key("marker"));
+    }
+}

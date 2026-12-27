@@ -7,32 +7,17 @@
 //! process-global, and a test binary of its own keeps the assertions
 //! deterministic against sibling tests running in parallel elsewhere.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::json;
 use yacordis::prelude::*;
-use yacordis_loader::{BuildOptions, Loader};
-
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo-component")
-}
+use yacordis_loader::Loader;
 
 fn unique_artifact(test: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/handle-sweep-test")
-        .join(test);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    let options = BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(dir.clone()),
-    };
-    let artifact = Loader::build(fixture_dir(), &options).expect("build the demo component");
-    let unique = dir.join("demo-under-test.cdylib");
-    std::fs::copy(&artifact, &unique).expect("copy the artifact");
-    unique
+    common::unique_fixture_copy("handle-sweep", test, "demo-component")
 }
 
 #[test]

@@ -4,6 +4,8 @@
 //! writes to a mapped file (the Windows image lock, or an in-place
 //! truncation under a mapping on Unix).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,13 +14,11 @@ use yacordis::prelude::*;
 use yacordis_loader::{BuildOptions, LoadError, Loader, sha256_hex};
 
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo-component")
+    common::fixture_dir("demo-component")
 }
 
 fn scratch(test: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/materialize-test")
-        .join(test)
+    common::scratch_dir("materialize", test)
 }
 
 fn build_options(target_dir: &Path) -> BuildOptions {
@@ -69,9 +69,15 @@ fn file_is_writable(path: &Path) -> bool {
 /// the workspace so the copy builds outside its original directory.
 fn copy_fixture(destination: &Path) {
     std::fs::create_dir_all(destination.join("src")).expect("fixture source dir");
-    for file in ["Cargo.lock", "src/lib.rs"] {
-        std::fs::copy(fixtures().join(file), destination.join(file)).expect("copy fixture file");
-    }
+    std::fs::copy(
+        fixtures().join("Cargo.lock"),
+        destination.join("Cargo.lock"),
+    )
+    .expect("copy fixture lockfile");
+    // Rewrite `src/lib.rs` so it always carries a fresh mtime against the
+    // persistent rebuild target dir (resetting v2 -> v1 across repeated runs).
+    let lib_src = std::fs::read(fixtures().join("src/lib.rs")).expect("read fixture source");
+    std::fs::write(destination.join("src/lib.rs"), lib_src).expect("write fixture source");
     let api = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../yacordis-component-api")
         .to_string_lossy()
@@ -90,13 +96,10 @@ fn copy_fixture(destination: &Path) {
 
 #[test]
 fn materialized_copies_are_content_addressed_and_shared() {
-    let root = scratch("shared");
-    let _ = std::fs::remove_dir_all(&root);
-    let source = Loader::build(fixtures(), &build_options(&root.join("target")))
-        .expect("build the demo component");
+    let source = common::unique_fixture_copy("materialize", "shared", "demo-component");
     let bytes = std::fs::read(&source).expect("read the artifact");
     let expected_digest = sha256_hex(&bytes);
-    let cache = root.join("cache");
+    let cache = common::scratch_dir("materialize", "shared-cache");
 
     // Concurrent materializes of the same content settle on one copy.
     let threads: Vec<_> = (0..4)
@@ -168,12 +171,12 @@ fn materialized_copies_are_content_addressed_and_shared() {
 }
 
 #[test]
+#[ignore = "slow: isolated cdylib rebuild-while-mapped test"]
 fn rebuilding_the_artifact_while_the_old_copy_is_mapped_loads_new_code() {
     let root = scratch("rebuild");
-    let _ = std::fs::remove_dir_all(&root);
     let working = root.join("component");
     copy_fixture(&working);
-    let target = root.join("target");
+    let target = common::rebuild_target_dir();
     let cache = root.join("cache");
 
     let first_path =

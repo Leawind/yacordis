@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -16,12 +18,7 @@ fn ast_grep_available() -> bool {
 }
 
 fn scratch_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/contract-test")
-        .join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
+    common::scratch_dir("contract", name)
 }
 
 #[test]
@@ -122,15 +119,9 @@ fn dispose_audit_collects_stashed_context_handles() {
 }
 
 fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo-component")
+    common::fixture_dir("demo-component")
 }
 
 fn build_options() -> BuildOptions {
-    BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/loader-integration"),
-        ),
-    }
+    common::fixture_build_options()
 }

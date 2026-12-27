@@ -6,54 +6,21 @@
 //! image, so there the copy goes when the library is unloaded. A failed
 //! load maps nothing and deletes its copy on every platform.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
-use yacordis_loader::{BuildOptions, LoadError, Loader};
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo-component")
-}
-
-fn scratch(test: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/materialize-test")
-        .join(test)
-}
-
-fn build_options(target_dir: &Path) -> BuildOptions {
-    BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(target_dir.to_path_buf()),
-    }
-}
+use yacordis_loader::{LoadError, Loader};
 
 fn context() -> Context {
     let ctx = Context::new();
     ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
         .expect("provide database");
     ctx
-}
-
-fn copy_fixture(destination: &Path) {
-    std::fs::create_dir_all(destination.join("src")).expect("fixture source dir");
-    for file in ["Cargo.lock", "src/lib.rs"] {
-        std::fs::copy(fixtures().join(file), destination.join(file)).expect("copy fixture file");
-    }
-    let api = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../yacordis-component-api")
-        .to_string_lossy()
-        .replace('\\', "/");
-    let manifest = std::fs::read_to_string(fixtures().join("Cargo.toml")).expect("read manifest");
-    let manifest = manifest.replace(
-        "path = \"../../../../yacordis-component-api\"",
-        &format!("path = \"{api}\""),
-    );
-    std::fs::write(destination.join("Cargo.toml"), manifest).expect("write manifest");
 }
 
 /// Poll until `check` holds: file handles and deletions are asynchronous
@@ -84,15 +51,10 @@ fn names(dir: &Path) -> Vec<String> {
 
 #[test]
 fn an_ephemeral_load_leaves_no_copy_after_the_mapping_closes() {
-    let root = scratch("ephemeral-source");
-    let _ = std::fs::remove_dir_all(&root);
-    let working = root.join("component");
-    copy_fixture(&working);
-    let target = root.join("target");
+    let root = common::scratch_dir("ephemeral", "source");
     let cache = root.join("cache");
 
-    let artifact =
-        Loader::build(&working, &build_options(&target)).expect("build the fixture artifact");
+    let artifact = common::prebuilt_fixture("demo-component");
     let library =
         Loader::load_materialized_ephemeral(&artifact, &cache).expect("load an ephemeral copy");
     let copy = library.path().to_path_buf();
@@ -154,15 +116,10 @@ fn an_ephemeral_load_leaves_no_copy_after_the_mapping_closes() {
 
 #[test]
 fn an_ephemeral_bytes_load_leaves_no_copy_after_the_mapping_closes() {
-    let root = scratch("ephemeral-bytes");
-    let _ = std::fs::remove_dir_all(&root);
-    let working = root.join("component");
-    copy_fixture(&working);
-    let target = root.join("target");
+    let root = common::scratch_dir("ephemeral", "bytes");
     let cache = root.join("cache");
 
-    let artifact =
-        Loader::build(&working, &build_options(&target)).expect("build the fixture artifact");
+    let artifact = common::prebuilt_fixture("demo-component");
     let bytes = std::fs::read(&artifact).expect("read the artifact");
     let library = Loader::load_bytes_ephemeral(&bytes, &cache).expect("load ephemeral bytes");
     let copy = library.path().to_path_buf();
@@ -195,15 +152,10 @@ fn an_ephemeral_bytes_load_leaves_no_copy_after_the_mapping_closes() {
 
 #[test]
 fn concurrent_ephemeral_loads_own_separate_copies() {
-    let root = scratch("ephemeral-shared");
-    let _ = std::fs::remove_dir_all(&root);
-    let working = root.join("component");
-    copy_fixture(&working);
-    let target = root.join("target");
+    let root = common::scratch_dir("ephemeral", "shared");
     let cache = root.join("cache");
 
-    let artifact =
-        Loader::build(&working, &build_options(&target)).expect("build the fixture artifact");
+    let artifact = common::prebuilt_fixture("demo-component");
     let first =
         Loader::load_materialized_ephemeral(&artifact, &cache).expect("load the first copy");
     let second =
@@ -251,8 +203,7 @@ fn concurrent_ephemeral_loads_own_separate_copies() {
 
 #[test]
 fn a_failed_ephemeral_load_leaves_nothing() {
-    let root = scratch("ephemeral-failed");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = common::scratch_dir("ephemeral", "failed");
     let cache = root.join("cache");
     std::fs::create_dir_all(&cache).expect("create cache");
 

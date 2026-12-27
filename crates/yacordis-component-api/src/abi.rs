@@ -260,3 +260,23 @@ pub mod log_level {
 pub const CODE_PANIC: i32 = -1;
 /// Code returned when a one-shot callback is invoked a second time.
 pub const CODE_REUSED: i32 = -2;
+
+#[cfg(test)]
+mod tests {
+    use super::RawSlice;
+
+    #[test]
+    fn raw_slice_handles_empty_null_and_valid_bytes() {
+        assert!(unsafe { RawSlice::EMPTY.as_bytes() }.is_empty());
+        let null_with_len = RawSlice {
+            ptr: std::ptr::null(),
+            len: 5,
+        };
+        assert!(unsafe { null_with_len.as_bytes() }.is_empty());
+        assert!(unsafe { RawSlice::from_bytes(b"").as_bytes() }.is_empty());
+        assert_eq!(
+            unsafe { RawSlice::from_bytes(b"hello").as_bytes() },
+            b"hello"
+        );
+    }
+}

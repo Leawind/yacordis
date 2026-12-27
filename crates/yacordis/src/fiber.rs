@@ -844,7 +844,7 @@ struct UpdateGuard<'a> {
 impl Drop for UpdateGuard<'_> {
     fn drop(&mut self) {
         {
-            let mut inner = self.fiber.inner.lock().unwrap();
+            let mut inner = self.fiber.lock_inner();
             inner.updating = inner.updating.saturating_sub(1);
         }
         self.fiber.settle_signal.notify_all();
@@ -874,7 +874,7 @@ impl Drop for FinishGuard<'_> {
             return;
         }
         {
-            let mut inner = self.fiber.inner.lock().unwrap();
+            let mut inner = self.fiber.lock_inner();
             inner.finishing = false;
         }
         self.fiber.settle_signal.notify_all();
@@ -2783,5 +2783,246 @@ mod tests {
             waited < std::time::Duration::from_secs(5),
             "gave up far too late ({waited:?})"
         );
+    }
+
+    #[test]
+    fn update_guard_drop_refreshes_state_bits_when_dispose_was_requested() {
+        let ctx = Context::new();
+        let handle = ctx
+            .component(|_ctx: &Context, _: &Value| Ok(()), json!(null))
+            .expect("install");
+        let fiber = handle.upgrade().expect("fiber");
+        assert!(fiber.is_ready());
+        assert!(fiber.is_live());
+
+        let guard = fiber.begin_update();
+        fiber.lock_inner().dispose_requested = true;
+        // While an update is in flight, `is_ready`/`is_live` stay true even
+        // when disposal was requested.
+        assert!(fiber.is_ready());
+        assert!(fiber.is_live());
+
+        drop(guard);
+        // Lock-free `state_bits` must reflect `updating == 0` immediately.
+        assert!(!fiber.is_ready());
+        assert!(!fiber.is_live());
+
+        fiber.lock_inner().dispose_requested = false;
+        handle.dispose();
+    }
+
+    struct NamedProvides {
+        inject: Inject,
+        provides: Vec<String>,
+        fail: bool,
+        schema: Option<crate::schema::Schema>,
+    }
+
+    impl Component for NamedProvides {
+        fn inject(&self) -> Inject {
+            self.inject.clone()
+        }
+        fn provides(&self) -> Vec<String> {
+            self.provides.clone()
+        }
+        fn schema(&self) -> Option<crate::schema::Schema> {
+            self.schema.clone()
+        }
+        fn apply(&self, _ctx: &Context, _config: &Value) -> ComponentResult {
+            if self.fail {
+                Err(ComponentError::new("boom"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct TestInterceptSvc;
+
+    impl crate::service::ServiceSpec for TestInterceptSvc {
+        const NAME: &'static str = "typed-intercept-counter";
+        type Value = ();
+    }
+
+    impl crate::service::InterceptableService for TestInterceptSvc {
+        type Intercept = u32;
+        fn merge_intercept(layers: &[&Self::Intercept]) -> Self::Intercept {
+            layers.last().copied().copied().unwrap_or(0)
+        }
+    }
+
+    fn counters(ctx: &Context) -> (usize, usize, usize, usize, bool) {
+        (
+            ctx.core.active_committed_fibers.load(Ordering::Acquire),
+            ctx.core.active_intercept_entries.load(Ordering::Acquire),
+            ctx.core.declared_provides_fibers.load(Ordering::Acquire),
+            ctx.core.pending_required_fibers.load(Ordering::Acquire),
+            ctx.core.has_reported_cycles.load(Ordering::Acquire),
+        )
+    }
+
+    #[test]
+    fn core_fast_path_counters_return_to_zero_across_all_transitions() {
+        let ctx = Context::new();
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
+
+        // 1. Provider + required consumer activation and teardown.
+        let provider = ctx
+            .component(
+                |c: &Context, _: &Value| -> ComponentResult {
+                    c.provide("svc", Arc::new(json!(1)))
+                        .map_err(ComponentError::new)
+                },
+                json!(null),
+            )
+            .expect("provider");
+        let consumer = ctx
+            .inject(Inject::required(&["svc"]), |_c: &Context| Ok(()))
+            .expect("consumer");
+        assert_eq!(consumer.state(), FiberState::Active);
+        assert_eq!(counters(&ctx), (1, 0, 0, 0, false));
+        provider.dispose();
+        assert_eq!(consumer.state(), FiberState::Pending);
+        assert_eq!(counters(&ctx), (0, 0, 0, 1, false));
+        consumer.dispose();
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
+
+        // 2. Body failure and schema validation failure.
+        let failed = ctx
+            .component_dyn(
+                Arc::new(NamedProvides {
+                    inject: Inject::none(),
+                    provides: vec!["x".into()],
+                    fail: true,
+                    schema: None,
+                }),
+                json!(null),
+            )
+            .expect("failed body");
+        assert_eq!(failed.state(), FiberState::Failed);
+        assert_eq!(counters(&ctx), (0, 0, 1, 0, false));
+        failed.dispose();
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
+
+        let bad_schema = ctx
+            .component_dyn(
+                Arc::new(NamedProvides {
+                    inject: Inject::none(),
+                    provides: vec!["y".into()],
+                    fail: false,
+                    schema: Some(
+                        crate::schema::Schema::object()
+                            .req("k", crate::schema::Schema::string())
+                            .build(),
+                    ),
+                }),
+                json!({}),
+            )
+            .expect("schema failure");
+        assert_eq!(bad_schema.state(), FiberState::Failed);
+        bad_schema.dispose();
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
+
+        // 3. `replace_component` changing `provides` from non-empty -> empty -> non-empty.
+        let with_prov: Arc<dyn Component> = Arc::new(NamedProvides {
+            inject: Inject::none(),
+            provides: vec!["svc".into()],
+            fail: false,
+            schema: None,
+        });
+        let without_prov: Arc<dyn Component> = Arc::new(NamedProvides {
+            inject: Inject::none(),
+            provides: Vec::new(),
+            fail: false,
+            schema: None,
+        });
+        let with_prov_again: Arc<dyn Component> = Arc::new(NamedProvides {
+            inject: Inject::none(),
+            provides: vec!["svc".into()],
+            fail: false,
+            schema: None,
+        });
+        let rep = ctx
+            .component_dyn(with_prov.clone(), json!(null))
+            .expect("install with provides");
+        assert_eq!(counters(&ctx).2, 1);
+        ctx.replace_component(with_prov, without_prov.clone())
+            .expect("replace to empty provides");
+        assert_eq!(counters(&ctx).2, 0);
+        ctx.replace_component(without_prov, with_prov_again)
+            .expect("replace back to provides");
+        assert_eq!(counters(&ctx).2, 1);
+        rep.dispose();
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
+
+        // 4. Dynamic `set_inject` switching pending_required_fibers 0 -> 1 -> 0.
+        let dyn_fib = ctx
+            .component(|_c: &Context, _: &Value| Ok(()), json!(null))
+            .expect("dyn fiber");
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
+        dyn_fib
+            .set_inject(Inject::required(&["missing"]))
+            .expect("require missing");
+        assert_eq!(counters(&ctx), (0, 0, 0, 1, false));
+        dyn_fib.set_inject(Inject::none()).expect("clear inject");
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
+        dyn_fib.dispose();
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
+
+        // 5. Dependency cycle sets and clears `has_reported_cycles`.
+        let cyc_a = ctx
+            .component_dyn(
+                Arc::new(NamedProvides {
+                    inject: Inject::required(&["b"]),
+                    provides: vec!["a".into()],
+                    fail: false,
+                    schema: None,
+                }),
+                json!(null),
+            )
+            .expect("cycle a");
+        let cyc_b = ctx
+            .component_dyn(
+                Arc::new(NamedProvides {
+                    inject: Inject::required(&["a"]),
+                    provides: vec!["b".into()],
+                    fail: false,
+                    schema: None,
+                }),
+                json!(null),
+            )
+            .expect("cycle b");
+        assert_eq!(counters(&ctx), (0, 0, 2, 2, true));
+        cyc_a.dispose();
+        // `reported_cycles` is pruned on the next `report_cycles` pass (install / notify).
+        crate::diagnose::report_cycles(&ctx.core);
+        assert_eq!(counters(&ctx), (0, 0, 1, 1, false));
+        cyc_b.dispose();
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
+
+        // 6. Parent + child JSON and typed intercepts.
+        let parent_intercept = ctx
+            .component(
+                |c: &Context, _: &Value| -> ComponentResult {
+                    c.intercept("cfg", json!({ "a": 1 }))
+                        .map_err(ComponentError::new)?;
+                    c.component(
+                        |child: &Context, _: &Value| -> ComponentResult {
+                            child
+                                .intercept_service::<TestInterceptSvc>(42)
+                                .map_err(ComponentError::new)?;
+                            Ok(())
+                        },
+                        json!(null),
+                    )
+                    .map_err(ComponentError::new)?;
+                    Ok(())
+                },
+                json!(null),
+            )
+            .expect("intercept parent");
+        assert_eq!(counters(&ctx), (0, 2, 0, 0, false));
+        parent_intercept.dispose();
+        assert_eq!(counters(&ctx), (0, 0, 0, 0, false));
     }
 }

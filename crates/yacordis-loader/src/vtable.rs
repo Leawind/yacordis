@@ -585,3 +585,31 @@ pub(crate) static HOST_VTABLE: HostVTable = HostVTable {
     blob_release: v_blob_release,
     work_blob_open: v_work_blob_open,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{slice_to_json, slice_to_str};
+    use serde_json::{Value, json};
+    use yacordis_component_api::RawSlice;
+
+    #[test]
+    fn slice_decoders_handle_empty_null_invalid_utf8_and_invalid_json() {
+        assert_eq!(slice_to_str(RawSlice::EMPTY), "");
+        assert_eq!(
+            slice_to_str(RawSlice {
+                ptr: std::ptr::null(),
+                len: 4,
+            }),
+            ""
+        );
+        assert_eq!(slice_to_str(RawSlice::from_bytes(b"ok")), "ok");
+        assert!(slice_to_str(RawSlice::from_bytes(&[0xff, 0xfe])).contains('\u{FFFD}'));
+
+        assert_eq!(slice_to_json(RawSlice::EMPTY), Value::Null);
+        assert_eq!(slice_to_json(RawSlice::from_bytes(b"{bad")), Value::Null);
+        assert_eq!(
+            slice_to_json(RawSlice::from_bytes(br#"{"k":1}"#)),
+            json!({ "k": 1 })
+        );
+    }
+}

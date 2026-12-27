@@ -759,3 +759,106 @@ fn fiber_update_listener_is_removed_when_the_fiber_restarts() {
     );
     assert_eq!(target.config(), Some(json!({ "n": 2 })));
 }
+
+struct OncePing;
+
+impl NativeEvent for OncePing {
+    const NAME: &'static str = "once/concurrent-native";
+    type Args = ();
+    type Ret = ();
+}
+
+#[test]
+fn once_listener_fires_exactly_once_under_concurrent_emit() {
+    let ctx = Context::new();
+    let json_hits = Arc::new(AtomicUsize::new(0));
+    let native_hits = Arc::new(AtomicUsize::new(0));
+    let jh = json_hits.clone();
+    let nh = native_hits.clone();
+    ctx.once("once/concurrent-json", move |_, _| {
+        jh.fetch_add(1, Ordering::SeqCst);
+        None
+    })
+    .expect("once json");
+    ctx.once_native::<OncePing>(move |_, ()| {
+        nh.fetch_add(1, Ordering::SeqCst);
+        None
+    })
+    .expect("once native");
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let ctx = ctx.clone();
+            let barrier = barrier.clone();
+            scope.spawn(move || {
+                barrier.wait();
+                ctx.emit("once/concurrent-json", &json!(null));
+                ctx.emit_native::<OncePing>(&());
+            });
+        }
+    });
+    assert_eq!(json_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(native_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn once_listener_panic_and_reentrant_removal_stay_consistent() {
+    let ctx = Context::new();
+    // Part 1: panicking `once` listener is consumed on first emit while sibling keeps firing.
+    let panic_hits = Arc::new(AtomicUsize::new(0));
+    let sibling_hits = Arc::new(AtomicUsize::new(0));
+    let ph = panic_hits.clone();
+    let sh = sibling_hits.clone();
+    ctx.once("once/panic", move |_, _| {
+        ph.fetch_add(1, Ordering::SeqCst);
+        panic!("once boom");
+    })
+    .expect("once panic");
+    ctx.on("once/panic", move |_, _| {
+        sh.fetch_add(1, Ordering::SeqCst);
+        None
+    })
+    .expect("sibling");
+    ctx.emit("once/panic", &json!(null));
+    ctx.emit("once/panic", &json!(null));
+    assert_eq!(panic_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(sibling_hits.load(Ordering::SeqCst), 2);
+
+    // Part 2: `once` listener disposing itself and a downstream sibling mid-dispatch.
+    let self_handle: Arc<Mutex<Option<EffectHandle>>> = Arc::default();
+    let down_handle: Arc<Mutex<Option<EffectHandle>>> = Arc::default();
+    let ran_self = Arc::new(AtomicUsize::new(0));
+    let ran_down = Arc::new(AtomicUsize::new(0));
+
+    let sh_cap = self_handle.clone();
+    let dh_cap = down_handle.clone();
+    let rs = ran_self.clone();
+    let h_self = ctx
+        .once("once/reentrant", move |_, _| {
+            rs.fetch_add(1, Ordering::SeqCst);
+            if let Some(h) = sh_cap.lock().unwrap().take() {
+                h.dispose();
+            }
+            if let Some(h) = dh_cap.lock().unwrap().take() {
+                h.dispose();
+            }
+            None
+        })
+        .expect("once self");
+    *self_handle.lock().unwrap() = Some(h_self);
+
+    let rd = ran_down.clone();
+    let h_down = ctx
+        .on("once/reentrant", move |_, _| {
+            rd.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .expect("downstream");
+    *down_handle.lock().unwrap() = Some(h_down);
+
+    ctx.emit("once/reentrant", &json!(null));
+    ctx.emit("once/reentrant", &json!(null));
+    assert_eq!(ran_self.load(Ordering::SeqCst), 1);
+    assert_eq!(ran_down.load(Ordering::SeqCst), 0);
+}

@@ -16,7 +16,7 @@ fn fixture_dir(name: &str) -> PathBuf {
 }
 
 fn cache_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/loader-bench-cache")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/loader-bench-cache")
 }
 
 fn build_and_map(fixture: &str, target_subdir: &str) -> ComponentLibrary {
@@ -25,7 +25,7 @@ fn build_and_map(fixture: &str, target_subdir: &str) -> ComponentLibrary {
         lint: false,
         target_dir: Some(
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../target")
+                .join("../../target")
                 .join(target_subdir),
         ),
     };
@@ -41,7 +41,7 @@ fn bench_demo_ffi(c: &mut Criterion) {
     group.warm_up_time(Duration::from_millis(500));
     group.measurement_time(Duration::from_secs(2));
 
-    let lib = build_and_map("demo-component", "loader-integration");
+    let lib = build_and_map("demo-component", "loader-fixtures");
 
     {
         let ctx = Context::new();
@@ -110,7 +110,7 @@ fn bench_blob_ffi(c: &mut Criterion) {
     group.warm_up_time(Duration::from_millis(500));
     group.measurement_time(Duration::from_secs(2));
 
-    let lib = build_and_map("blob-component", "blob-integration");
+    let lib = build_and_map("blob-component", "loader-fixtures");
 
     let ctx = Context::new();
     ctx.provide("blob-dep", Arc::new(json!({ "ready": true })))

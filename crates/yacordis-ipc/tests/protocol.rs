@@ -151,3 +151,58 @@ fn parse_schema_covers_supported_types_bounds_defaults_and_errors() {
     assert!(parse_schema(&json!({ "type": "string", "minLength": -1 })).is_err());
     assert!(parse_schema(&json!({ "type": "object", "required": [1] })).is_err());
 }
+
+#[test]
+fn frame_round_trip_across_inline_binary_threshold_and_tcp_bufreader() {
+    let sizes = [0usize, 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 1, 128 * 1024];
+    let payloads: Vec<Vec<u8>> = sizes
+        .iter()
+        .map(|&len| (0..len).map(|i| (i % 251) as u8).collect())
+        .collect();
+
+    for (size, payload) in sizes.iter().zip(&payloads) {
+        let mut wire = Vec::new();
+        let header = json!({ "seq": size, "kind": "threshold" });
+        write_frame(&mut wire, &header, payload).expect("write cursor frame");
+        let mut cursor = Cursor::new(wire);
+        let frame = read_frame(&mut cursor, MAX_FRAME_BYTES)
+            .expect("read cursor frame")
+            .expect("frame present");
+        assert_eq!(frame.header, header);
+        assert_eq!(frame.binary, *payload);
+        assert!(
+            read_frame(&mut cursor, MAX_FRAME_BYTES)
+                .expect("clean eof")
+                .is_none()
+        );
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let client = std::net::TcpStream::connect(addr).expect("connect");
+    let (server, _) = listener.accept().expect("accept");
+    let mut reader = std::io::BufReader::with_capacity(16 * 1024, server);
+
+    let send_payloads = payloads.clone();
+    let writer_thread = std::thread::spawn(move || {
+        let mut writer = client;
+        for (size, payload) in sizes.iter().zip(&send_payloads) {
+            let header = json!({ "seq": size, "kind": "tcp" });
+            write_frame(&mut writer, &header, payload).expect("write tcp frame");
+        }
+    });
+
+    for (size, payload) in sizes.iter().zip(&payloads) {
+        let frame = read_frame(&mut reader, MAX_FRAME_BYTES)
+            .expect("read tcp frame")
+            .expect("tcp frame present");
+        assert_eq!(frame.header, json!({ "seq": size, "kind": "tcp" }));
+        assert_eq!(frame.binary, *payload);
+    }
+    assert!(
+        read_frame(&mut reader, MAX_FRAME_BYTES)
+            .expect("tcp eof")
+            .is_none()
+    );
+    writer_thread.join().expect("writer thread");
+}

@@ -2,37 +2,17 @@
 //! component's own reads with shallow object merge and reverted on
 //! restart/dispose, leaving the unload audit clean.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::json;
 use yacordis::prelude::*;
-use yacordis_loader::{BuildOptions, Loader};
-
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo-component")
-}
-
-fn build_options() -> BuildOptions {
-    BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/loader-integration"),
-        ),
-    }
-}
+use yacordis_loader::Loader;
 
 fn unique_artifact(test: &str) -> PathBuf {
-    let artifact = Loader::build(fixture_dir(), &build_options()).expect("build demo component");
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/intercept-test")
-        .join(test);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    let unique = dir.join(format!("demo.{}", std::env::consts::DLL_EXTENSION));
-    std::fs::copy(&artifact, &unique).expect("copy artifact");
-    unique
+    common::unique_fixture_copy("intercept", test, "demo-component")
 }
 
 fn read_cfg(ctx: &Context) -> serde_json::Value {

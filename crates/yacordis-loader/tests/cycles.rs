@@ -4,56 +4,23 @@
 //! One test function on purpose: the live-object counters are
 //! process-global, so a parallel case would race the baseline.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
-use yacordis_loader::{BuildOptions, Loader};
+use yacordis_loader::Loader;
 
 const CYCLES: usize = 100;
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo-component")
-}
-
-fn scratch(test: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/materialize-test")
-        .join(test)
-}
-
-fn build_options(target_dir: &Path) -> BuildOptions {
-    BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(target_dir.to_path_buf()),
-    }
-}
 
 fn context() -> Context {
     let ctx = Context::new();
     ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
         .expect("provide database");
     ctx
-}
-
-fn copy_fixture(destination: &Path) {
-    std::fs::create_dir_all(destination.join("src")).expect("fixture source dir");
-    for file in ["Cargo.lock", "src/lib.rs"] {
-        std::fs::copy(fixtures().join(file), destination.join(file)).expect("copy fixture file");
-    }
-    let api = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../yacordis-component-api")
-        .to_string_lossy()
-        .replace('\\', "/");
-    let manifest = std::fs::read_to_string(fixtures().join("Cargo.toml")).expect("read manifest");
-    let manifest = manifest.replace(
-        "path = \"../../../../yacordis-component-api\"",
-        &format!("path = \"{api}\""),
-    );
-    std::fs::write(destination.join("Cargo.toml"), manifest).expect("write manifest");
 }
 
 /// Windows keeps a deleted copy visible for a moment while handles close.
@@ -122,15 +89,12 @@ fn cycle(ctx: &Context, artifact: &Path, cache: &Path, round: usize) {
 }
 
 #[test]
+#[ignore = "slow: 100-cycle OS cdylib load/unload soak"]
 fn repeated_load_and_unload_cycles_leave_nothing_behind() {
-    let root = scratch("cycles");
-    let _ = std::fs::remove_dir_all(&root);
-    let working = root.join("component");
-    copy_fixture(&working);
-    let target = root.join("target");
+    let root = common::scratch_dir("cycles", "ephemeral");
     let cache = root.join("cache");
 
-    let artifact = Loader::build(&working, &build_options(&target)).expect("build the fixture");
+    let artifact = common::prebuilt_fixture("demo-component");
 
     let ctx = context();
     // Warm-up: one-off allocations (registries, thread-locals) are not

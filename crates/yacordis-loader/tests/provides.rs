@@ -2,44 +2,19 @@
 //! dependency-cycle diagnostics for cdylib components, both root
 //! installs and child installs from component code.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::json;
 use yacordis::prelude::*;
-use yacordis_loader::{BuildOptions, Loader};
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-}
-
-fn build_options() -> BuildOptions {
-    BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/loader-integration"),
-        ),
-    }
-}
+use yacordis_loader::Loader;
 
 /// Build `fixture_name` and copy the artifact to a per-test path so the
 /// test's own mapping can be unloaded without touching sibling mappings.
 fn unique_artifact(test: &str, fixture_name: &str) -> PathBuf {
-    let artifact = Loader::build(fixture(fixture_name), &build_options()).expect("build fixture");
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/provides-test")
-        .join(test);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    let unique = dir.join(format!(
-        "{fixture_name}.{}",
-        std::env::consts::DLL_EXTENSION
-    ));
-    std::fs::copy(&artifact, &unique).expect("copy artifact");
-    unique
+    common::unique_fixture_copy("provides", test, fixture_name)
 }
 
 #[test]

@@ -1,9 +1,10 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 
 use serde_json::json;
 use yacordis_loader::{
-    BuildOptions, Constraint, Loader, RegistryError, RegistryIndex, Repository, Sha256Verifier,
-    Version, sha256_hex,
+    Constraint, RegistryError, RegistryIndex, Repository, Sha256Verifier, Version, sha256_hex,
 };
 
 #[test]
@@ -159,21 +160,11 @@ fn install_verifies_checksum_and_abi_then_loads() {
 }
 
 fn build_fixture() -> PathBuf {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo-component");
-    let options = BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/loader-integration"),
-        ),
-    };
-    Loader::build(&fixture, &options).expect("build fixture")
+    common::prebuilt_fixture("demo-component")
 }
 
 fn temp_cache_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/registry-test")
-        .join(name);
+    let dir = common::scratch_dir("registry", name);
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }

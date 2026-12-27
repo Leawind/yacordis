@@ -3,37 +3,18 @@
 //! the violation named and degrade to keep-mapped while the host keeps
 //! serving.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
-use yacordis_loader::{BuildOptions, Loader, UnloadError};
+use yacordis_loader::{Loader, UnloadError};
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo-component")
-}
-
-/// Build the demo component into a private target dir, then copy the
-/// artifact to a unique file: two mappings of the same bytes keep each
-/// other locked (the OS refcounts per mapping), so every test needs its
-/// own copy to assert lock release.
 fn unique_artifact(test: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/unload-test")
-        .join(test);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    let options = BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(dir.clone()),
-    };
-    let artifact = Loader::build(fixture_dir(), &options).expect("build the demo component");
-    let unique = dir.join("demo-under-test.cdylib");
-    std::fs::copy(&artifact, &unique).expect("copy the artifact");
-    unique
+    common::unique_fixture_copy("unload", test, "demo-component")
 }
 
 fn context() -> Context {

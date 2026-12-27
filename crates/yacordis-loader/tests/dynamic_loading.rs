@@ -1,4 +1,5 @@
-use std::path::Path;
+mod common;
+
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -6,17 +7,11 @@ use yacordis::prelude::*;
 use yacordis_loader::{BuildOptions, Loader};
 
 fn fixture_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo-component")
+    common::fixture_dir("demo-component")
 }
 
 fn build_options() -> BuildOptions {
-    BuildOptions {
-        offline: true,
-        lint: false,
-        target_dir: Some(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/loader-integration"),
-        ),
-    }
+    common::fixture_build_options()
 }
 
 #[test]
@@ -42,10 +37,7 @@ fn full_binary_component_lifecycle() {
         .expect("install consumer");
     assert_eq!(consumer.state(), FiberState::Pending);
 
-    let log_path = build_options()
-        .target_dir
-        .unwrap()
-        .join("demo-lifecycle.log");
+    let log_path = common::scratch_dir("dynamic-loading", "lifecycle").join("demo-lifecycle.log");
     let _ = std::fs::remove_file(&log_path);
     let handle = component
         .install(
