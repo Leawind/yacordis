@@ -17,4 +17,4 @@ syn = { version = "2", features = ["full"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-yacordis = { workspace = true }
+yacordis = { path = "../yacordis" }
