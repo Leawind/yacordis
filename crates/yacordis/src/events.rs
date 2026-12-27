@@ -18,7 +18,11 @@
 //! each snapshot copy observes a shared liveness flag, so a listener
 //! removed mid-dispatch is skipped in the same cycle (cordis TS #242).
 
+use std::any::{Any, TypeId};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::ops::Deref;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -29,7 +33,163 @@ use crate::effect::{EffectHandle, attach_effect};
 use crate::error::CordisError;
 use crate::fiber::Fiber;
 
-pub type Listener = Arc<dyn Fn(&Context, &Value) -> Option<Value> + Send + Sync>;
+/// A typed argument view valid for the duration of a single synchronous dispatch.
+pub(crate) enum BorrowedOrRc<'a, T: 'static> {
+    Borrowed(&'a T),
+    Owned(Rc<T>),
+}
+
+impl<T: 'static> Deref for BorrowedOrRc<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            BorrowedOrRc::Borrowed(value) => value,
+            BorrowedOrRc::Owned(value) => value.as_ref(),
+        }
+    }
+}
+
+enum PayloadSource<'a> {
+    Json(&'a Value),
+    Typed {
+        value: &'a dyn Any,
+        to_json: &'a dyn Fn() -> Result<Value, serde_json::Error>,
+        json: OnceCell<Option<Value>>,
+    },
+}
+
+/// Single-dispatch event payload supporting zero-copy typed fan-out, lazy
+/// JSON serialization for raw listeners, and per-type deserialization caching
+/// when dispatching JSON payloads to multiple typed listeners.
+pub(crate) struct EventPayload<'a> {
+    source: PayloadSource<'a>,
+    decoded: RefCell<HashMap<TypeId, Option<Rc<dyn Any>>>>,
+}
+
+impl<'a> EventPayload<'a> {
+    pub(crate) fn from_json(value: &'a Value) -> Self {
+        Self {
+            source: PayloadSource::Json(value),
+            decoded: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn from_typed<T: serde::Serialize + 'static>(
+        value: &'a T,
+        to_json: &'a dyn Fn() -> Result<Value, serde_json::Error>,
+    ) -> Self {
+        Self {
+            source: PayloadSource::Typed {
+                value,
+                to_json,
+                json: OnceCell::new(),
+            },
+            decoded: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn as_json(&self, core: &Arc<Core>, ctx: &Context) -> Option<&Value> {
+        match &self.source {
+            PayloadSource::Json(value) => Some(value),
+            PayloadSource::Typed { to_json, json, .. } => json
+                .get_or_init(|| match to_json() {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        crate::registry::report_context_error(
+                            core,
+                            ctx,
+                            "failed to serialize event args",
+                        );
+                        None
+                    }
+                })
+                .as_ref(),
+        }
+    }
+
+    fn decode<T: serde::de::DeserializeOwned + 'static>(
+        &self,
+        core: &Arc<Core>,
+        ctx: &Context,
+    ) -> Option<BorrowedOrRc<'a, T>> {
+        if let PayloadSource::Typed { value, .. } = &self.source {
+            if let Some(typed) = value.downcast_ref::<T>() {
+                return Some(BorrowedOrRc::Borrowed(typed));
+            }
+        }
+        let type_id = TypeId::of::<T>();
+        {
+            let cache = self.decoded.borrow();
+            if let Some(cached) = cache.get(&type_id) {
+                return cached
+                    .as_ref()
+                    .and_then(|rc| rc.clone().downcast::<T>().ok())
+                    .map(BorrowedOrRc::Owned);
+            }
+        }
+        let raw = self.as_json(core, ctx)?;
+        let parsed = T::deserialize(raw).ok().map(Rc::new);
+        let stored = parsed.as_ref().map(|rc| rc.clone() as Rc<dyn Any>);
+        self.decoded.borrow_mut().insert(type_id, stored);
+        parsed.map(BorrowedOrRc::Owned)
+    }
+}
+
+type ReturnToJson = Box<dyn FnOnce(&dyn Any) -> Value>;
+
+/// Return value from a listener invocation, preserving typed values across
+/// native `bail_event` calls without a JSON round-trip.
+pub(crate) enum EventReturn {
+    Json(Value),
+    Typed {
+        value: Box<dyn Any>,
+        to_json: ReturnToJson,
+    },
+}
+
+impl EventReturn {
+    fn from_typed<T: serde::Serialize + 'static>(value: T) -> Self {
+        Self::Typed {
+            value: Box::new(value),
+            to_json: Box::new(|any| {
+                any.downcast_ref::<T>()
+                    .and_then(|v| serde_json::to_value(v).ok())
+                    .unwrap_or(Value::Null)
+            }),
+        }
+    }
+
+    fn into_json(self) -> Value {
+        match self {
+            Self::Json(value) => value,
+            Self::Typed { value, to_json } => to_json(value.as_ref()),
+        }
+    }
+
+    fn into_typed<T: serde::de::DeserializeOwned + 'static>(self) -> Option<T> {
+        match self {
+            Self::Json(value) => serde_json::from_value(value).ok(),
+            Self::Typed { value, to_json } => match value.downcast::<T>() {
+                Ok(boxed) => Some(*boxed),
+                Err(value) => serde_json::from_value(to_json(value.as_ref())).ok(),
+            },
+        }
+    }
+}
+
+pub(crate) type Listener =
+    Arc<dyn for<'a> Fn(&Context, &EventPayload<'a>) -> Option<EventReturn> + Send + Sync>;
+
+pub(crate) fn wrap_json_listener<F>(listener: F) -> Listener
+where
+    F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+{
+    Arc::new(move |ctx, payload| {
+        let args = payload.as_json(&ctx.core, ctx)?;
+        listener(ctx, args).map(EventReturn::Json)
+    })
+}
 /// The chain continuation handed to a [`Middleware`].
 pub type Next<'a> = Box<dyn FnOnce(Value) -> Result<Value, CordisError> + 'a>;
 /// A middleware participates in [`Context::waterfall`]: transform the
@@ -158,19 +318,24 @@ pub(crate) fn route<'a>(core: &'a Arc<Core>, name: &'a str) -> (&'a Arc<EventBus
     }
 }
 
-fn call(listener: &Listener, ctx: &Context, args: &Value) -> Option<Value> {
+fn call(listener: &Listener, ctx: &Context, args: &EventPayload<'_>) -> Option<EventReturn> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(ctx, args)))
         .ok()
         .flatten()
 }
 
-fn emit_bus(bus: &Arc<EventBus>, ctx: &Context, name: &str, args: &Value) {
+fn emit_bus(bus: &Arc<EventBus>, ctx: &Context, name: &str, args: &EventPayload<'_>) {
     for listener in bus.snapshot(name) {
         let _ = call(&listener, ctx, args);
     }
 }
 
-fn bail_bus(bus: &Arc<EventBus>, ctx: &Context, name: &str, args: &Value) -> Option<Value> {
+fn bail_bus(
+    bus: &Arc<EventBus>,
+    ctx: &Context,
+    name: &str,
+    args: &EventPayload<'_>,
+) -> Option<EventReturn> {
     for listener in bus.snapshot(name) {
         if let Some(value) = call(&listener, ctx, args) {
             return Some(value);
@@ -180,13 +345,33 @@ fn bail_bus(bus: &Arc<EventBus>, ctx: &Context, name: &str, args: &Value) -> Opt
 }
 
 pub(crate) fn emit(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) {
-    let (bus, name) = route(core, name);
-    emit_bus(bus, ctx, name, args);
+    let payload = EventPayload::from_json(args);
+    emit_payload(core, ctx, name, &payload);
 }
 
 pub(crate) fn bail(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) -> Option<Value> {
+    let payload = EventPayload::from_json(args);
+    bail_payload(core, ctx, name, &payload).map(EventReturn::into_json)
+}
+
+pub(crate) fn emit_payload(
+    core: &Arc<Core>,
+    ctx: &Context,
+    name: &str,
+    payload: &EventPayload<'_>,
+) {
     let (bus, name) = route(core, name);
-    bail_bus(bus, ctx, name, args)
+    emit_bus(bus, ctx, name, payload);
+}
+
+pub(crate) fn bail_payload(
+    core: &Arc<Core>,
+    ctx: &Context,
+    name: &str,
+    payload: &EventPayload<'_>,
+) -> Option<EventReturn> {
+    let (bus, name) = route(core, name);
+    bail_bus(bus, ctx, name, payload)
 }
 
 pub(crate) fn waterfall(
@@ -649,7 +834,7 @@ impl EventEmitter {
             &owner,
             name.into(),
             &self.label,
-            Arc::new(listener),
+            wrap_json_listener(listener),
             prepend,
         ))
     }
@@ -688,21 +873,23 @@ impl EventEmitter {
             &owner,
             name.into(),
             &self.label,
-            Arc::new(listener),
+            wrap_json_listener(listener),
         ))
     }
 
     /// Dispatch an event to every listener in registration order.
     pub fn emit(&self, name: &str, args: &Value) {
         if let Some(ctx) = self.context() {
-            emit_bus(&self.bus, &ctx, name, args);
+            let payload = EventPayload::from_json(args);
+            emit_bus(&self.bus, &ctx, name, &payload);
         }
     }
 
     /// Dispatch an event and return the first `Some` listener result.
     pub fn bail(&self, name: &str, args: &Value) -> Option<Value> {
         let ctx = self.context()?;
-        bail_bus(&self.bus, &ctx, name, args)
+        let payload = EventPayload::from_json(args);
+        bail_bus(&self.bus, &ctx, name, &payload).map(EventReturn::into_json)
     }
 
     /// Register a middleware participating in [`EventEmitter::waterfall`].
@@ -782,12 +969,9 @@ fn root_ctx(core: &Arc<Core>) -> Context {
 
 pub(crate) fn emit_fiber(core: &Arc<Core>, fiber: &Fiber) {
     let ctx = root_ctx(core);
-    emit_bus(
-        &core.registry_events,
-        &ctx,
-        HOST_FIBER,
-        &json!([fiber.summary()]),
-    );
+    let value = json!([fiber.summary()]);
+    let payload = EventPayload::from_json(&value);
+    emit_bus(&core.registry_events, &ctx, HOST_FIBER, &payload);
 }
 
 /// Dispatch an accepted update to the target fiber's own `update` chain.
@@ -822,22 +1006,16 @@ pub(crate) fn accepted_update(ctx: &Context, config: Value) -> Result<bool, Cord
 
 pub(crate) fn emit_replace(core: &Arc<Core>, fiber: &Fiber) {
     let ctx = root_ctx(core);
-    emit_bus(
-        &core.registry_events,
-        &ctx,
-        HOST_REPLACE,
-        &json!([fiber.summary()]),
-    );
+    let value = json!([fiber.summary()]);
+    let payload = EventPayload::from_json(&value);
+    emit_bus(&core.registry_events, &ctx, HOST_REPLACE, &payload);
 }
 
 pub(crate) fn emit_status(core: &Arc<Core>, fiber: &Fiber, old: crate::fiber::FiberState) {
     let ctx = root_ctx(core);
-    emit_bus(
-        &core.registry_events,
-        &ctx,
-        HOST_STATUS,
-        &json!([fiber.summary(), old.as_str()]),
-    );
+    let value = json!([fiber.summary(), old.as_str()]);
+    let payload = EventPayload::from_json(&value);
+    emit_bus(&core.registry_events, &ctx, HOST_STATUS, &payload);
 }
 
 /// Announce a service change on the service event source. Only listeners
@@ -854,8 +1032,10 @@ pub(crate) fn emit_service(
         .service_events
         .snapshot_filtered(HOST_SERVICE, |hook| hook.isolate.label(name) == *label);
     let ctx = root_ctx(core);
+    let args = json!([name, value]);
+    let payload = EventPayload::from_json(&args);
     for listener in &listeners {
-        call(listener, &ctx, &json!([name, value]));
+        call(listener, &ctx, &payload);
     }
 }
 
@@ -868,9 +1048,9 @@ pub trait Event {
     /// The string key this event dispatches under.
     const NAME: &'static str;
     /// Payload type handed to listeners.
-    type Args: serde::Serialize + serde::de::DeserializeOwned;
+    type Args: serde::Serialize + serde::de::DeserializeOwned + 'static;
     /// Result type produced by bail semantics.
-    type Ret: serde::Serialize + serde::de::DeserializeOwned;
+    type Ret: serde::Serialize + serde::de::DeserializeOwned + 'static;
 }
 
 impl Context {
@@ -879,12 +1059,18 @@ impl Context {
         &self,
         listener: impl Fn(&Context, &E::Args) -> Option<E::Ret> + Send + Sync + 'static,
     ) -> Result<EffectHandle, CordisError> {
-        self.on(E::NAME, move |ctx, raw| {
-            let Ok(args) = serde_json::from_value::<E::Args>(raw.clone()) else {
-                return None;
-            };
-            listener(ctx, &args).map(|ret| serde_json::to_value(ret).unwrap_or(Value::Null))
-        })
+        let fiber = self.active_fiber("register a listener")?;
+        let wrapped: Listener = Arc::new(move |ctx, payload| {
+            let args = payload.decode::<E::Args>(&ctx.core, ctx)?;
+            listener(ctx, &args).map(EventReturn::from_typed)
+        });
+        on(
+            &self.core,
+            ListenerOwner::new(fiber, self.isolate.clone()),
+            E::NAME.to_owned(),
+            wrapped,
+            false,
+        )
     }
 
     /// Register a one-shot listener for a typed event.
@@ -892,30 +1078,30 @@ impl Context {
         &self,
         listener: impl Fn(&Context, &E::Args) -> Option<E::Ret> + Send + Sync + 'static,
     ) -> Result<EffectHandle, CordisError> {
-        self.once(E::NAME, move |ctx, raw| {
-            let Ok(args) = serde_json::from_value::<E::Args>(raw.clone()) else {
-                return None;
-            };
-            listener(ctx, &args).map(|ret| serde_json::to_value(ret).unwrap_or(Value::Null))
-        })
+        let fiber = self.active_fiber("register a listener")?;
+        let wrapped: Listener = Arc::new(move |ctx, payload| {
+            let args = payload.decode::<E::Args>(&ctx.core, ctx)?;
+            listener(ctx, &args).map(EventReturn::from_typed)
+        });
+        once(
+            &self.core,
+            ListenerOwner::new(fiber, self.isolate.clone()),
+            E::NAME.to_owned(),
+            wrapped,
+        )
     }
 
     /// Emit a typed event.
     pub fn emit_event<E: Event>(&self, args: &E::Args) {
-        match serde_json::to_value(args) {
-            Ok(value) => self.emit(E::NAME, &value),
-            Err(_) => crate::registry::report_context_error(
-                &self.core,
-                self,
-                "failed to serialize event args",
-            ),
-        }
+        let to_json = || serde_json::to_value(args);
+        let payload = EventPayload::from_typed(args, &to_json);
+        emit_payload(&self.core, self, E::NAME, &payload);
     }
 
     /// Emit a typed event with bail semantics.
     pub fn bail_event<E: Event>(&self, args: &E::Args) -> Option<E::Ret> {
-        let value = serde_json::to_value(args).ok()?;
-        self.bail(E::NAME, &value)
-            .and_then(|ret| serde_json::from_value(ret).ok())
+        let to_json = || serde_json::to_value(args);
+        let payload = EventPayload::from_typed(args, &to_json);
+        bail_payload(&self.core, self, E::NAME, &payload).and_then(EventReturn::into_typed)
     }
 }

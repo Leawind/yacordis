@@ -128,9 +128,4 @@ In addition to native Rust components and in-process `cdylib` plugins, yacordis 
 
 ## Accepted Debt
 
-Known limitations accepted in the current design:
-
-1. Typed events re-deserialize per listener (small scale).
-2. `Fiber.isolate` is currently write-only (reserved for scope introspection); `Fiber.parent` is read by intercept visibility (the fiber-chain walk).
-
-Resolved: the former concurrency-interleaving debt (a cascade triggered by another thread may land after `install`/`dispose` returned) is closed for unload — the one operation that could not tolerate it. Unload waits for process quiescence (`yacordis::quiesce`) and then verifies its preconditions against the live gate instead of trusting returned flags; callers that need a settled per-fiber view use `snapshot`/`settle`, while `wait_for` polls for a visible state and `quiesce` covers the whole process. Lifecycle calls themselves remain eventually-consistent under interleaving, by design.
+Lifecycle calls remain eventually-consistent under concurrent cross-thread interleaving by design so callbacks stay lock-free and re-entrant. Callers that need a settled view use `FiberHandle::snapshot`/`settle` (per fiber), `Context::quiesce` (per runtime), or `yacordis::quiesce` (process-wide); `wait_for` polls for a visible state, and library/host unloading waits for quiescence before verifying its preconditions against the live gate.

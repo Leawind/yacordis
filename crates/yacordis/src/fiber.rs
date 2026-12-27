@@ -476,7 +476,6 @@ pub(crate) struct Fiber {
     /// completes.
     settle_signal: Condvar,
     /// The isolation group map this fiber was installed under.
-    #[allow(dead_code)] // read via contexts; kept for scope introspection
     pub(crate) isolate: Arc<crate::context::IsolateMap>,
     /// Service intercept overrides: name → stacked `(id, JSON value)`
     /// entries, top entry merged nearest-fiber-first over the provided base

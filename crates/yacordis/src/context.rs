@@ -521,7 +521,7 @@ impl Context {
             &self.core,
             events::ListenerOwner::new(fiber, self.isolate.clone()),
             name.into(),
-            Arc::new(listener),
+            events::wrap_json_listener(listener),
             false,
         )
     }
@@ -540,7 +540,7 @@ impl Context {
             &self.core,
             events::ListenerOwner::new(fiber, self.isolate.clone()),
             name.into(),
-            Arc::new(listener),
+            events::wrap_json_listener(listener),
             true,
         )
     }
@@ -555,7 +555,7 @@ impl Context {
             &self.core,
             events::ListenerOwner::new(fiber, self.isolate.clone()),
             name.into(),
-            Arc::new(listener),
+            events::wrap_json_listener(listener),
         )
     }
 
