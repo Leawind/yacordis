@@ -224,22 +224,34 @@ pub(crate) fn resolve_value(
 }
 
 /// Register an intercept override on the current fiber. The
-/// entry is an effect: unloading the fiber removes it, keeping I2's
-/// provable cleanup. Only JSON services observe intercepts.
+/// entry is an effect: unloading the fiber removes only its own entry,
+/// restoring any earlier override on the same fiber. Only JSON services
+/// observe intercepts.
 pub(crate) fn set_intercept(
+    core: &Arc<Core>,
     fiber: &Arc<Fiber>,
     name: String,
     value: Value,
 ) -> Result<(), CordisError> {
+    let id = core.next_hook_id();
     {
         let mut intercepts = fiber.intercepts.lock().unwrap();
-        intercepts.insert(name.clone(), value);
+        intercepts
+            .entry(name.clone())
+            .or_default()
+            .push((id, value));
     }
     let handle = crate::effect::EffectHandle::new(format!("ctx.intercept({name})"), fiber);
     let cleanup_fiber = Arc::downgrade(fiber);
     handle.push(Box::new(move || {
         if let Some(fiber) = cleanup_fiber.upgrade() {
-            fiber.intercepts.lock().unwrap().remove(&name);
+            let mut intercepts = fiber.intercepts.lock().unwrap();
+            if let Some(stack) = intercepts.get_mut(&name) {
+                stack.retain(|(entry_id, _)| *entry_id != id);
+                if stack.is_empty() {
+                    intercepts.remove(&name);
+                }
+            }
         }
     }));
     crate::effect::attach_effect(fiber, handle);
@@ -248,8 +260,8 @@ pub(crate) fn set_intercept(
 
 /// Register a value schema for a JSON service (the `check` predicate,
 /// Rust-shaped): every subsequent provide/set of that service — in this
-/// fiber's isolation group — must satisfy the schema. The registration
-/// is an effect of the current fiber and dies with it.
+/// fiber's isolation group — must satisfy the active schema. The
+/// registration is an effect that removes only its own entry on dispose.
 pub(crate) fn provide_schema(
     core: &Arc<Core>,
     ctx: &Context,
@@ -262,10 +274,10 @@ pub(crate) fn provide_schema(
         name: name.clone(),
         label: label.clone(),
     };
-    let node_ptr = schema.node_ptr();
+    let id = core.next_hook_id();
     {
         let mut schemas = core.service_schemas.lock().unwrap();
-        schemas.insert(key.clone(), schema);
+        schemas.entry(key.clone()).or_default().push((id, schema));
     }
     let handle = crate::effect::EffectHandle::new(format!("ctx.provide_schema({name})"), fiber);
     let core = Arc::downgrade(core);
@@ -274,14 +286,11 @@ pub(crate) fn provide_schema(
             return;
         };
         let mut schemas = core.service_schemas.lock().unwrap();
-        // Remove only our own registration: a later re-registration by
-        // another fiber owns the slot now.
-        if schemas
-            .get(&key)
-            .map(|current| current.node_ptr() == node_ptr)
-            .unwrap_or(false)
-        {
-            schemas.remove(&key);
+        if let Some(stack) = schemas.get_mut(&key) {
+            stack.retain(|(entry_id, _)| *entry_id != id);
+            if stack.is_empty() {
+                schemas.remove(&key);
+            }
         }
     }));
     crate::effect::attach_effect(fiber, handle);
@@ -301,7 +310,11 @@ fn check_service_value(
             name: name.to_owned(),
             label: label.clone(),
         };
-        core.service_schemas.lock().unwrap().get(&key).cloned()
+        core.service_schemas
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(|stack| stack.last().map(|(_, schema)| schema.clone()))
     };
     let Some(schema) = schema else {
         return Ok(());
@@ -333,8 +346,14 @@ fn collect_intercepts(ctx: &Context, name: &str) -> Vec<Value> {
     let mut current = ctx.fiber.upgrade();
     let mut hops = 0;
     while let Some(fiber) = current {
-        if let Some(value) = fiber.intercepts.lock().unwrap().get(name) {
-            values.push(value.clone());
+        if let Some(value) = fiber
+            .intercepts
+            .lock()
+            .unwrap()
+            .get(name)
+            .and_then(|stack| stack.last().map(|(_, value)| value.clone()))
+        {
+            values.push(value);
         }
         current = fiber.parent.as_ref().and_then(std::sync::Weak::upgrade);
         hops += 1;

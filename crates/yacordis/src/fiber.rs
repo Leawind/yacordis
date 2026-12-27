@@ -351,10 +351,64 @@ impl FiberInner {
     }
 }
 
-pub(crate) static PENDING_OPS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// Condition-variable-backed counter for pending lifecycle operations.
+pub(crate) struct QuiesceCounter {
+    count: Mutex<i64>,
+    signal: Condvar,
+}
+
+impl QuiesceCounter {
+    pub(crate) fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            signal: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn load(&self) -> i64 {
+        *self.count.lock().unwrap()
+    }
+
+    pub(crate) fn inc(&self) {
+        let mut count = self.count.lock().unwrap();
+        *count += 1;
+    }
+
+    pub(crate) fn dec(&self) {
+        let mut count = self.count.lock().unwrap();
+        *count -= 1;
+        if *count <= 0 {
+            self.signal.notify_all();
+        }
+    }
+
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        let started = Instant::now();
+        let mut count = self.count.lock().unwrap();
+        loop {
+            if *count <= 0 {
+                return true;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return false;
+            }
+            let remaining = timeout
+                .saturating_sub(elapsed)
+                .min(Duration::from_secs(3600));
+            let (guard, _) = self.signal.wait_timeout(count, remaining).unwrap();
+            count = guard;
+        }
+    }
+}
+
+pub(crate) fn global_pending_ops() -> &'static QuiesceCounter {
+    static PENDING_OPS: OnceLock<QuiesceCounter> = OnceLock::new();
+    PENDING_OPS.get_or_init(QuiesceCounter::new)
+}
 
 pub(crate) fn pending_ops() -> i64 {
-    PENDING_OPS.load(Ordering::SeqCst)
+    global_pending_ops().load()
 }
 
 /// How long a quiesce wait blocks before giving up. An op that never
@@ -366,14 +420,34 @@ pub(crate) const QUIESCE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// up after `timeout`. Returns `false` on timeout; reporting that is left
 /// to the per-runtime caller.
 pub(crate) fn wait_until_quiescent(timeout: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    while pending_ops() > 0 {
-        if std::time::Instant::now() >= deadline {
-            return false;
+    global_pending_ops().wait(timeout)
+}
+
+/// RAII accounting token for one pending lifecycle operation, tracked in
+/// both the process-global counter and (when attached) its runtime counter.
+pub(crate) struct PendingOp {
+    core: Option<Weak<Core>>,
+}
+
+impl PendingOp {
+    pub(crate) fn new(core: Option<&Arc<Core>>) -> Self {
+        global_pending_ops().inc();
+        if let Some(core) = core {
+            core.pending_ops.inc();
         }
-        std::thread::sleep(std::time::Duration::from_micros(50));
+        Self {
+            core: core.map(Arc::downgrade),
+        }
     }
-    true
+}
+
+impl Drop for PendingOp {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.as_ref().and_then(Weak::upgrade) {
+            core.pending_ops.dec();
+        }
+        global_pending_ops().dec();
+    }
 }
 
 pub(crate) struct Fiber {
@@ -404,19 +478,24 @@ pub(crate) struct Fiber {
     /// The isolation group map this fiber was installed under.
     #[allow(dead_code)] // read via contexts; kept for scope introspection
     pub(crate) isolate: Arc<crate::context::IsolateMap>,
-    /// Service intercept overrides: name → JSON value, merged
-    /// nearest-fiber-first over the provided base at resolution time.
-    /// Entries are effects; unload removes them.
-    pub(crate) intercepts: Arc<Mutex<HashMap<String, Value>>>,
+    /// Service intercept overrides: name → stacked `(id, JSON value)`
+    /// entries, top entry merged nearest-fiber-first over the provided base
+    /// at resolution time. Entries are effects; unload removes only its own.
+    pub(crate) intercepts: Mutex<HashMap<String, Vec<(u64, Value)>>>,
     /// This fiber's own event source, carrying its `update` middleware
     /// chain. Kept per fiber so update handlers never cross fibers.
     pub(crate) events: Arc<events::EventBus>,
 }
 
+struct QueuedOp {
+    op: Op,
+    pending: PendingOp,
+}
+
 #[derive(Default)]
 struct ScheduleState {
     busy: bool,
-    queue: Vec<Op>,
+    queue: Vec<QueuedOp>,
 }
 
 #[derive(Default)]
@@ -583,12 +662,11 @@ impl Drop for FinishGuard<'_> {
     }
 }
 
-pub(crate) struct OpGuard;
+pub(crate) struct ExecOpGuard;
 
-impl Drop for OpGuard {
+impl Drop for ExecOpGuard {
     fn drop(&mut self) {
         EXECUTING_OPS.with(|c| c.set(c.get().saturating_sub(1)));
-        PENDING_OPS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -746,7 +824,7 @@ impl Fiber {
             lifecycle: LifecycleGate::new(),
             settle_signal: Condvar::new(),
             isolate: Arc::new(crate::context::IsolateMap::default()),
-            intercepts: Arc::new(Mutex::new(HashMap::new())),
+            intercepts: Mutex::new(HashMap::new()),
             events: events::EventBus::new(),
         })
     }
@@ -783,7 +861,7 @@ impl Fiber {
             lifecycle: LifecycleGate::new(),
             settle_signal: Condvar::new(),
             isolate,
-            intercepts: Arc::new(Mutex::new(HashMap::new())),
+            intercepts: Mutex::new(HashMap::new()),
             events: events::EventBus::new(),
         });
         let _ = fiber.core.set(Arc::downgrade(core));
@@ -876,6 +954,27 @@ impl Fiber {
             }
             // Chunk very large timeouts so platform wait primitives never
             // receive a duration they cannot represent.
+            let remaining = timeout
+                .saturating_sub(elapsed)
+                .min(Duration::from_secs(3600));
+            let (guard, _) = self.settle_signal.wait_timeout(inner, remaining).unwrap();
+            inner = guard;
+        }
+    }
+
+    /// Wait until this fiber's visible state equals `target`, or `timeout`
+    /// elapses.
+    pub(crate) fn wait_for(&self, target: FiberState, timeout: Duration) -> bool {
+        let started = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        loop {
+            if inner.state == target {
+                return true;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return false;
+            }
             let remaining = timeout
                 .saturating_sub(elapsed)
                 .min(Duration::from_secs(3600));
@@ -1154,6 +1253,7 @@ impl Fiber {
         };
         drop(deferred);
         if let Some(old) = old_state {
+            self.settle_signal.notify_all();
             events::emit_status(core, self, old);
         }
         self.clear_rechecking();
@@ -1839,6 +1939,7 @@ impl Fiber {
             RestartAction::Unload => self.unload(core, true),
             RestartAction::LeavePending(old) => {
                 if let Some(old) = old {
+                    self.settle_signal.notify_all();
                     events::emit_status(core, self, old);
                 }
             }
@@ -1915,6 +2016,7 @@ impl Fiber {
         };
         drop(deferred);
         if let Some(old) = old_state {
+            self.settle_signal.notify_all();
             events::emit_status(core, self, old);
         }
         self.clear_rechecking();
@@ -1925,9 +2027,10 @@ impl Fiber {
     /// schema validation, and the active execution's own update chain.
     /// Serialized with every other lifecycle operation on this fiber.
     pub(crate) fn update_config(&self, config: Value) -> Result<(), CordisError> {
+        let ctx = self.ctx();
+        let _pending = PendingOp::new(Some(&ctx.core));
         EXECUTING_OPS.with(|c| c.set(c.get() + 1));
-        PENDING_OPS.fetch_add(1, Ordering::SeqCst);
-        let _op = OpGuard;
+        let _exec_guard = ExecOpGuard;
         let _lifecycle = self.lifecycle.enter();
         {
             let inner = self.inner.lock().unwrap();
@@ -1949,7 +2052,6 @@ impl Fiber {
             }
             inner.config_revision
         };
-        let ctx = self.ctx();
         // Rust's `internal/update` chain is the global pre-validation
         // transformation, not the per-fiber accepted-update notification.
         let config = events::waterfall(
@@ -2197,7 +2299,7 @@ impl Fiber {
     // -----------------------------------------------------------------
 
     fn schedule(&self, op: Op) {
-        crate::fiber::PENDING_OPS.fetch_add(1, Ordering::SeqCst);
+        let pending = PendingOp::new(self.core.get().and_then(Weak::upgrade).as_ref());
         let desc = match &op {
             Op::Reload { .. } => "Reload",
             Op::Unload { .. } => "Unload",
@@ -2207,7 +2309,7 @@ impl Fiber {
         // `busy == false` and drives the op itself, or queues under the
         // same lock the holder drains from. No lost-wakeup window.
         let mut state = self.schedule.lock().unwrap();
-        state.queue.push(op);
+        state.queue.push(QueuedOp { op, pending });
         if state.busy {
             return;
         }
@@ -2238,9 +2340,11 @@ impl Fiber {
         }
     }
 
-    fn run_op(&self, op: Op) {
+    fn run_op(&self, queued: QueuedOp) {
+        let _pending = queued.pending;
+        let op = queued.op;
         EXECUTING_OPS.with(|c| c.set(c.get() + 1));
-        let _op_guard = crate::fiber::OpGuard;
+        let _exec_guard = ExecOpGuard;
         // Stale-op guard: a queued op was scheduled against an epoch
         // snapshot. If the fiber's epoch has moved on, the op's premise no
         // longer holds — executing it could re-activate an unloaded fiber
@@ -2346,11 +2450,11 @@ mod tests {
         );
         // Simulate an op that never finishes. The wait must be bounded so
         // a stuck body or disposer surfaces instead of wedging the caller.
-        PENDING_OPS.fetch_add(1, Ordering::SeqCst);
+        let pending = PendingOp::new(None);
         let started = std::time::Instant::now();
         let quiescent = wait_until_quiescent(std::time::Duration::from_millis(30));
         let waited = started.elapsed();
-        PENDING_OPS.fetch_sub(1, Ordering::SeqCst);
+        drop(pending);
         assert!(!quiescent, "a pending op must time out");
         assert!(waited >= std::time::Duration::from_millis(30));
         assert!(

@@ -129,3 +129,53 @@ fn typed_services_bypass_service_schemas() {
     assert!(worker.is_active(), "typed services bypass the schema");
     assert_eq!(ctx.get::<u32>("magic").map(|v| *v), Some(42));
 }
+
+#[test]
+fn same_fiber_service_schemas_stack_and_restore_on_independent_dispose() {
+    let ctx = Context::new();
+    let s1 = counter_schema();
+    let s2 = s1.clone();
+    let stricter = Schema::object()
+        .req("kind", Schema::enum_of([json!("tick")]))
+        .req("n", Schema::integer().at_least(10.0))
+        .build();
+
+    let e1 = ctx
+        .effect("first", move |ctx| {
+            ctx.provide_schema("s", s1)?;
+            Ok(())
+        })
+        .expect("first schema");
+    let e2 = ctx
+        .effect("second", move |ctx| {
+            ctx.provide_schema("s", s2)?;
+            Ok(())
+        })
+        .expect("second schema");
+
+    e1.dispose();
+    assert!(
+        ctx.provide("s", Arc::new(json!("bad"))).is_err(),
+        "disposing an earlier schema registration must not remove a newer clone"
+    );
+
+    let e3 = ctx
+        .effect("third", move |ctx| {
+            ctx.provide_schema("s", stricter)?;
+            Ok(())
+        })
+        .expect("third schema");
+    assert!(
+        ctx.provide("s", Arc::new(json!({ "kind": "tock", "n": 0 })))
+            .is_err(),
+        "stricter schema is active"
+    );
+
+    e3.dispose();
+    ctx.provide("s", Arc::new(json!({ "kind": "tock", "n": 0 })))
+        .expect("disposing the stricter schema restores the previous schema");
+
+    e2.dispose();
+    ctx.set("s", Arc::new(json!("still unrestricted")))
+        .expect("schema is lifted once every registration is disposed");
+}

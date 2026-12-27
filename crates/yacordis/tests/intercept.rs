@@ -250,3 +250,49 @@ fn intercepted_declared_reads_survive_into_cleanup() {
         ["setup:Some(8080)", "cleanup:Some(8080)"]
     );
 }
+
+#[test]
+fn same_fiber_intercepts_stack_and_restore_on_independent_dispose() {
+    let ctx = Context::new();
+    ctx.component(BaseComponent, json!(null))
+        .expect("install base");
+
+    let e1 = ctx
+        .effect("first", |ctx| {
+            ctx.intercept("cfg", json!({ "port": 8080 }))?;
+            Ok(())
+        })
+        .expect("first intercept");
+    let e2 = ctx
+        .effect("second", |ctx| {
+            ctx.intercept("cfg", json!({ "port": 9090 }))?;
+            Ok(())
+        })
+        .expect("second intercept");
+    assert_eq!(view(&ctx)["port"], json!(9090));
+
+    e1.dispose();
+    assert_eq!(
+        view(&ctx)["port"],
+        json!(9090),
+        "disposing an earlier intercept must not remove a newer one"
+    );
+
+    let e3 = ctx
+        .effect("third", |ctx| {
+            ctx.intercept("cfg", json!({ "port": 7070 }))?;
+            Ok(())
+        })
+        .expect("third intercept");
+    assert_eq!(view(&ctx)["port"], json!(7070));
+
+    e3.dispose();
+    assert_eq!(
+        view(&ctx)["port"],
+        json!(9090),
+        "disposing the newest intercept restores the previous one"
+    );
+
+    e2.dispose();
+    assert_eq!(view(&ctx)["port"], json!(80));
+}

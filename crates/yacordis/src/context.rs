@@ -91,9 +91,12 @@ pub(crate) struct Core {
     /// Cycle shapes already reported (dedup key).
     pub(crate) reported_cycles: Mutex<HashSet<String>>,
     /// Service value schemas (the `check` predicate, Rust-shaped): for
-    /// each (name, label), the schema every provide/set of that JSON
-    /// service must satisfy. Registered as effects.
-    pub(crate) service_schemas: Mutex<HashMap<ServiceKey, crate::schema::Schema>>,
+    /// each (name, label), the stacked schema registrations every
+    /// provide/set of that JSON service must satisfy (top entry wins).
+    /// Registered as effects.
+    pub(crate) service_schemas: Mutex<HashMap<ServiceKey, Vec<(u64, crate::schema::Schema)>>>,
+    /// Pending lifecycle operations scoped to this runtime.
+    pub(crate) pending_ops: crate::fiber::QuiesceCounter,
     /// Framework work substrate: id counter + lazy executor.
     pub(crate) work: crate::work::WorkRegistry,
 }
@@ -123,6 +126,7 @@ impl Core {
             store: Mutex::new(HashMap::new()),
             reported_cycles: Mutex::new(HashSet::new()),
             service_schemas: Mutex::new(HashMap::new()),
+            pending_ops: crate::fiber::QuiesceCounter::new(),
             work: crate::work::WorkRegistry::default(),
         });
         let _ = root.core.set(Arc::downgrade(&core));
@@ -436,7 +440,7 @@ impl Context {
         value: impl Into<Value>,
     ) -> Result<(), CordisError> {
         let fiber = self.active_fiber("set an intercept")?;
-        crate::reflect::set_intercept(&fiber, name.into(), value.into())
+        crate::reflect::set_intercept(&self.core, &fiber, name.into(), value.into())
     }
 
     /// Register a value schema for a JSON service (the `check`
@@ -733,7 +737,7 @@ impl Core {
     /// Wait until every scheduled lifecycle op in the runtime has
     /// finished executing.
     pub(crate) fn quiesce(self: &Arc<Self>) {
-        if crate::fiber::wait_until_quiescent(crate::fiber::QUIESCE_TIMEOUT) {
+        if self.pending_ops.wait(crate::fiber::QUIESCE_TIMEOUT) {
             return;
         }
         // Timed out: a stuck op almost always means a body or disposer is
@@ -761,7 +765,7 @@ impl Core {
             format!(
                 "quiesce gave up after {:?} with pending_ops={}; fibers=[{report}]",
                 crate::fiber::QUIESCE_TIMEOUT,
-                crate::fiber::pending_ops()
+                self.pending_ops.load()
             ),
         );
     }
@@ -906,22 +910,14 @@ impl FiberHandle {
         self.upgrade().map(|f| f.is_disposed()).unwrap_or(true)
     }
 
-    /// Block until the fiber reaches `state`, or `None` on timeout.
+    /// Block until the fiber reaches `state`, or `false` on timeout.
     /// The eventually-consistent counterpart of `state()` for use under
     /// concurrent lifecycle activity (sync counterpart of awaiting v4's
     /// fiber `inertia`).
     pub fn wait_for(&self, state: FiberState, timeout: Duration) -> bool {
-        let started = std::time::Instant::now();
-        loop {
-            if self.state() == state {
-                return true;
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
-                return false;
-            }
-            let remaining = timeout.saturating_sub(elapsed);
-            std::thread::sleep(remaining.min(Duration::from_micros(100)));
+        match self.upgrade() {
+            Some(fiber) => fiber.wait_for(state, timeout),
+            None => state == FiberState::Disposed,
         }
     }
 
