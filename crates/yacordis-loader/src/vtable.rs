@@ -245,6 +245,9 @@ unsafe extern "C" fn v_component(
 ) -> u64 {
     let manifest = take_json(manifest);
     let config = take_json(config);
+    // Capture immediately so early returns still release the component-side
+    // callback state through `SendCallback::drop`.
+    let apply = SendCallback::capture(apply);
     if !manifest.is_object() {
         return 0;
     }
@@ -258,13 +261,8 @@ unsafe extern "C" fn v_component(
     let Some(lease) = crate::adapter::current_lease() else {
         return 0;
     };
-    let child = crate::adapter::FfiComponent::create(
-        name.clone(),
-        inject,
-        provides,
-        SendCallback::capture(apply),
-        lease.clone(),
-    );
+    let child =
+        crate::adapter::FfiComponent::create(name.clone(), inject, provides, apply, lease.clone());
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return 0;
     };

@@ -137,3 +137,10 @@ pub fn audit_fiber_handles(fiber_id: u64) -> usize {
 pub fn live_blobs() -> usize {
     blobs::blobs().len()
 }
+
+/// Number of host handles currently held in the process-global handle table.
+#[doc(hidden)]
+#[must_use]
+pub fn live_handles() -> usize {
+    handles::HandleTable::global().len()
+}

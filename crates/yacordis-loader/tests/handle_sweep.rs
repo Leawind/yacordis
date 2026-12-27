@@ -95,6 +95,58 @@ fn dispose_and_unload_leave_no_stale_context_handles() {
         "unload swept the stale handle: no residue pins the runtime"
     );
     assert!(file_is_writable(&artifact), "unmap released the file lock");
+
+    // Third cycle: components that register effects, listeners, children,
+    // and blocking work without manually disposing their returned handles
+    // must still leave the global handle table and runtime count clean.
+    drop(ctx);
+    let (cores_before, fibers_before) = yacordis::test_support::live_objects();
+    let handles_before = yacordis_loader::live_handles();
+    {
+        let third_component = Loader::load_file(&artifact).expect("load third");
+        let third_ctx = Context::new();
+        third_ctx
+            .provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
+            .expect("provide");
+        let log_path = artifact.with_extension("sweep-work.log");
+        let _ = std::fs::remove_file(&log_path);
+        let third_handle = third_component
+            .install(
+                &third_ctx,
+                json!({
+                    "greeting": "work",
+                    "log": log_path.to_str().unwrap(),
+                    "work_delay_ms": 20,
+                    "child": true,
+                }),
+            )
+            .expect("install third");
+        assert!(third_handle.is_active());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("work-done") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "demo blocking work did not finish in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        third_handle.dispose();
+        third_component.unload().expect("unload third");
+    }
+    assert_eq!(
+        yacordis_loader::live_handles(),
+        handles_before,
+        "dispose and unload must reclaim Effect/Fiber/Work handles too"
+    );
+    assert_eq!(
+        yacordis::test_support::live_objects(),
+        (cores_before, fibers_before),
+        "stale handles must not pin the runtime Core or Fibers"
+    );
 }
 
 fn file_is_writable(path: &Path) -> bool {

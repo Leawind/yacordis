@@ -14,16 +14,55 @@ pub(crate) enum HostObject {
     Work(WorkHandle),
 }
 
+impl HostObject {
+    fn is_live(&self) -> bool {
+        match self {
+            HostObject::Context(ctx) => ctx.fiber_alive(),
+            HostObject::Effect(effect) => effect.is_alive(),
+            HostObject::Fiber(fiber) => !fiber.is_disposed(),
+            HostObject::Work(work) => !work.is_finished(),
+        }
+    }
+}
+
+const SWEEP_FLOOR: usize = 64;
+
+struct TableState {
+    map: HashMap<u64, HostObject>,
+    sweep_at: usize,
+}
+
+fn next_sweep_at(len: usize) -> usize {
+    (len * 2).max(SWEEP_FLOOR)
+}
+
+fn sweep_locked(state: &mut TableState) -> Vec<HostObject> {
+    let dead: Vec<u64> = state
+        .map
+        .iter()
+        .filter_map(|(id, object)| (!object.is_live()).then_some(*id))
+        .collect();
+    let removed: Vec<HostObject> = dead
+        .into_iter()
+        .filter_map(|id| state.map.remove(&id))
+        .collect();
+    state.sweep_at = next_sweep_at(state.map.len());
+    removed
+}
+
 pub(crate) struct HandleTable {
     next: AtomicU64,
-    map: Mutex<HashMap<u64, HostObject>>,
+    state: Mutex<TableState>,
 }
 
 impl HandleTable {
     fn new() -> Self {
         Self {
             next: AtomicU64::new(1),
-            map: Mutex::new(HashMap::new()),
+            state: Mutex::new(TableState {
+                map: HashMap::new(),
+                sweep_at: SWEEP_FLOOR,
+            }),
         }
     }
 
@@ -34,15 +73,19 @@ impl HandleTable {
     }
 
     pub(crate) fn insert(&self, object: HostObject) -> u64 {
-        // Component activity is the sweep point: drop every context handle
-        // whose fiber is already gone. A context pins its whole runtime
-        // (`Arc<Core>`), so stale entries would accumulate across
-        // install/dispose cycles in long-running hosts — the audit at
-        // `fiber_dispose` only covers component-initiated disposal, not
-        // host-side or cascaded one.
-        self.sweep_dead_contexts();
         let id = self.next_id();
-        self.map.lock().unwrap().insert(id, object);
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let removed = if state.map.len() >= state.sweep_at {
+                sweep_locked(&mut state)
+            } else {
+                Vec::new()
+            };
+            state.map.insert(id, object);
+            removed
+        };
+        drop(removed);
+        crate::blobs::blobs().sweep_if_due();
         id
     }
 
@@ -52,16 +95,26 @@ impl HandleTable {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Drop every context handle whose fiber is gone, and the blob
-    /// references such fibers still own once the blob table is due for a
-    /// sweep. Safe: a dead fiber's context resolves nothing; a handle the
-    /// component still holds (the value is `Copy`) keeps failing
-    /// gracefully.
+    pub(crate) fn len(&self) -> usize {
+        self.state.lock().unwrap().map.len()
+    }
+
+    pub(crate) fn context_alive(&self, id: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        matches!(state.map.get(&id), Some(HostObject::Context(ctx)) if ctx.fiber_alive())
+    }
+
+    /// Drop every handle whose underlying object is no longer live (dead
+    /// contexts, disposed effects/fibers, finished work units), and sweep
+    /// the blob table if due. Safe: stale handles resolve to nothing.
     pub(crate) fn sweep_dead_contexts(&self) {
-        self.map.lock().unwrap().retain(|_, object| match object {
-            HostObject::Context(ctx) => ctx.fiber_alive(),
-            _ => true,
-        });
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            sweep_locked(&mut state)
+        };
+        // Drop handles outside the table lock: a dropped context may tear
+        // down its whole runtime.
+        drop(removed);
         crate::blobs::blobs().sweep_if_due();
     }
 
@@ -69,24 +122,29 @@ impl HandleTable {
     /// are garbage-collected on sight, so the table cannot grow without
     /// bound across install/dispose cycles.
     pub(crate) fn get_context(&self, id: u64) -> Option<Context> {
-        let mut map = self.map.lock().unwrap();
-        match map.get(&id) {
-            Some(HostObject::Context(ctx)) => {
-                if ctx.fiber_alive() {
-                    Some(ctx.clone())
-                } else {
-                    map.remove(&id);
-                    None
+        let mut removed = None;
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            match state.map.get(&id) {
+                Some(HostObject::Context(ctx)) => {
+                    if ctx.fiber_alive() {
+                        Some(ctx.clone())
+                    } else {
+                        removed = state.map.remove(&id);
+                        None
+                    }
                 }
+                _ => None,
             }
-            _ => None,
-        }
+        };
+        drop(removed);
+        result
     }
 
     /// Remove a handle, returning the owned effect/fiber/work handle
     /// when the entry held one. Context handles are simply forgotten.
     pub(crate) fn take_lifecycle(&self, id: u64) -> Option<LifecycleHandle> {
-        match self.map.lock().unwrap().remove(&id)? {
+        match self.state.lock().unwrap().map.remove(&id)? {
             HostObject::Effect(e) => Some(LifecycleHandle::Effect(e)),
             HostObject::Fiber(f) => Some(LifecycleHandle::Fiber(f)),
             HostObject::Work(w) => Some(LifecycleHandle::Work(w)),
@@ -109,22 +167,27 @@ impl HandleTable {
     /// The blob table keeps its own audit, which callers run with the id the
     /// entries recorded.
     pub(crate) fn audit_fiber(&self, fiber_id: u64) -> usize {
-        let mut map = self.map.lock().unwrap();
-        let stale: Vec<u64> = map
-            .iter()
-            .filter_map(|(id, object)| match object {
-                HostObject::Context(ctx) => {
-                    let bound = ctx.fiber().id().unwrap_or(u64::MAX);
-                    (bound == fiber_id).then_some(*id)
-                }
-                _ => None,
-            })
-            .collect();
-        for id in &stale {
-            map.remove(id);
-        }
-        drop(map);
-        stale.len()
+        let removed: Vec<HostObject> = {
+            let mut state = self.state.lock().unwrap();
+            let stale: Vec<u64> = state
+                .map
+                .iter()
+                .filter_map(|(id, object)| match object {
+                    HostObject::Context(ctx) => {
+                        let bound = ctx.fiber().id().unwrap_or(u64::MAX);
+                        (bound == fiber_id).then_some(*id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            stale
+                .into_iter()
+                .filter_map(|id| state.map.remove(&id))
+                .collect()
+        };
+        let count = removed.len();
+        drop(removed);
+        count
     }
 }
 

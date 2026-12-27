@@ -111,6 +111,11 @@ fn install_verifies_checksum_and_abi_then_loads() {
         )
         .expect("install");
     assert_eq!(component.manifest.name.as_deref(), Some("demo-greeter"));
+    assert_eq!(
+        component.digest(),
+        Some(digest.as_str()),
+        "Repository::install should reuse Loader::load_bytes so digest metadata is preserved"
+    );
 
     let bad_index = RegistryIndex::from_json(&json!({
         "components": {
@@ -171,4 +176,30 @@ fn temp_cache_dir(name: &str) -> PathBuf {
         .join(name);
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+#[test]
+fn caret_constraints_respect_zero_major_semver_rules() {
+    let c020 = Constraint::parse("^0.2.0").expect("^0.2.0");
+    assert!(c020.matches(Version::parse("0.2.0").unwrap()));
+    assert!(c020.matches(Version::parse("0.2.5").unwrap()));
+    assert!(!c020.matches(Version::parse("0.3.0").unwrap()));
+    assert!(!c020.matches(Version::parse("0.1.9").unwrap()));
+    assert!(!c020.matches(Version::parse("1.0.0").unwrap()));
+
+    let c003 = Constraint::parse("^0.0.3").expect("^0.0.3");
+    assert!(c003.matches(Version::parse("0.0.3").unwrap()));
+    assert!(!c003.matches(Version::parse("0.0.4").unwrap()));
+    assert!(!c003.matches(Version::parse("0.0.2").unwrap()));
+    assert!(!c003.matches(Version::parse("0.1.0").unwrap()));
+
+    let c00 = Constraint::parse("^0.0").expect("^0.0");
+    assert!(c00.matches(Version::parse("0.0.0").unwrap()));
+    assert!(c00.matches(Version::parse("0.0.9").unwrap()));
+    assert!(!c00.matches(Version::parse("0.1.0").unwrap()));
+
+    let c0 = Constraint::parse("^0").expect("^0");
+    assert!(c0.matches(Version::parse("0.0.0").unwrap()));
+    assert!(c0.matches(Version::parse("0.9.0").unwrap()));
+    assert!(!c0.matches(Version::parse("1.0.0").unwrap()));
 }

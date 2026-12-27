@@ -759,7 +759,12 @@ impl Loader {
         let response = ureq::get(url)
             .call()
             .map_err(|e| LoadError::Fetch(e.to_string()))?;
-        let file_name = url.rsplit('/').next().unwrap_or("component.so");
+        let clean_url = url.split(['?', '#']).next().unwrap_or(url);
+        let file_name = clean_url
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+            .unwrap_or("component.so");
         std::fs::create_dir_all(cache_dir.as_ref())
             .map_err(|e| LoadError::Fetch(format!("cannot create cache dir: {e}")))?;
         let path = cache_dir.as_ref().join(file_name);

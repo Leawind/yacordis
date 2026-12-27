@@ -132,9 +132,10 @@ impl std::fmt::Display for Version {
 /// One semver comparator atom.
 #[derive(Clone, Copy, Debug)]
 enum Atom {
-    /// `^X.Y[.Z]`: same major, at least the stated minor/patch.
-    Caret(Version),
-    /// `~X.Y[.Z]`: same major.minor, at least the stated patch.
+    /// `^X[.Y[.Z]]`: standard SemVer caret compatibility (tracks the
+    /// leftmost non-zero component, or the rightmost specified zero).
+    Caret(Version, usize),
+    /// `~X[.Y[.Z]]`: same major.minor, at least the stated patch.
     Tilde(Version),
     /// `>`, `>=`, `<`, `<=`, `=` against an exact version.
     Compare(u8, Version),
@@ -153,9 +154,9 @@ impl Atom {
             t if t.starts_with('=') => ('=', &t[1..]),
             _ => ('=', text),
         };
-        let version = parse_partial(rest)?;
+        let (version, parts) = parse_partial(rest)?;
         Ok(match op {
-            '^' => Self::Caret(version),
+            '^' => Self::Caret(version, parts),
             '~' => Self::Tilde(version),
             '>' => Self::Compare(b'>', version),
             'G' => Self::Compare(b'G', version),
@@ -167,11 +168,21 @@ impl Atom {
 
     fn matches(&self, candidate: Version) -> bool {
         match *self {
-            Self::Caret(base) => candidate.major == base.major && candidate >= floor(base),
+            Self::Caret(base, parts) => {
+                if base.major > 0 {
+                    candidate.major == base.major && candidate >= base
+                } else if parts == 1 {
+                    candidate.major == 0
+                } else if base.minor > 0 {
+                    candidate.major == 0 && candidate.minor == base.minor && candidate >= base
+                } else if parts == 2 {
+                    candidate.major == 0 && candidate.minor == 0
+                } else {
+                    candidate == base
+                }
+            }
             Self::Tilde(base) => {
-                candidate.major == base.major
-                    && candidate.minor == base.minor
-                    && candidate >= floor(base)
+                candidate.major == base.major && candidate.minor == base.minor && candidate >= base
             }
             Self::Compare(op, base) => match op {
                 b'>' => candidate > base,
@@ -184,13 +195,9 @@ impl Atom {
     }
 }
 
-/// `^1.2` means ">= 1.2.0"; missing patch/minor default to zero.
-fn floor(partial: Version) -> Version {
-    partial
-}
-
-/// Parse `X.Y` or `X.Y.Z` (missing parts are zero).
-fn parse_partial(text: &str) -> Result<Version, RegistryError> {
+/// Parse `X`, `X.Y` or `X.Y.Z` (missing parts are zero), returning both the
+/// normalized version and how many components were specified.
+fn parse_partial(text: &str) -> Result<(Version, usize), RegistryError> {
     let parts: Vec<&str> = text.split('.').collect();
     if parts.is_empty() || parts.len() > 3 {
         return Err(RegistryError::Version(text.to_owned()));
@@ -201,11 +208,14 @@ fn parse_partial(text: &str) -> Result<Version, RegistryError> {
             .parse::<u64>()
             .map_err(|_| RegistryError::Version(text.to_owned()))?;
     }
-    Ok(Version {
-        major: numbers[0],
-        minor: numbers[1],
-        patch: numbers[2],
-    })
+    Ok((
+        Version {
+            major: numbers[0],
+            minor: numbers[1],
+            patch: numbers[2],
+        },
+        parts.len(),
+    ))
 }
 
 /// A version constraint: comma-separated atoms, all must match.
@@ -401,15 +411,7 @@ impl Repository {
         let entry = index.resolve(name, constraint)?;
         let bytes = self.artifact_bytes(entry)?;
         verifier.verify(entry, &bytes)?;
-        // Cache by content hash: identical artifacts share one file.
-        let cache_path = self.cache_dir.join(format!("{}.cdylib", entry.sha256));
-        if !cache_path.exists() {
-            std::fs::create_dir_all(&self.cache_dir)
-                .map_err(|e| RegistryError::Fetch(format!("cannot create cache dir: {e}")))?;
-            std::fs::write(&cache_path, &bytes)
-                .map_err(|e| RegistryError::Fetch(format!("cannot cache artifact: {e}")))?;
-        }
-        Loader::load_file(&cache_path).map_err(RegistryError::Load)
+        Loader::load_bytes(&bytes, &self.cache_dir).map_err(RegistryError::Load)
     }
 
     fn artifact_bytes(&self, entry: &Entry) -> Result<Vec<u8>, RegistryError> {

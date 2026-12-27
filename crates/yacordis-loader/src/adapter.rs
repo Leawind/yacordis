@@ -347,6 +347,7 @@ impl FfiComponent {
             }
             cached.remove(&fiber_id);
         }
+        cached.retain(|_, existing_id| handles.context_alive(*existing_id));
         let id = handles.insert(HostObject::Context(ctx.clone()));
         cached.insert(fiber_id, id);
         id
