@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/Leawind/yacordis/compare/yacordis-v0.3.0...yacordis-v0.4.0) - 2026-12-27
+
+### Added
+
+- *(core)* [**breaking**] add runtime-agnostic async core, 8-state fibers, Service/RPC, and async events
+
+### Fixed
+
+- *(core,node)* release component on dispose and isolate live_objects tests
+- *(ci)* gate windows-only UnloadError import and serialize residue tests
+- *(ci)* silence non-windows dead_code in verify.rs and deflake parallel tests
+- *(core)* harden work executor, failed rollback, and lifecycle edge cases
+
+### Other
+
+- add internal invariant tests, share loader fixture builds, and tier slow tests
+- *(core)* [**breaking**] wait-free runtime engine, typed services/events/config, and pluggable work executor
+- *(bench)* add criterion benchmark suite for core, loader, and ipc
+- *(core)* [**breaking**] avoid redundant serde in typed event dispatch
+- *(core)* scope quiesce per runtime with condvars and stack intercept/schema entries
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
