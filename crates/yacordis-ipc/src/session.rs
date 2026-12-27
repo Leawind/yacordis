@@ -1,0 +1,957 @@
+//! Full-duplex IPC session, non-blocking reader demux, call-stack tunneling,
+//! and host-operation dispatch.
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStderr, ChildStdout};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use yacordis::{Context, Disposer, EffectHandle, EffectOutcome, FiberHandle, FiberState};
+use yacordis_loader::blobs::{self, BlobFrame};
+
+use crate::component::IpcComponent;
+use crate::lease::SessionLease;
+use crate::protocol::{Frame, inject_of, parse_manifest, read_frame, write_frame};
+
+/// Optional sink receiving guest `log` calls and forwarded stdout/stderr lines.
+pub type LogSink = Arc<dyn Fn(i32, &str, &str) + Send + Sync>;
+
+/// Log levels matching `yacordis-component-api::abi::log_level`.
+pub mod log_level {
+    /// Verbose diagnostics.
+    pub const DEBUG: i32 = 0;
+    /// Normal operational messages.
+    pub const INFO: i32 = 1;
+    /// Warning condition.
+    pub const WARN: i32 = 2;
+    /// Error condition.
+    pub const ERROR: i32 = 3;
+}
+
+const MAX_STDERR_TAIL_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct ContextEntry {
+    ctx: Context,
+    root_ctx_id: u64,
+    exec_ctx_ids: Arc<Mutex<Vec<u64>>>,
+}
+
+enum LifecycleHandle {
+    Effect(EffectHandle),
+    Fiber(FiberHandle),
+}
+
+struct HostCall {
+    req_id: u64,
+    frame_id: u64,
+    ctx_id: u64,
+    op: String,
+    params: Value,
+    binary: Vec<u8>,
+}
+
+struct InvokeResult {
+    ok: bool,
+    bailed: bool,
+    value: Option<Value>,
+    disposers: Vec<u64>,
+    error: Option<String>,
+}
+
+enum FrameEvent {
+    HostCall(HostCall),
+    InvokeResult(InvokeResult),
+    Disconnected(String),
+}
+
+pub(crate) enum Invocation {
+    Ok { bailed: bool, value: Option<Value> },
+    Disposers(Vec<Disposer>),
+    Failed(String),
+}
+
+struct ActiveFrameGuard {
+    active_frames: Arc<Mutex<HashMap<u64, Sender<FrameEvent>>>>,
+    frame_id: u64,
+}
+
+impl Drop for ActiveFrameGuard {
+    fn drop(&mut self) {
+        self.active_frames.lock().unwrap().remove(&self.frame_id);
+    }
+}
+
+/// Drops a guest callback entry when the host no longer holds it.
+pub(crate) struct GuestCallback {
+    session: Arc<IpcSession>,
+    callback_id: u64,
+}
+
+impl GuestCallback {
+    pub(crate) fn new(session: Arc<IpcSession>, callback_id: u64) -> Self {
+        Self {
+            session,
+            callback_id,
+        }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.callback_id
+    }
+}
+
+impl Drop for GuestCallback {
+    fn drop(&mut self) {
+        self.session.send_drop_callback(self.callback_id);
+    }
+}
+
+struct ShutdownState {
+    bye_received: bool,
+    reader_done: bool,
+}
+
+pub(crate) struct IpcSession {
+    pub(crate) lease: Arc<SessionLease>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    closer: Arc<dyn Fn() + Send + Sync>,
+    next_frame_id: AtomicU64,
+    /// Host mints odd ctx_ids (1, 3, 5, ...); guest mints even ctx_ids (2, 4, 6, ...).
+    next_ctx_id: AtomicU64,
+    dead: AtomicBool,
+    active_frames: Arc<Mutex<HashMap<u64, Sender<FrameEvent>>>>,
+    contexts: Mutex<HashMap<u64, ContextEntry>>,
+    handles: Mutex<HashMap<u64, LifecycleHandle>>,
+    log_sink: Option<LogSink>,
+    shutdown_state: Mutex<ShutdownState>,
+    shutdown_cv: Condvar,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    child: Mutex<Option<Child>>,
+    stderr_tail: Arc<Mutex<String>>,
+}
+
+impl IpcSession {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        lease: Arc<SessionLease>,
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        closer: Arc<dyn Fn() + Send + Sync>,
+        child: Child,
+        stdout: Option<ChildStdout>,
+        stderr: Option<ChildStderr>,
+        stderr_tail: Arc<Mutex<String>>,
+        max_frame_bytes: usize,
+        log_sink: Option<LogSink>,
+    ) -> Arc<Self> {
+        let session = Arc::new(Self {
+            lease,
+            writer: Mutex::new(writer),
+            closer,
+            next_frame_id: AtomicU64::new(1),
+            next_ctx_id: AtomicU64::new(1),
+            dead: AtomicBool::new(false),
+            active_frames: Arc::new(Mutex::new(HashMap::new())),
+            contexts: Mutex::new(HashMap::new()),
+            handles: Mutex::new(HashMap::new()),
+            log_sink,
+            shutdown_state: Mutex::new(ShutdownState {
+                bye_received: false,
+                reader_done: false,
+            }),
+            shutdown_cv: Condvar::new(),
+            threads: Mutex::new(Vec::new()),
+            child: Mutex::new(Some(child)),
+            stderr_tail,
+        });
+
+        let (bg_tx, bg_rx) = mpsc::channel::<HostCall>();
+
+        let bg_session = Arc::clone(&session);
+        let bg_thread = std::thread::Builder::new()
+            .name("yacordis-ipc-bg".to_owned())
+            .spawn(move || bg_worker_loop(bg_session, bg_rx))
+            .expect("spawn yacordis-ipc background worker");
+
+        let reader_session = Arc::clone(&session);
+        let reader_thread = std::thread::Builder::new()
+            .name("yacordis-ipc-reader".to_owned())
+            .spawn(move || reader_loop(reader_session, reader, bg_tx, max_frame_bytes))
+            .expect("spawn yacordis-ipc reader");
+
+        let mut threads = session.threads.lock().unwrap();
+        threads.push(reader_thread);
+        threads.push(bg_thread);
+
+        if let Some(out) = stdout {
+            let sink = session.log_sink.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("yacordis-ipc-stdout".to_owned())
+                .spawn(move || drain_output_stream(out, log_level::INFO, "stdout", sink, None))
+            {
+                threads.push(handle);
+            }
+        }
+        if let Some(err) = stderr {
+            let sink = session.log_sink.clone();
+            let tail = Arc::clone(&session.stderr_tail);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("yacordis-ipc-stderr".to_owned())
+                .spawn(move || {
+                    drain_output_stream(err, log_level::WARN, "stderr", sink, Some(tail))
+                })
+            {
+                threads.push(handle);
+            }
+        }
+        drop(threads);
+
+        session
+    }
+
+    /// Spawn a stderr drainer before the IPC handshake completes.
+    pub(crate) fn spawn_stderr_drainer(
+        stderr: ChildStderr,
+        stderr_tail: Arc<Mutex<String>>,
+        log_sink: Option<LogSink>,
+    ) -> Option<JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("yacordis-ipc-stderr".to_owned())
+            .spawn(move || {
+                drain_output_stream(
+                    stderr,
+                    log_level::WARN,
+                    "stderr",
+                    log_sink,
+                    Some(stderr_tail),
+                )
+            })
+            .ok()
+    }
+
+    /// Register an already-spawned stderr drainer so shutdown joins it cleanly.
+    pub(crate) fn adopt_thread(&self, handle: JoinHandle<()>) {
+        self.threads.lock().unwrap().push(handle);
+    }
+
+    /// Allocate a fresh odd context id and record it as the root of an `apply`
+    /// execution.
+    pub(crate) fn register_execution_context(&self, ctx: Context) -> (u64, Arc<Mutex<Vec<u64>>>) {
+        let ctx_id = self.next_ctx_id.fetch_add(2, Ordering::Relaxed);
+        let exec_ctx_ids = Arc::new(Mutex::new(vec![ctx_id]));
+        self.contexts.lock().unwrap().insert(
+            ctx_id,
+            ContextEntry {
+                ctx,
+                root_ctx_id: ctx_id,
+                exec_ctx_ids: Arc::clone(&exec_ctx_ids),
+            },
+        );
+        (ctx_id, exec_ctx_ids)
+    }
+
+    pub(crate) fn remove_execution_contexts(&self, exec_ctx_ids: &Arc<Mutex<Vec<u64>>>) {
+        let ids: Vec<u64> = exec_ctx_ids.lock().unwrap().drain(..).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut contexts = self.contexts.lock().unwrap();
+        for id in ids {
+            contexts.remove(&id);
+        }
+    }
+
+    fn context_entry(&self, ctx_id: u64) -> Option<ContextEntry> {
+        self.contexts.lock().unwrap().get(&ctx_id).cloned()
+    }
+
+    fn emit_log(&self, level: i32, target: &str, message: &str) {
+        if let Some(sink) = &self.log_sink {
+            sink(level, target, message);
+        } else {
+            let label = match level {
+                log_level::DEBUG => "DEBUG",
+                log_level::INFO => "INFO",
+                log_level::WARN => "WARN",
+                _ => "ERROR",
+            };
+            eprintln!("[{label}] [{target}] {message}");
+        }
+    }
+
+    fn send_frame(&self, header: &Value, binary: &[u8]) -> io::Result<()> {
+        let mut writer = self.writer.lock().unwrap();
+        write_frame(&mut *writer, header, binary)
+    }
+
+    fn send_reply(
+        &self,
+        req_id: u64,
+        ok: bool,
+        value: Option<Value>,
+        error: Option<String>,
+        binary: &[u8],
+    ) {
+        if self.dead.load(Ordering::Acquire) {
+            return;
+        }
+        let mut header = json!({
+            "type": "host_reply",
+            "req_id": req_id,
+            "ok": ok,
+        });
+        if let Some(v) = value {
+            header["value"] = v;
+        }
+        if let Some(err) = error {
+            header["error"] = Value::String(err);
+        }
+        let _ = self.send_frame(&header, binary);
+    }
+
+    pub(crate) fn send_cancel_context(&self, ctx_id: u64) {
+        if self.dead.load(Ordering::Acquire) {
+            return;
+        }
+        let msg = json!({
+            "type": "cancel",
+            "ctx_id": ctx_id,
+        });
+        let _ = self.send_frame(&msg, &[]);
+    }
+
+    pub(crate) fn send_drop_callback(&self, callback_id: u64) {
+        if self.dead.load(Ordering::Acquire) || self.lease.is_closed() {
+            return;
+        }
+        let msg = json!({
+            "type": "drop_callback",
+            "callback_id": callback_id,
+        });
+        let _ = self.send_frame(&msg, &[]);
+    }
+
+    /// Invoke a guest callback with call-stack tunneling on the calling thread.
+    ///
+    /// Host calls tagged with this `frame_id` execute directly on the calling
+    /// Rust thread so `yacordis`'s thread-local `EffectScope` collects nested
+    /// registrations and atomic rollbacks identically to native components.
+    pub(crate) fn invoke(
+        self: &Arc<Self>,
+        kind: &'static str,
+        callback_id: u64,
+        ctx_id: u64,
+        args: &Value,
+    ) -> Invocation {
+        let Some(_gate) = self.lease.enter(kind) else {
+            return Invocation::Failed("component host is unloaded".to_owned());
+        };
+        if self.dead.load(Ordering::Acquire) {
+            return Invocation::Failed("component process disconnected".to_owned());
+        }
+
+        let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel::<FrameEvent>();
+        self.active_frames.lock().unwrap().insert(frame_id, tx);
+        let _guard = ActiveFrameGuard {
+            active_frames: Arc::clone(&self.active_frames),
+            frame_id,
+        };
+
+        let mut blob_frame = BlobFrame::enter();
+        let request = json!({
+            "type": "invoke",
+            "frame_id": frame_id,
+            "kind": kind,
+            "callback_id": callback_id,
+            "ctx_id": ctx_id,
+            "args": args,
+        });
+        if let Err(err) = self.send_frame(&request, &[]) {
+            return Invocation::Failed(format!("failed to send invoke frame: {err}"));
+        }
+
+        loop {
+            match rx.recv() {
+                Ok(FrameEvent::HostCall(call)) => {
+                    self.handle_host_call(call);
+                }
+                Ok(FrameEvent::InvokeResult(result)) => {
+                    if !result.ok {
+                        let message = result
+                            .error
+                            .unwrap_or_else(|| format!("guest {kind} callback failed"));
+                        return Invocation::Failed(message);
+                    }
+                    if !result.disposers.is_empty() {
+                        let disposers = result
+                            .disposers
+                            .into_iter()
+                            .map(|disposer_id| {
+                                let cb = GuestCallback::new(Arc::clone(self), disposer_id);
+                                let session = Arc::clone(self);
+                                Box::new(move || {
+                                    let _ =
+                                        session.invoke("disposer", cb.id(), ctx_id, &Value::Null);
+                                }) as Disposer
+                            })
+                            .collect();
+                        return Invocation::Disposers(disposers);
+                    }
+                    if result.bailed {
+                        blob_frame.keep_returned(result.value.as_ref());
+                    }
+                    return Invocation::Ok {
+                        bailed: result.bailed,
+                        value: result.value,
+                    };
+                }
+                Ok(FrameEvent::Disconnected(reason)) => {
+                    return Invocation::Failed(reason);
+                }
+                Err(_) => {
+                    return Invocation::Failed("IPC frame channel closed".to_owned());
+                }
+            }
+        }
+    }
+
+    fn handle_host_call(self: &Arc<Self>, call: HostCall) {
+        let req_id = call.req_id;
+        match self.execute_host_call(call) {
+            Ok((value, binary)) => self.send_reply(req_id, true, Some(value), None, &binary),
+            Err(error) => self.send_reply(req_id, false, None, Some(error), &[]),
+        }
+    }
+
+    fn execute_host_call(self: &Arc<Self>, call: HostCall) -> Result<(Value, Vec<u8>), String> {
+        let op = call.op.as_str();
+
+        if op == "log" {
+            let level = call.params["level"]
+                .as_i64()
+                .unwrap_or(log_level::INFO as i64) as i32;
+            let target = call.params["target"].as_str().unwrap_or("yacordis/ipc");
+            let message = call.params["message"].as_str().unwrap_or("");
+            self.emit_log(level, target, message);
+            return Ok((Value::Null, Vec::new()));
+        }
+
+        if op == "blob_release" {
+            let handle = call.params["handle"]
+                .as_u64()
+                .ok_or_else(|| "blob_release requires numeric `handle`".to_owned())?;
+            return Ok((Value::Bool(blobs::release(handle)), Vec::new()));
+        }
+
+        if op == "dispose_handle" {
+            let handle_id = call.params["handle_id"]
+                .as_u64()
+                .ok_or_else(|| "dispose_handle requires numeric `handle_id`".to_owned())?;
+            let removed = self.handles.lock().unwrap().remove(&handle_id);
+            let disposed = match removed {
+                Some(LifecycleHandle::Effect(effect)) => {
+                    effect.dispose();
+                    true
+                }
+                Some(LifecycleHandle::Fiber(fiber)) => fiber.dispose(),
+                None => false,
+            };
+            return Ok((Value::Bool(disposed), Vec::new()));
+        }
+
+        if op == "fiber_dispose" {
+            let handle_id = call.params["handle_id"]
+                .as_u64()
+                .ok_or_else(|| "fiber_dispose requires numeric `handle_id`".to_owned())?;
+            let removed = self.handles.lock().unwrap().remove(&handle_id);
+            let disposed = match removed {
+                Some(LifecycleHandle::Fiber(fiber)) => fiber.dispose(),
+                Some(LifecycleHandle::Effect(effect)) => {
+                    effect.dispose();
+                    true
+                }
+                None => false,
+            };
+            return Ok((Value::Bool(disposed), Vec::new()));
+        }
+
+        if op == "fiber_update" {
+            let handle_id = call.params["handle_id"]
+                .as_u64()
+                .ok_or_else(|| "fiber_update requires numeric `handle_id`".to_owned())?;
+            let config = call.params.get("config").cloned().unwrap_or(Value::Null);
+            let fiber = {
+                let handles = self.handles.lock().unwrap();
+                match handles.get(&handle_id) {
+                    Some(LifecycleHandle::Fiber(fiber)) => fiber.clone(),
+                    _ => return Err(format!("unknown fiber handle `{handle_id}`")),
+                }
+            };
+            fiber.update(config).map_err(|err| err.to_string())?;
+            return Ok((Value::Null, Vec::new()));
+        }
+
+        if op == "fiber_state" {
+            let handle_id = call.params["handle_id"]
+                .as_u64()
+                .ok_or_else(|| "fiber_state requires numeric `handle_id`".to_owned())?;
+            let state = {
+                let handles = self.handles.lock().unwrap();
+                match handles.get(&handle_id) {
+                    Some(LifecycleHandle::Fiber(fiber)) => fiber.state(),
+                    _ => FiberState::Disposed,
+                }
+            };
+            let label = match state {
+                FiberState::Pending => "pending",
+                FiberState::Active => "active",
+                FiberState::Failed => "failed",
+                FiberState::Disposed => "disposed",
+            };
+            return Ok((Value::String(label.to_owned()), Vec::new()));
+        }
+
+        let entry = self
+            .context_entry(call.ctx_id)
+            .ok_or_else(|| format!("unknown or disposed context id `{}`", call.ctx_id))?;
+        let ctx = entry.ctx;
+
+        match op {
+            "provide" => {
+                let name = required_str(&call.params, "name")?;
+                let value = call.params.get("value").cloned().unwrap_or(Value::Null);
+                ctx.provide(&name, Arc::new(value))
+                    .map_err(|err| err.to_string())?;
+                Ok((Value::Null, Vec::new()))
+            }
+            "set" => {
+                let name = required_str(&call.params, "name")?;
+                let value = call.params.get("value").cloned().unwrap_or(Value::Null);
+                ctx.set(&name, Arc::new(value))
+                    .map_err(|err| err.to_string())?;
+                Ok((Value::Null, Vec::new()))
+            }
+            "intercept" => {
+                let name = required_str(&call.params, "name")?;
+                let value = call.params.get("value").cloned().unwrap_or(Value::Null);
+                ctx.intercept(&name, value).map_err(|err| err.to_string())?;
+                Ok((Value::Null, Vec::new()))
+            }
+            "get" => {
+                let name = required_str(&call.params, "name")?;
+                let found = ctx
+                    .get_raw(&name)
+                    .and_then(|any| any.downcast::<Value>().ok());
+                match found {
+                    Some(val) => Ok((json!({ "found": true, "value": *val }), Vec::new())),
+                    None => Ok((json!({ "found": false, "value": null }), Vec::new())),
+                }
+            }
+            "has" => {
+                let name = required_str(&call.params, "name")?;
+                Ok((Value::Bool(ctx.has(&name)), Vec::new()))
+            }
+            "isolate" => {
+                let name = required_str(&call.params, "name")?;
+                let new_ctx_id = call.params["new_ctx_id"]
+                    .as_u64()
+                    .ok_or_else(|| "isolate requires numeric `new_ctx_id`".to_owned())?;
+                let derived = ctx.isolate(&name);
+                entry.exec_ctx_ids.lock().unwrap().push(new_ctx_id);
+                self.contexts.lock().unwrap().insert(
+                    new_ctx_id,
+                    ContextEntry {
+                        ctx: derived,
+                        root_ctx_id: entry.root_ctx_id,
+                        exec_ctx_ids: Arc::clone(&entry.exec_ctx_ids),
+                    },
+                );
+                Ok((Value::Null, Vec::new()))
+            }
+            "on" | "once" => {
+                let name = required_str(&call.params, "name")?;
+                let callback_id = call.params["callback_id"]
+                    .as_u64()
+                    .ok_or_else(|| format!("{op} requires numeric `callback_id`"))?;
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| format!("{op} requires numeric `handle_id`"))?;
+                let prepend = call.params["prepend"].as_bool().unwrap_or(false);
+                let cb = GuestCallback::new(Arc::clone(self), callback_id);
+                let session = Arc::clone(self);
+                let listener_ctx_id = call.ctx_id;
+                let listener_name = name.clone();
+                let listener_fn = move |_event_ctx: &Context, args: &Value| -> Option<Value> {
+                    match session.invoke("listener", cb.id(), listener_ctx_id, args) {
+                        Invocation::Ok { bailed, value } => {
+                            if bailed {
+                                value
+                            } else {
+                                None
+                            }
+                        }
+                        Invocation::Disposers(_) => None,
+                        Invocation::Failed(message) => {
+                            session.emit_log(
+                                log_level::ERROR,
+                                "yacordis/ipc",
+                                &format!("listener `{listener_name}` failed: {message}"),
+                            );
+                            None
+                        }
+                    }
+                };
+                let handle = if op == "once" {
+                    ctx.once(name, listener_fn).map_err(|err| err.to_string())?
+                } else if prepend {
+                    ctx.on_prepend(name, listener_fn)
+                        .map_err(|err| err.to_string())?
+                } else {
+                    ctx.on(name, listener_fn).map_err(|err| err.to_string())?
+                };
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .insert(handle_id, LifecycleHandle::Effect(handle));
+                Ok((Value::Null, Vec::new()))
+            }
+            "emit" => {
+                let name = required_str(&call.params, "name")?;
+                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
+                ctx.emit(&name, &args);
+                Ok((Value::Null, Vec::new()))
+            }
+            "bail" => {
+                let name = required_str(&call.params, "name")?;
+                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
+                match ctx.bail(&name, &args) {
+                    Some(value) => Ok((json!({ "bailed": true, "value": value }), Vec::new())),
+                    None => Ok((json!({ "bailed": false, "value": null }), Vec::new())),
+                }
+            }
+            "effect" => {
+                let label = call.params["label"]
+                    .as_str()
+                    .unwrap_or("ipc-effect")
+                    .to_owned();
+                let callback_id = call.params["callback_id"]
+                    .as_u64()
+                    .ok_or_else(|| "effect requires numeric `callback_id`".to_owned())?;
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| "effect requires numeric `handle_id`".to_owned())?;
+                let cb = GuestCallback::new(Arc::clone(self), callback_id);
+                let session = Arc::clone(self);
+                let effect_ctx_id = call.ctx_id;
+                let handle = ctx
+                    .effect(label, move |_| {
+                        match session.invoke("effect", cb.id(), effect_ctx_id, &Value::Null) {
+                            Invocation::Disposers(disposers) => Ok(EffectOutcome::Many(disposers)),
+                            Invocation::Ok { .. } => Ok(EffectOutcome::None),
+                            Invocation::Failed(message) => Err(message.into()),
+                        }
+                    })
+                    .map_err(|err| err.to_string())?;
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .insert(handle_id, LifecycleHandle::Effect(handle));
+                Ok((Value::Null, Vec::new()))
+            }
+            "component" => {
+                let manifest_val = call
+                    .params
+                    .get("manifest")
+                    .ok_or_else(|| "component requires `manifest`".to_owned())?;
+                let manifest = parse_manifest(manifest_val).map_err(|err| err.to_string())?;
+                let callback_id = call.params["callback_id"]
+                    .as_u64()
+                    .ok_or_else(|| "component requires numeric `callback_id`".to_owned())?;
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| "component requires numeric `handle_id`".to_owned())?;
+                let config = call.params.get("config").cloned().unwrap_or(Value::Null);
+                let child = IpcComponent::create_child(
+                    manifest.name.clone(),
+                    inject_of(&manifest),
+                    manifest.provides.clone(),
+                    Arc::clone(self),
+                    callback_id,
+                    Arc::clone(&self.lease),
+                );
+                let handle = ctx
+                    .component_dyn(child, config)
+                    .map_err(|err| err.to_string())?;
+                let fiber_id = handle.id();
+                let state = match handle.state() {
+                    FiberState::Pending => "pending",
+                    FiberState::Active => "active",
+                    FiberState::Failed => "failed",
+                    FiberState::Disposed => "disposed",
+                };
+                self.lease
+                    .register_fiber(handle.clone(), handle.name().or(manifest.name));
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .insert(handle_id, LifecycleHandle::Fiber(handle));
+                Ok((json!({ "fiber_id": fiber_id, "state": state }), Vec::new()))
+            }
+            "blob_write" => {
+                let reference = blobs::mint(&ctx, call.binary)
+                    .ok_or_else(|| "cannot mint blob on this context".to_owned())?;
+                Ok((reference, Vec::new()))
+            }
+            "blob_read" => {
+                let reference = call
+                    .params
+                    .get("reference")
+                    .ok_or_else(|| "blob_read requires `reference`".to_owned())?;
+                match blobs::open(&ctx, reference) {
+                    Some((minted_id, data)) => {
+                        let bytes = data.as_slice().to_vec();
+                        let len = bytes.len();
+                        blobs::release(minted_id);
+                        Ok((json!({ "found": true, "len": len }), bytes))
+                    }
+                    None => Ok((json!({ "found": false }), Vec::new())),
+                }
+            }
+            other => Err(format!("unknown host_call op `{other}`")),
+        }
+    }
+
+    fn mark_disconnected(&self, reason: String) {
+        self.dead.store(true, Ordering::Release);
+        let senders: Vec<Sender<FrameEvent>> = {
+            let mut active = self.active_frames.lock().unwrap();
+            active.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in senders {
+            let _ = tx.send(FrameEvent::Disconnected(reason.clone()));
+        }
+        let mut state = self.shutdown_state.lock().unwrap();
+        state.reader_done = true;
+        self.shutdown_cv.notify_all();
+    }
+
+    /// Gracefully shut down the guest process, waiting up to `timeout` for
+    /// `bye` and process exit before force-killing.
+    pub(crate) fn shutdown(&self, timeout: Duration) {
+        if !self.dead.load(Ordering::Acquire) {
+            let _ = self.send_frame(&json!({ "type": "shutdown" }), &[]);
+            let deadline = Instant::now() + timeout;
+            let mut state = self.shutdown_state.lock().unwrap();
+            while !state.bye_received && !state.reader_done {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline - now;
+                let (next_state, wait_res) =
+                    self.shutdown_cv.wait_timeout(state, remaining).unwrap();
+                state = next_state;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        self.dead.store(true, Ordering::Release);
+        (self.closer)();
+
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        self.contexts.lock().unwrap().clear();
+        self.handles.lock().unwrap().clear();
+
+        let threads: Vec<JoinHandle<()>> = self.threads.lock().unwrap().drain(..).collect();
+        let me = std::thread::current().id();
+        for handle in threads {
+            if handle.thread().id() != me {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn required_str(params: &Value, key: &str) -> Result<String, String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("missing string parameter `{key}`"))
+}
+
+fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<HostCall>) {
+    while let Ok(call) = rx.recv() {
+        let req_id = call.req_id;
+        let Some(_gate) = session.lease.enter("background host_call") else {
+            session.send_reply(
+                req_id,
+                false,
+                None,
+                Some("component host is unloaded".to_owned()),
+                &[],
+            );
+            continue;
+        };
+        let _blob_frame = BlobFrame::enter();
+        session.handle_host_call(call);
+    }
+}
+
+fn reader_loop(
+    session: Arc<IpcSession>,
+    mut reader: Box<dyn Read + Send>,
+    bg_tx: Sender<HostCall>,
+    max_frame_bytes: usize,
+) {
+    let reason = loop {
+        match read_frame(&mut reader, max_frame_bytes) {
+            Ok(Some(frame)) => {
+                if let Some(exit_reason) = dispatch_frame(&session, frame, &bg_tx) {
+                    break exit_reason;
+                }
+            }
+            Ok(None) => {
+                break "component process closed IPC connection".to_owned();
+            }
+            Err(err) => {
+                break format!("IPC read failed: {err}");
+            }
+        }
+    };
+    session.mark_disconnected(reason);
+}
+
+fn dispatch_frame(
+    session: &Arc<IpcSession>,
+    frame: Frame,
+    bg_tx: &Sender<HostCall>,
+) -> Option<String> {
+    let msg_type = frame.header["type"].as_str().unwrap_or("");
+    match msg_type {
+        "host_call" => {
+            let call = HostCall {
+                req_id: frame.header["req_id"].as_u64().unwrap_or(0),
+                frame_id: frame.header["frame_id"].as_u64().unwrap_or(0),
+                ctx_id: frame.header["ctx_id"].as_u64().unwrap_or(0),
+                op: frame.header["op"].as_str().unwrap_or("").to_owned(),
+                params: frame.header.get("params").cloned().unwrap_or(Value::Null),
+                binary: frame.binary,
+            };
+            if call.frame_id != 0 {
+                let maybe_tx = session
+                    .active_frames
+                    .lock()
+                    .unwrap()
+                    .get(&call.frame_id)
+                    .cloned();
+                if let Some(tx) = maybe_tx {
+                    let req_id = call.req_id;
+                    if tx.send(FrameEvent::HostCall(call)).is_ok() {
+                        return None;
+                    }
+                    // Frame exited just as the message arrived: reply with an error.
+                    session.send_reply(
+                        req_id,
+                        false,
+                        None,
+                        Some("invocation frame already ended".to_owned()),
+                        &[],
+                    );
+                    return None;
+                }
+            }
+            let _ = bg_tx.send(call);
+            None
+        }
+        "invoke_result" => {
+            let frame_id = frame.header["frame_id"].as_u64().unwrap_or(0);
+            let disposers = frame.header["disposers"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            let result = InvokeResult {
+                ok: frame.header["ok"].as_bool().unwrap_or(false),
+                bailed: frame.header["bailed"].as_bool().unwrap_or(false),
+                value: frame.header.get("value").cloned(),
+                disposers,
+                error: frame.header["error"].as_str().map(str::to_owned),
+            };
+            let maybe_tx = session
+                .active_frames
+                .lock()
+                .unwrap()
+                .get(&frame_id)
+                .cloned();
+            if let Some(tx) = maybe_tx {
+                let _ = tx.send(FrameEvent::InvokeResult(result));
+            }
+            None
+        }
+        "bye" => {
+            let mut state = session.shutdown_state.lock().unwrap();
+            state.bye_received = true;
+            session.shutdown_cv.notify_all();
+            Some("component process exited cleanly".to_owned())
+        }
+        other => Some(format!("unexpected IPC message type `{other}`")),
+    }
+}
+
+fn drain_output_stream<R: Read>(
+    stream: R,
+    level: i32,
+    target: &str,
+    sink: Option<LogSink>,
+    tail: Option<Arc<Mutex<String>>>,
+) {
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if let Some(ref buf) = tail {
+            let mut s = buf.lock().unwrap();
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str(&line);
+            if s.len() > MAX_STDERR_TAIL_BYTES {
+                let mut cut = s.len() - MAX_STDERR_TAIL_BYTES;
+                while cut < s.len() && !s.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                s.drain(..cut);
+            }
+        }
+        if let Some(ref f) = sink {
+            f(level, target, &line);
+        } else {
+            eprintln!("[{target}] {line}");
+        }
+    }
+}

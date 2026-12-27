@@ -1,0 +1,14 @@
+[package]
+name = "yacordis-node"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Out-of-process Node.js and TypeScript component loader for yacordis"
+
+[dependencies]
+serde_json = { workspace = true }
+yacordis = { workspace = true }
+yacordis-ipc = { workspace = true }
+yacordis-loader = { workspace = true }

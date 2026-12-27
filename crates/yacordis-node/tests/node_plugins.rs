@@ -1,0 +1,825 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use yacordis::{Context, FiberState, Schema};
+use yacordis_loader::blobs::{self, HostBlob};
+use yacordis_node::{IpcError, IpcOptions, NodeLoader, NodeOptions, UnloadError};
+
+struct TempPluginDir {
+    path: PathBuf,
+}
+
+impl TempPluginDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("yacordis-node-test-{label}-{pid}-{id}"));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp plugin dir");
+        Self { path }
+    }
+
+    fn write(&self, name: &str, contents: &str) -> PathBuf {
+        let file = self.path.join(name);
+        std::fs::write(&file, contents).expect("write fixture");
+        file
+    }
+}
+
+impl Drop for TempPluginDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn detect_node_reports_version() {
+    let info = NodeLoader::detect_node(None).expect("node must be installed");
+    assert!(
+        info.version.starts_with('v'),
+        "unexpected node version: {}",
+        info.version
+    );
+}
+
+#[test]
+fn all_four_export_shapes_and_standard_schema_config() {
+    let dir = TempPluginDir::new("shapes");
+
+    // 1. Named module exports
+    let f_module = dir.write(
+        "module_shape.mjs",
+        r#"
+export const name = 'shape-module'
+export function apply(ctx, config) {
+  ctx.provide('shape/module', { greeting: config.greeting })
+}
+"#,
+    );
+
+    // 2. defineComponent object (importing '@yacordis/sdk' without node_modules)
+    let f_object = dir.write(
+        "object_shape.mjs",
+        r#"
+import { defineComponent } from '@yacordis/sdk'
+
+export default defineComponent({
+  name: 'shape-object',
+  Config: {
+    '~standard': {
+      version: 1,
+      vendor: 'test',
+      validate(value) {
+        const count = value && typeof value.count === 'number' ? value.count : 3
+        if (count < 0) return { issues: [{ path: ['count'], message: 'must be >= 0' }] }
+        return { value: { count } }
+      },
+    },
+  },
+  apply(ctx, config) {
+    ctx.provide('shape/object', { count: config.count })
+  },
+})
+"#,
+    );
+
+    // 3. Default function component
+    let f_fn = dir.write(
+        "fn_shape.mjs",
+        r#"
+export default function shapeFn(ctx, config) {
+  ctx.provide('shape/fn', { ok: true, tag: config.tag })
+}
+Object.defineProperty(shapeFn, 'name', { value: 'shape-fn' })
+"#,
+    );
+
+    // 4. Default class component
+    let f_cls = dir.write(
+        "cls_shape.mjs",
+        r#"
+export default class ShapeClass {
+  static name = 'shape-class'
+  constructor(ctx, config) {
+    ctx.provide('shape/class', { label: config.label })
+  }
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let h_module = NodeLoader::load_file(&f_module).expect("load module");
+    let h_object = NodeLoader::load_file(&f_object).expect("load object");
+    let h_fn = NodeLoader::load_file(&f_fn).expect("load fn");
+    let h_cls = NodeLoader::load_file(&f_cls).expect("load class");
+
+    let fm = h_module.install(&ctx, json!({ "greeting": "hi" })).unwrap();
+    let fo = h_object.install(&ctx, json!({})).unwrap();
+    let ff = h_fn.install(&ctx, json!({ "tag": "alpha" })).unwrap();
+    let fc = h_cls.install(&ctx, json!({ "label": "cls" })).unwrap();
+
+    assert_eq!(fm.state(), FiberState::Active);
+    assert_eq!(fo.state(), FiberState::Active);
+    assert_eq!(ff.state(), FiberState::Active);
+    assert_eq!(fc.state(), FiberState::Active);
+
+    assert_eq!(
+        *ctx.get::<Value>("shape/module").unwrap(),
+        json!({ "greeting": "hi" })
+    );
+    assert_eq!(
+        *ctx.get::<Value>("shape/object").unwrap(),
+        json!({ "count": 3 })
+    );
+    assert_eq!(
+        *ctx.get::<Value>("shape/fn").unwrap(),
+        json!({ "ok": true, "tag": "alpha" })
+    );
+    assert_eq!(
+        *ctx.get::<Value>("shape/class").unwrap(),
+        json!({ "label": "cls" })
+    );
+
+    // Standard Schema rejection leaves fiber Failed with zero side effects.
+    let f_bad = h_object.install(&ctx, json!({ "count": -1 })).unwrap();
+    assert_eq!(f_bad.state(), FiberState::Failed);
+    assert!(
+        f_bad.error().unwrap_or_default().contains("must be >= 0"),
+        "expected schema error, got {:?}",
+        f_bad.error()
+    );
+
+    f_bad.dispose();
+    fm.dispose();
+    fo.dispose();
+    ff.dispose();
+    fc.dispose();
+    h_module.unload().unwrap();
+    h_object.unload().unwrap();
+    h_fn.unload().unwrap();
+    h_cls.unload().unwrap();
+}
+
+#[test]
+fn native_typescript_component_loads_and_runs() {
+    let dir = TempPluginDir::new("ts");
+    let entry = dir.write(
+        "plugin.ts",
+        r#"
+import { defineComponent, type Context } from '@yacordis/sdk'
+
+interface Config {
+  answer: number
+}
+
+export default defineComponent({
+  name: 'ts-plugin',
+  provides: ['ts/answer'],
+  apply(ctx: Context, config: Config) {
+    ctx.provide('ts/answer', { value: config.answer })
+  },
+})
+"#,
+    );
+
+    let ctx = Context::new();
+    let host = NodeLoader::load_file(&entry).expect("load native .ts plugin");
+    let fiber = host.install(&ctx, json!({ "answer": 42 })).unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(
+        *ctx.get::<Value>("ts/answer").unwrap(),
+        json!({ "value": 42 })
+    );
+    fiber.dispose();
+    host.unload().unwrap();
+}
+
+#[test]
+fn reactive_inject_and_dependency_cycle_diagnostics() {
+    let dir = TempPluginDir::new("inject");
+    let consumer_path = dir.write(
+        "consumer.mjs",
+        r#"
+export const name = 'consumer'
+export const inject = ['database']
+export const provides = ['app']
+export function apply(ctx) {
+  ctx.provide('app', { ready: true })
+}
+"#,
+    );
+    let cyc_a = dir.write(
+        "cyc_a.mjs",
+        r#"
+export const name = 'cyc-a'
+export const inject = ['svc-b']
+export const provides = ['svc-a']
+export function apply() {}
+"#,
+    );
+    let cyc_b = dir.write(
+        "cyc_b.mjs",
+        r#"
+export const name = 'cyc-b'
+export const inject = ['svc-a']
+export const provides = ['svc-b']
+export function apply() {}
+"#,
+    );
+
+    let ctx = Context::new();
+    let consumer = NodeLoader::load_file(&consumer_path).unwrap();
+    let f_consumer = consumer.install(&ctx, json!({})).unwrap();
+    assert_eq!(f_consumer.state(), FiberState::Pending);
+    assert!(!ctx.has("app"));
+
+    let db = ctx
+        .component(
+            |c: &Context, _: &Value| {
+                c.provide("database", Arc::new(json!({ "url": "mem://" })))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .unwrap();
+    assert_eq!(f_consumer.state(), FiberState::Active);
+    assert_eq!(*ctx.get::<Value>("app").unwrap(), json!({ "ready": true }));
+
+    db.dispose();
+    assert_eq!(f_consumer.state(), FiberState::Pending);
+    assert!(!ctx.has("app"));
+
+    // Verify provides participates in cycle diagnostics.
+    let ha = NodeLoader::load_file(&cyc_a).unwrap();
+    let hb = NodeLoader::load_file(&cyc_b).unwrap();
+    let fa = ha.install(&ctx, json!({})).unwrap();
+    let fb = hb.install(&ctx, json!({})).unwrap();
+    let cycles = ctx.dependency_cycles();
+    assert!(
+        !cycles.is_empty(),
+        "expected cycle diagnostic between cyc-a and cyc-b"
+    );
+
+    fa.dispose();
+    fb.dispose();
+    f_consumer.dispose();
+    ha.unload().unwrap();
+    hb.unload().unwrap();
+    consumer.unload().unwrap();
+}
+
+#[test]
+fn optimistic_rollback_on_throw_and_host_schema_rejection() {
+    let dir = TempPluginDir::new("rollback");
+    let throwing = dir.write(
+        "throw.mjs",
+        r#"
+export const name = 'throwing'
+export function apply(ctx) {
+  ctx.provide('partial/svc', { leaked: true })
+  ctx.on('ping', () => 'pong')
+  throw new Error('boom during apply')
+}
+"#,
+    );
+    let schema_fail = dir.write(
+        "schema_fail.mjs",
+        r#"
+export const name = 'schema-fail'
+export function apply(ctx) {
+  ctx.provide('first/ok', { ok: true })
+  // Deliberately unawaited optimistic provide rejected by host provide_schema.
+  ctx.provide('gated/svc', { count: 'not-a-number' })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    ctx.provide_schema(
+        "gated/svc",
+        Schema::object().req("count", Schema::integer()).build(),
+    )
+    .unwrap();
+
+    let h_throw = NodeLoader::load_file(&throwing).unwrap();
+    let f_throw = h_throw.install(&ctx, json!({})).unwrap();
+    assert_eq!(f_throw.state(), FiberState::Failed);
+    assert!(
+        f_throw
+            .error()
+            .unwrap_or_default()
+            .contains("boom during apply")
+    );
+    assert!(!ctx.has("partial/svc"));
+    assert!(ctx.bail("ping", &json!(null)).is_none());
+
+    let h_schema = NodeLoader::load_file(&schema_fail).unwrap();
+    let f_schema = h_schema.install(&ctx, json!({})).unwrap();
+    assert_eq!(f_schema.state(), FiberState::Failed);
+    assert!(
+        !ctx.has("first/ok"),
+        "earlier optimistic provide must roll back when a later one fails"
+    );
+    assert!(!ctx.has("gated/svc"));
+
+    f_throw.dispose();
+    f_schema.dispose();
+    h_throw.unload().unwrap();
+    h_schema.unload().unwrap();
+}
+
+#[test]
+fn nested_effects_reverse_order_and_apply_return_disposer() {
+    let dir = TempPluginDir::new("effects");
+    let entry = dir.write(
+        "effects.mjs",
+        r#"
+export const name = 'nested-effects'
+export function apply(ctx) {
+  ctx.effect('outer', () => {
+    ctx.emit('trace', 'outer:setup')
+    ctx.effect('inner', () => {
+      ctx.emit('trace', 'inner:setup')
+      return () => {
+        ctx.emit('trace', 'inner:dispose')
+      }
+    })
+    return () => {
+      ctx.emit('trace', 'outer:dispose')
+    }
+  })
+  ctx.effect('second', () => {
+    ctx.emit('trace', 'second:setup')
+    return () => {
+      ctx.emit('trace', 'second:dispose')
+    }
+  })
+  return () => {
+    ctx.emit('trace', 'apply:dispose')
+  }
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+    let trace_clone = Arc::clone(&trace);
+    ctx.on("trace", move |_, args| {
+        if let Some(s) = args.as_str() {
+            trace_clone.lock().unwrap().push(s.to_owned());
+        }
+        None
+    })
+    .unwrap();
+
+    let host = NodeLoader::load_file(&entry).unwrap();
+    let fiber = host.install(&ctx, json!({})).unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    fiber.dispose();
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec![
+            "outer:setup",
+            "inner:setup",
+            "second:setup",
+            "apply:dispose",
+            "second:dispose",
+            "outer:dispose",
+            "inner:dispose",
+        ]
+    );
+    host.unload().unwrap();
+}
+
+#[test]
+fn async_bail_reentrant_emit_and_concurrent_threads() {
+    let dir = TempPluginDir::new("concurrency");
+    let entry = dir.write(
+        "worker.mjs",
+        r#"
+export const name = 'concurrent-worker'
+export function apply(ctx) {
+  ctx.on('compute', async (args) => {
+    await new Promise((r) => setTimeout(r, args.delay_ms))
+    ctx.emit('progress', { id: args.id })
+    const mult = await ctx.bail('factor', { id: args.id })
+    return { id: args.id, result: args.value * (mult ?? 1) }
+  })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let seen_progress = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let sp = Arc::clone(&seen_progress);
+    ctx.on("progress", move |_, args| {
+        sp.lock().unwrap().push(args["id"].as_i64().unwrap());
+        None
+    })
+    .unwrap();
+    ctx.on("factor", |_, _args| Some(json!(10))).unwrap();
+
+    let host = NodeLoader::load_file(&entry).unwrap();
+    let fiber = host.install(&ctx, json!({})).unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    let mut joins = Vec::new();
+    for i in 1..=6i64 {
+        let c = ctx.clone();
+        joins.push(std::thread::spawn(move || {
+            let delay = (7 - i) * 10;
+            c.bail(
+                "compute",
+                &json!({ "id": i, "value": i, "delay_ms": delay }),
+            )
+            .expect("bail reply")
+        }));
+    }
+
+    for (idx, join) in joins.into_iter().enumerate() {
+        let i = (idx + 1) as i64;
+        let reply = join.join().expect("thread join");
+        assert_eq!(reply["id"], json!(i));
+        assert_eq!(reply["result"], json!(i * 10));
+    }
+    assert_eq!(seen_progress.lock().unwrap().len(), 6);
+
+    fiber.dispose();
+    host.unload().unwrap();
+}
+
+#[test]
+fn isolate_intercept_inject_and_child_components() {
+    let dir = TempPluginDir::new("scoping");
+    let entry = dir.write(
+        "scoping.mjs",
+        r#"
+export const name = 'scoping'
+export function apply(ctx) {
+  ctx.provide('cfg', { host: 'localhost', port: 80 })
+  ctx.intercept('cfg', { port: 8080 })
+
+  const iso = ctx.isolate('secret')
+  iso.provide('secret', { token: 'isolated-only' })
+
+  ctx.inject(['late-dep'], async (inner) => {
+    const dep = await inner.get('late-dep')
+    inner.provide('late-result', { from: dep.name })
+  })
+
+  ctx.use({
+    name: 'child',
+    inject: ['cfg'],
+    async apply(childCtx) {
+      const cfg = await childCtx.get('cfg')
+      const secretHere = await childCtx.get('secret')
+      childCtx.provide('child-seen', { port: cfg.port, hasSecret: secretHere !== undefined })
+    },
+  })
+
+  return async () => {}
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let host = NodeLoader::load_file(&entry).unwrap();
+    let fiber = host.install(&ctx, json!({})).unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    assert_eq!(
+        *ctx.get::<Value>("child-seen").unwrap(),
+        json!({ "port": 8080, "hasSecret": false })
+    );
+    assert!(!ctx.has("secret"));
+    assert!(!ctx.has("late-result"));
+
+    let late = ctx
+        .component(
+            |c: &Context, _: &Value| {
+                c.provide("late-dep", Arc::new(json!({ "name": "late" })))?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .unwrap();
+    assert_eq!(
+        *ctx.get::<Value>("late-result").unwrap(),
+        json!({ "from": "late" })
+    );
+
+    late.dispose();
+    assert!(!ctx.has("late-result"));
+    fiber.dispose();
+    assert!(!ctx.has("child-seen"));
+    host.unload().unwrap();
+}
+
+#[test]
+fn cross_language_blob_interop_and_zero_leak() {
+    let dir = TempPluginDir::new("blob");
+    let entry = dir.write(
+        "blob.mjs",
+        r#"
+export const name = 'blob-plugin'
+export function apply(ctx) {
+  ctx.on('invert', async (args) => {
+    const input = await ctx.readBlob(args.data)
+    if (!input) return { ok: false }
+    const out = new Uint8Array(input.length)
+    for (let i = 0; i < input.length; i++) {
+      out[i] = input[i] ^ 0xff
+    }
+    const ref = await ctx.writeBlob(out)
+    return { ok: true, out: ref }
+  })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let host = NodeLoader::load_file(&entry).unwrap();
+    let fiber = host.install(&ctx, json!({})).unwrap();
+
+    let payload = vec![0x00, 0x0f, 0x55, 0xaa, 0xf0, 0xff];
+    let expected: Vec<u8> = payload.iter().map(|b| b ^ 0xff).collect();
+    let host_blob = HostBlob::new(&ctx, payload).expect("publish host blob");
+
+    let reply = ctx
+        .bail("invert", &json!({ "data": host_blob.reference() }))
+        .expect("invert reply");
+    assert_eq!(reply["ok"], json!(true));
+    let returned = blobs::take(&reply["out"]).expect("adopt returned blob");
+    assert_eq!(returned.as_slice(), expected.as_slice());
+
+    drop(returned);
+    drop(host_blob);
+    fiber.dispose();
+    host.unload().unwrap();
+    assert_eq!(yacordis_loader::live_blobs(), 0);
+}
+
+#[test]
+fn background_timer_signal_abort_unload_refusal_and_clean_exit() {
+    let dir = TempPluginDir::new("lifecycle");
+    let entry = dir.write(
+        "ticker.mjs",
+        r#"
+export const name = 'ticker'
+export function apply(ctx) {
+  let aborted = false
+  ctx.fiber.signal.addEventListener('abort', () => {
+    aborted = true
+    ctx.emit('aborted', { aborted: true })
+  })
+  const timer = setInterval(() => {
+    console.log('tick from console.log')
+    ctx.emit('tick', { aborted })
+  }, 20)
+  ctx.effect(() => () => {
+    clearInterval(timer)
+  })
+}
+"#,
+    );
+
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs_clone = Arc::clone(&logs);
+    let mut opts = NodeOptions::default();
+    opts.ipc.log_sink = Some(Arc::new(move |_level, _target, msg| {
+        logs_clone.lock().unwrap().push(msg.to_owned());
+    }));
+
+    let (cores_before, fibers_before) = yacordis::test_support::live_objects();
+    {
+        let ctx = Context::new();
+        let ticks = Arc::new(Mutex::new(0usize));
+        let ticks_clone = Arc::clone(&ticks);
+        ctx.on("tick", move |_, _| {
+            *ticks_clone.lock().unwrap() += 1;
+            None
+        })
+        .unwrap();
+        let aborted = Arc::new(Mutex::new(false));
+        let aborted_clone = Arc::clone(&aborted);
+        ctx.on("aborted", move |_, _| {
+            *aborted_clone.lock().unwrap() = true;
+            None
+        })
+        .unwrap();
+
+        let host = NodeLoader::load_with_options(&entry, &opts).unwrap();
+        let fiber = host.install(&ctx, json!({})).unwrap();
+
+        // Wait for at least one unsolicited background tick.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while *ticks.lock().unwrap() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            *ticks.lock().unwrap() >= 1,
+            "expected at least one background tick"
+        );
+
+        // console.log must not break IPC and should arrive in log_sink.
+        assert!(
+            logs.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("tick from console.log")),
+            "expected console.log output in log_sink"
+        );
+
+        // Unloading while fiber is live must be refused.
+        match host.unload() {
+            Err(UnloadError::FibersAlive { fibers }) => {
+                assert!(!fibers.is_empty());
+            }
+            other => panic!("expected UnloadError::FibersAlive, got {other:?}"),
+        }
+        assert!(!host.is_unloaded());
+
+        fiber.dispose();
+        // Give the async cancel message a moment to reach Node.
+        let abort_deadline = Instant::now() + Duration::from_secs(2);
+        while !*aborted.lock().unwrap() && Instant::now() < abort_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            *aborted.lock().unwrap(),
+            "fiber.signal should abort on dispose"
+        );
+
+        host.unload().expect("clean unload after dispose");
+        assert!(host.is_unloaded());
+        // Idempotent second unload.
+        host.unload().expect("second unload is idempotent");
+    }
+    let (cores_after, fibers_after) = yacordis::test_support::live_objects();
+    assert_eq!(cores_after, cores_before, "no Core leaked");
+    assert_eq!(fibers_after, fibers_before, "no Fiber leaked");
+}
+
+#[test]
+fn replace_in_swaps_node_components_in_place() {
+    let dir = TempPluginDir::new("replace");
+    let v1_path = dir.write(
+        "v1.mjs",
+        r#"
+export const name = 'svc-v1'
+export function apply(ctx, config) {
+  ctx.provide('greeting', { version: 1, who: config.who })
+}
+"#,
+    );
+    let v2_path = dir.write(
+        "v2.mjs",
+        r#"
+export const name = 'svc-v2'
+export function apply(ctx, config) {
+  ctx.provide('greeting', { version: 2, who: config.who })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let v1 = NodeLoader::load_file(&v1_path).unwrap();
+    let v2 = NodeLoader::load_file(&v2_path).unwrap();
+
+    let fiber = v1.install(&ctx, json!({ "who": "world" })).unwrap();
+    let original_id = fiber.id();
+    assert_eq!(
+        *ctx.get::<Value>("greeting").unwrap(),
+        json!({ "version": 1, "who": "world" })
+    );
+
+    let replaced = v1.replace_in(&ctx, &v2).expect("replace_in");
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].id(), original_id);
+    assert_eq!(
+        *ctx.get::<Value>("greeting").unwrap(),
+        json!({ "version": 2, "who": "world" })
+    );
+
+    // v1 no longer owns the fiber, so v1 can unload cleanly while v2 stays live.
+    v1.unload().expect("v1 unloads after replace_in");
+    assert!(matches!(v2.unload(), Err(UnloadError::FibersAlive { .. })));
+
+    fiber.dispose();
+    v2.unload().expect("v2 unloads after dispose");
+}
+
+#[test]
+fn wold_style_tool_plugin_end_to_end() {
+    let dir = TempPluginDir::new("wold_style");
+    let plugin_path = dir.write(
+        "echo_tool.mjs",
+        r#"
+import { defineComponent } from '@yacordis/sdk'
+
+export default defineComponent({
+  name: 'wold.example.echo',
+  provides: ['wold.tools/echo_image'],
+  apply(ctx) {
+    ctx.provide('wold.tools/echo_image', {
+      name: 'echo_image',
+      description: 'Echoes text and returns a small binary blob',
+      input_schema: {
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+    })
+    ctx.on('wold/tools/invoke', async (call) => {
+      if (call.tool !== 'echo_image') return
+      const paths = await ctx.bail('wold/paths', { plugin_id: 'wold.example.echo' })
+      const bytes = new TextEncoder().encode(`echo:${call.arguments.text}`)
+      const blob = await ctx.writeBlob(bytes)
+      return {
+        content: { data_dir: paths?.data_dir ?? null, blob },
+        is_error: false,
+      }
+    })
+  },
+})
+"#,
+    );
+
+    let ctx = Context::new();
+    ctx.on("wold/paths", |_, args| {
+        if args["plugin_id"] == "wold.example.echo" {
+            Some(json!({ "data_dir": "profiles/default/echo" }))
+        } else {
+            None
+        }
+    })
+    .unwrap();
+
+    let host = NodeLoader::load_file(&plugin_path).unwrap();
+    let fiber = host.install(&ctx, json!({})).unwrap();
+    assert!(ctx.has("wold.tools/echo_image"));
+
+    let res = ctx
+        .bail(
+            "wold/tools/invoke",
+            &json!({
+                "tool": "echo_image",
+                "call_id": "call-1",
+                "arguments": { "text": "hello" }
+            }),
+        )
+        .expect("tool invoke result");
+    assert_eq!(res["is_error"], json!(false));
+    assert_eq!(res["content"]["data_dir"], json!("profiles/default/echo"));
+    let blob = blobs::take(&res["content"]["blob"]).expect("adopt tool blob");
+    assert_eq!(blob.as_slice(), b"echo:hello");
+
+    drop(blob);
+    fiber.dispose();
+    host.unload().unwrap();
+}
+
+#[test]
+fn subprocess_crash_before_handshake_fails_fast() {
+    let dir = TempPluginDir::new("crash");
+    let entry = dir.write(
+        "crash.mjs",
+        r#"
+console.error('fatal boot failure')
+process.exit(42)
+"#,
+    );
+
+    let start = Instant::now();
+    let opts = NodeOptions {
+        ipc: IpcOptions {
+            startup_timeout: Duration::from_secs(10),
+            ..IpcOptions::default()
+        },
+        ..NodeOptions::default()
+    };
+    let err = match NodeLoader::load_with_options(&entry, &opts) {
+        Ok(_) => panic!("expected startup error"),
+        Err(err) => err,
+    };
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "crash detection took too long: {:?}",
+        start.elapsed()
+    );
+    match err {
+        IpcError::ProcessExited { status, stderr } => {
+            assert_eq!(status, Some(42));
+            assert!(
+                stderr.contains("fatal boot failure"),
+                "stderr was: {stderr}"
+            );
+        }
+        other => panic!("expected ProcessExited, got {other:?}"),
+    }
+}

@@ -116,6 +116,16 @@ What I1–I3 mean at the keyboard — the bundled lints catch the mechanical par
 
 With all three honored, the lifecycle `install → use → dispose → unload` returns the process to the state before the load: the binary is unmapped and its file writable again. The unload tests (`crates/yacordis-loader/tests/unload.rs`) pin both this happy path and the refusal paths.
 
+## Out-of-Process Component Boundary (`yacordis-ipc`, `yacordis-node`, `@yacordis/sdk`)
+
+In addition to native Rust components and in-process `cdylib` plugins, yacordis supports out-of-process components over a language-agnostic local IPC protocol:
+
+- **Wire protocol (`yacordis-ipc`)**: dedicated local socket (`unix://` on Unix, authenticated loopback `tcp://` on Windows) carrying length-prefixed big-endian frames (`u32 total_len`, `u32 json_len`, UTF-8 JSON header, optional raw binary attachment). Stdout and stderr remain reserved for logs. Every session authenticates with a random 32-byte hex token and validates `PROTOCOL_VERSION`.
+- **Execution model**: a non-blocking reader thread demultiplexes frames without executing host operations. Host calls issued within an active `invoke` frame tunnel back onto the calling Rust thread, preserving `thread_local!` effect scoping, nested `ctx.effect` collection, atomic failure rollback, and reentrant `emit`/`bail`. Unsolicited background calls execute on a dedicated session worker thread.
+- **Cross-loader `$blob` interop**: `yacordis-loader::blobs` exposes `BlobFrame`, `mint`, `open`, `release`, and `sweep`, allowing out-of-process components to share the same process-global blob table as `HostBlob` and `cdylib` plugins.
+- **Lifecycle and unloading**: `IpcComponentHost` mirrors `ComponentLibrary` (`manifest`, `component`, `install`, `replace_in`, `unload`). Unload refuses while invocations are in flight, fibers remain live, or external adapters survive; otherwise it closes the entry gate, requests graceful shutdown (`shutdown` / `bye`), reaps the subprocess, and sweeps dead blob references.
+- **Node.js loader and SDK (`yacordis-node`, `@yacordis/sdk`)**: `yacordis-node` embeds and materializes the zero-dependency ESM runner (`protocol.mjs`, `sdk.mjs`, `runner.mjs`), resolves `@yacordis/sdk` via `module.registerHooks`, and supports `.mjs` and native `.ts` components across Cordis export shapes (named module exports, `defineComponent`, function, class) plus Standard Schema `Config` validation. Registration methods execute optimistically over the FIFO channel and flush before the enclosing callback finishes; query methods (`get`, `has`, `bail`, blob operations) return promises.
+
 ## Accepted Debt
 
 Known limitations accepted in the current design:

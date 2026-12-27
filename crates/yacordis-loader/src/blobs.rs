@@ -302,17 +302,37 @@ impl BlobTable {
         Some((id, bytes.0, bytes.1))
     }
 
+    /// Insert host-copied bytes owned by `owner`'s fiber and pinned by the
+    /// running root frame. Used by external loaders that share this table.
+    pub(crate) fn insert_bytes(&self, bytes: Vec<u8>, owner: &Context) -> Option<(u64, usize)> {
+        if !owner_installed(owner) {
+            return None;
+        }
+        let len = bytes.len();
+        let data = Arc::new(BlobData::from_vec(bytes));
+        let mut state = self.lock();
+        let (id, removed) = insert(&mut state, Entry::new(owner, Arc::clone(&data)));
+        drop(state);
+        drop(removed);
+        frames::minted(id, &data);
+        Some((id, len))
+    }
+
     /// A component opened a reference: its bytes and a reference of the
     /// reader's own. A returned reference is claimed instead of copied.
     pub(crate) fn open(&self, id: u64, reader: &Context) -> Option<(u64, *mut u8, usize)> {
+        let (minted, data) = self.open_shared(id, reader)?;
+        Some((minted, data.as_mut_ptr(), data.len()))
+    }
+
+    /// Open a reference and return the minted reference id paired with a
+    /// shared handle to the bytes. A returned reference is claimed instead
+    /// of duplicated.
+    pub(crate) fn open_shared(&self, id: u64, reader: &Context) -> Option<(u64, Arc<BlobData>)> {
         let mut state = self.lock();
         let mut removed = Vec::new();
-        let (data, bytes, returned) = match live(&mut state, id, &mut removed) {
-            Some(entry) => (
-                Arc::clone(&entry.data),
-                (entry.data.as_mut_ptr(), entry.data.len()),
-                entry.returned,
-            ),
+        let (data, returned) = match live(&mut state, id, &mut removed) {
+            Some(entry) => (Arc::clone(&entry.data), entry.returned),
             None => {
                 drop(state);
                 drop(removed);
@@ -334,7 +354,7 @@ impl BlobTable {
         drop(state);
         drop(removed);
         frames::minted(minted, &data);
-        Some((minted, bytes.0, bytes.1))
+        Some((minted, data))
     }
 
     pub(crate) fn release(&self, id: u64) -> bool {
@@ -491,6 +511,78 @@ impl BlobTable {
     }
 }
 
+/// Scoped guard representing one outermost component callback for external
+/// loaders that share this blob table.
+///
+/// References minted via [`mint`] or [`open`] while a `BlobFrame` is active
+/// remain pinned until the outermost frame drops, and are released then unless
+/// marked via [`BlobFrame::keep_returned`] so a receiver can adopt them with
+/// [`take`].
+pub struct BlobFrame(frames::RootFrame);
+
+impl BlobFrame {
+    /// Enter a blob callback frame on the current thread.
+    #[must_use]
+    pub fn enter() -> Self {
+        Self(frames::RootFrame::enter())
+    }
+
+    /// Keep every `$blob` reference carried by `value` alive for the
+    /// receiver when this frame exits.
+    pub fn keep_returned(&mut self, value: Option<&Value>) {
+        self.0.returned(value);
+    }
+}
+
+/// Format a blob reference object: `{"$blob": id, "len": len}`.
+fn reference_value(id: u64, len: usize) -> Value {
+    let mut reference = serde_json::Map::new();
+    reference.insert(BLOB_KEY.to_owned(), Value::from(id));
+    reference.insert(
+        "len".to_owned(),
+        Value::from(u64::try_from(len).unwrap_or(u64::MAX)),
+    );
+    Value::Object(reference)
+}
+
+/// Mint a blob owned by `ctx`'s fiber from `bytes`, returning its JSON
+/// reference (`{"$blob": id, "len": len}`).
+///
+/// Returns `None` when `ctx`'s fiber is disposed or gone. Inside a
+/// [`BlobFrame`], the reference is pinned until the frame exits and released
+/// then unless carried in [`BlobFrame::keep_returned`].
+#[must_use]
+pub fn mint(ctx: &Context, bytes: Vec<u8>) -> Option<Value> {
+    let (id, len) = blobs().insert_bytes(bytes, ctx)?;
+    blobs().watch(ctx);
+    Some(reference_value(id, len))
+}
+
+/// Open the `$blob` reference in `value` on behalf of `ctx`'s fiber.
+///
+/// Claims a returned reference instead of duplicating it, returning the
+/// minted reference handle and shared bytes. Call [`release`] when done
+/// reading (or let the enclosing [`BlobFrame`] settle it on drop).
+#[must_use]
+pub fn open(ctx: &Context, value: &Value) -> Option<(u64, Arc<BlobData>)> {
+    let id = value.get(BLOB_KEY)?.as_u64()?;
+    let result = blobs().open_shared(id, ctx)?;
+    blobs().watch(ctx);
+    Some(result)
+}
+
+/// Release a blob reference handle previously returned by [`open`] or
+/// extracted from [`mint`]. Returns `true` if the entry existed and was
+/// removed.
+pub fn release(handle: u64) -> bool {
+    blobs().release(handle)
+}
+
+/// Sweep every blob reference whose owning fiber is no longer installed.
+pub fn sweep() {
+    blobs().sweep();
+}
+
 /// Adopt the blob `value` refers to: a returned reference moves out of the
 /// table, any other reference just yields a share of it.
 ///
@@ -588,13 +680,7 @@ impl HostBlob {
     /// The reference to put into a message.
     #[must_use]
     pub fn reference(&self) -> Value {
-        let mut reference = serde_json::Map::new();
-        reference.insert(BLOB_KEY.to_owned(), Value::from(self.id));
-        reference.insert(
-            "len".to_owned(),
-            Value::from(u64::try_from(self.len).unwrap_or(u64::MAX)),
-        );
-        Value::Object(reference)
+        reference_value(self.id, self.len)
     }
 }
 
@@ -726,5 +812,67 @@ mod tests {
             blobs().lock().unregistered.is_empty(),
             "the guard also forgot the fiber"
         );
+    }
+
+    #[test]
+    fn blob_frame_mint_open_release_and_take_interop() {
+        let _serial = serial();
+        let root = Context::new();
+        let seen: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+        let handle = root
+            .component(Publisher(Arc::clone(&seen)), json!({}))
+            .expect("install the publisher");
+        let ctx = seen.lock().unwrap().clone().expect("the body ran");
+
+        // Returned blob survives frame exit and is adopted by `take`.
+        let returned_ref = {
+            let mut frame = super::BlobFrame::enter();
+            let reference = super::mint(&ctx, b"hello ipc".to_vec()).expect("mint blob");
+            assert_eq!(crate::live_blobs(), 1);
+            frame.keep_returned(Some(&reference));
+            reference
+        };
+        assert_eq!(crate::live_blobs(), 1, "returned reference stays alive");
+        let adopted = super::take(&returned_ref).expect("adopt returned blob");
+        assert_eq!(adopted.as_slice(), b"hello ipc");
+        assert_eq!(crate::live_blobs(), 0, "take removed returned reference");
+
+        // Unreturned blob is released when the frame drops.
+        {
+            let _frame = super::BlobFrame::enter();
+            let _ephemeral = super::mint(&ctx, b"temp".to_vec()).expect("mint temp blob");
+            assert_eq!(crate::live_blobs(), 1);
+        }
+        assert_eq!(crate::live_blobs(), 0, "frame exit releases unreturned");
+
+        // HostBlob opened by external loader shares bytes and cleans up.
+        let host = HostBlob::new(&root, b"from host".to_vec()).expect("publish host blob");
+        assert_eq!(crate::live_blobs(), 1);
+        {
+            let _frame = super::BlobFrame::enter();
+            let (minted_id, data) = super::open(&ctx, &host.reference()).expect("open host blob");
+            assert_eq!(data.as_slice(), b"from host");
+            assert_eq!(crate::live_blobs(), 2);
+            assert!(super::release(minted_id));
+            assert_eq!(crate::live_blobs(), 1);
+        }
+        assert!(handle.dispose());
+        drop(host);
+        super::sweep();
+        assert_eq!(crate::live_blobs(), 0);
+    }
+
+    #[test]
+    fn mint_rejects_disposed_fiber() {
+        let _serial = serial();
+        let root = Context::new();
+        let seen: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+        let handle = root
+            .component(Publisher(Arc::clone(&seen)), json!({}))
+            .expect("install the publisher");
+        let ctx = seen.lock().unwrap().clone().expect("the body ran");
+        assert!(handle.dispose());
+        assert!(super::mint(&ctx, vec![1, 2, 3]).is_none());
+        assert_eq!(crate::live_blobs(), 0);
     }
 }

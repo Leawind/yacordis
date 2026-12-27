@@ -1,0 +1,15 @@
+[package]
+name = "yacordis-ipc"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Language-agnostic out-of-process component host and wire protocol for yacordis"
+
+[dependencies]
+getrandom = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+yacordis = { workspace = true }
+yacordis-loader = { workspace = true }

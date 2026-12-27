@@ -32,3 +32,4 @@ AGENTS-*.md
 .idea/
 .vs/
 target/
+node_modules/

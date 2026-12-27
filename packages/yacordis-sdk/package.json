@@ -1,0 +1,25 @@
+{
+  "name": "@yacordis/sdk",
+  "version": "0.1.0",
+  "description": "Node.js and TypeScript SDK for out-of-process yacordis components",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/sdk.mjs"
+    }
+  },
+  "types": "./types/index.d.ts",
+  "bin": {
+    "yacordis-node-runner": "./src/runner.mjs"
+  },
+  "files": [
+    "src",
+    "types",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

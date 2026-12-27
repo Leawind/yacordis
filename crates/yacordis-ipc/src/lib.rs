@@ -1,0 +1,27 @@
+//! Language-agnostic out-of-process component host and wire protocol for
+//! [`yacordis`].
+//!
+//! Spawns an external process speaking the length-prefixed JSON + binary IPC
+//! protocol and adapts it into an `Arc<dyn yacordis::Component>` with the same
+//! lifecycle, effect scoping, blob interop, and unload-verification contract
+//! as `yacordis_loader::ComponentLibrary`.
+
+#![deny(missing_docs)]
+
+mod component;
+mod error;
+mod host;
+mod lease;
+mod protocol;
+mod session;
+mod transport;
+
+pub use error::IpcError;
+pub use host::{IpcComponentHost, IpcOptions};
+pub use protocol::{
+    ENV_ENDPOINT, ENV_PROTOCOL, ENV_TOKEN, Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    constant_time_eq, generate_token, inject_of, parse_manifest, read_frame, write_frame,
+};
+pub use session::{LogSink, log_level};
+pub use transport::TransportKind;
+pub use yacordis_loader::{ComponentManifest, UnloadError};
