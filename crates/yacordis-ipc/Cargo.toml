@@ -13,3 +13,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 yacordis = { workspace = true }
 yacordis-loader = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "ipc_bench"
+harness = false

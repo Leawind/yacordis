@@ -20,4 +20,9 @@ ureq = { version = "2", optional = true }
 download = ["dep:ureq"]
 
 [dev-dependencies]
+criterion = { workspace = true }
 serde = { workspace = true }
+
+[[bench]]
+name = "ffi_bench"
+harness = false
