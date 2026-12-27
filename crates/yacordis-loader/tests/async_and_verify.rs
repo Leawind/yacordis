@@ -1,0 +1,259 @@
+mod common;
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use yacordis::prelude::*;
+use yacordis_loader::{Loader, UnloadError, lint_clippy};
+
+struct ThreadWaker(thread::Thread);
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = TaskContext::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+#[test]
+fn async_cdylib_full_lifecycle_events_rpc_and_clean_unload() {
+    let artifact =
+        common::unique_fixture_copy("async_and_verify", "full_lifecycle", "async-component");
+    let lib = Loader::load_file(&artifact).expect("load async cdylib");
+    let ctx = Context::new();
+
+    // Register host async RPC service.
+    ctx.provide_rpc(
+        "math",
+        Arc::new(|_caller, method, args: Value| {
+            Box::pin(async move {
+                if method == "double" {
+                    let n = args.as_i64().unwrap_or(0);
+                    Ok(json!(n * 2))
+                } else {
+                    Err(ComponentError::new("unknown method"))
+                }
+            })
+        }),
+    )
+    .expect("provide_rpc");
+
+    // Register host listeners to observe cdylib async calls.
+    let rpc_seen = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let rpc_seen_c = Arc::clone(&rpc_seen);
+    ctx.on("async-demo/rpc-reply", move |_, args| {
+        *rpc_seen_c.lock().unwrap() = Some(args.clone());
+        None
+    })
+    .unwrap();
+
+    let serial_seen = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let serial_seen_c = Arc::clone(&serial_seen);
+    ctx.on("async-demo/serial-result", move |_, args| {
+        *serial_seen_c.lock().unwrap() = Some(args.clone());
+        None
+    })
+    .unwrap();
+
+    let parallel_seen = Arc::new(AtomicBool::new(false));
+    let parallel_seen_c = Arc::clone(&parallel_seen);
+    ctx.on_async("async-demo/host-parallel", move |_, _| {
+        let flag = Arc::clone(&parallel_seen_c);
+        async move {
+            flag.store(true, Ordering::SeqCst);
+            None
+        }
+    })
+    .unwrap();
+
+    ctx.on_async("async-demo/host-hook", |_, args| async move {
+        Some(json!({ "echo": args["v"] }))
+    })
+    .unwrap();
+
+    let bg_done = Arc::new(AtomicBool::new(false));
+    let bg_done_c = Arc::clone(&bg_done);
+    ctx.on("async-demo/bg-done", move |_, _| {
+        bg_done_c.store(true, Ordering::SeqCst);
+        None
+    })
+    .unwrap();
+
+    let effect_disposed = Arc::new(AtomicBool::new(false));
+    let effect_disposed_c = Arc::clone(&effect_disposed);
+    ctx.on("async-demo/effect-disposed", move |_, _| {
+        effect_disposed_c.store(true, Ordering::SeqCst);
+        None
+    })
+    .unwrap();
+
+    block_on(async {
+        let handle = lib
+            .install_async(
+                &ctx,
+                json!({
+                    "delay_ms": 10,
+                    "rpc_service": "math",
+                    "fire_events": true,
+                    "spawn_bg": true,
+                }),
+            )
+            .await
+            .expect("install_async");
+
+        assert_eq!(handle.state(), FiberState::Active);
+        assert_eq!(*rpc_seen.lock().unwrap(), Some(json!(42)));
+        assert_eq!(*serial_seen.lock().unwrap(), Some(json!({ "echo": 1 })));
+        assert!(parallel_seen.load(Ordering::SeqCst));
+        assert!(ctx.has("async_ready"));
+
+        // Call component's async listener via host ctx.serial().
+        let pong = ctx
+            .serial("async-demo/ping", &json!({ "msg": "hello" }))
+            .await;
+        assert_eq!(pong, Some(json!({ "pong": "hello" })));
+
+        // Wait briefly for the spawned background future to emit.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !bg_done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bg_done.load(Ordering::SeqCst));
+
+        // Dispose asynchronously and verify effect disposer ran.
+        assert!(handle.dispose_async().await);
+        assert!(effect_disposed.load(Ordering::SeqCst));
+        assert!(!ctx.has("async_ready"));
+
+        // Unload cleanly.
+        lib.unload_async().await.expect("unload_async");
+        let audit = lib.audit();
+        assert_eq!(audit.live_fibers, 0);
+        assert_eq!(audit.in_flight_calls, 0);
+        assert_eq!(audit.live_futures, 0);
+    });
+}
+
+#[test]
+fn async_cdylib_cancellation_on_dispose_while_loading() {
+    let artifact =
+        common::unique_fixture_copy("async_and_verify", "cancel_loading", "async-component");
+    let lib = Loader::load_file(&artifact).expect("load async cdylib");
+    let ctx = Context::new();
+
+    block_on(async {
+        let handle = lib
+            .install(&ctx, json!({ "delay_ms": 5000 }))
+            .expect("install");
+        assert_eq!(handle.state(), FiberState::Loading);
+
+        // Dispose while still sleeping in apply_async.
+        assert!(handle.dispose_async().await);
+        assert_eq!(handle.state(), FiberState::Disposed);
+        assert!(!ctx.has("async_ready"));
+
+        lib.unload_async().await.expect("unload_async after cancel");
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn unload_refuses_when_rogue_os_thread_originates_in_cdylib_image() {
+    let artifact =
+        common::unique_fixture_copy("async_and_verify", "rogue_thread", "async-component");
+    let scratch = common::scratch_dir("async_and_verify", "rogue_signals");
+    let ready_path = scratch.join("ready");
+    let signal_path = scratch.join("stop");
+
+    let lib = Loader::load_file(&artifact).expect("load async cdylib");
+    let ctx = Context::new();
+
+    block_on(async {
+        let handle = lib
+            .install_async(
+                &ctx,
+                json!({
+                    "rogue_ready_path": ready_path.to_string_lossy(),
+                    "rogue_signal_path": signal_path.to_string_lossy(),
+                }),
+            )
+            .await
+            .expect("install_async");
+
+        // Wait until the rogue thread is definitely running.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready_path.exists(), "rogue thread did not start");
+
+        // Dispose the fiber so no fibers remain, only the rogue OS thread.
+        handle.dispose_async().await;
+
+        let err = lib
+            .unload_async()
+            .await
+            .expect_err("unload must refuse while rogue thread runs");
+        assert!(
+            matches!(err, UnloadError::RogueThreads { count } if count >= 1),
+            "expected UnloadError::RogueThreads, got: {err}"
+        );
+
+        // Signal the rogue thread to exit and wait for it to finish.
+        std::fs::write(&signal_path, b"stop").expect("write stop signal");
+        let exit_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match lib.unload_async().await {
+                Ok(()) => break,
+                Err(UnloadError::RogueThreads { .. }) if Instant::now() < exit_deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(other) => {
+                    panic!("unexpected unload error after stopping rogue thread: {other}")
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn clippy_lint_rejects_aliased_std_thread_spawn() {
+    let dir = common::scratch_dir("async_and_verify", "clippy_alias");
+    std::fs::create_dir_all(dir.join("src")).expect("src dir");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"sneaky-component\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "use std::thread::spawn as sneaky;\npub fn run() {\n    let _ = sneaky(|| 42);\n}\n",
+    )
+    .expect("write lib.rs");
+
+    let target_dir = common::shared_fixture_target_dir();
+    let err = lint_clippy(&dir, true, Some(&target_dir))
+        .expect_err("clippy disallowed_methods must reject aliased std::thread::spawn");
+    assert!(
+        err.contains("disallowed_methods") || err.contains("std::thread::spawn"),
+        "unexpected clippy output: {err}"
+    );
+}

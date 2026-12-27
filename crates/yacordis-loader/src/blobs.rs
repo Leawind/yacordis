@@ -133,7 +133,7 @@ impl Entry {
 /// installed fiber can, and a fiber that is disposed or gone cannot. A
 /// reference published on behalf of such a fiber could never be read.
 fn owner_installed(ctx: &Context) -> bool {
-    ctx.is_root() || (ctx.fiber_alive() && ctx.fiber().state() != yacordis::FiberState::Disposed)
+    ctx.is_root() || (ctx.fiber_alive() && !ctx.fiber().is_disposed())
 }
 
 #[derive(Default)]

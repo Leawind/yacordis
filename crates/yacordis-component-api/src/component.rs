@@ -142,3 +142,32 @@ where
         self(ctx, config)
     }
 }
+
+/// Asynchronous component contract for `cdylib` components using ABI v9.
+///
+/// Export with [`crate::register_async_component!`]: the body runs standard
+/// Rust `async/await` polled by the host's `WorkExecutor`, with zero runtime
+/// dependencies linked into the component binary.
+pub trait AsyncComponent: Send + Sync + 'static {
+    /// Human-readable name used in logs and error messages.
+    fn name(&self) -> Option<&str> {
+        None
+    }
+
+    /// Declared service dependencies.
+    fn inject(&self) -> Inject {
+        Inject::none()
+    }
+
+    /// Services this component declares it will provide once active.
+    fn provides(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Asynchronous component body.
+    fn apply(
+        &self,
+        ctx: Context,
+        config: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ComponentResult> + Send>>;
+}

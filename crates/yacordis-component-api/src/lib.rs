@@ -5,18 +5,22 @@
 //! version or dependency set, so the boundary deliberately does **not**
 //! pass Rust types across. Everything crosses as one of:
 //!
-//! - **JSON bytes** ([`RawBuffer`]) — configs, event payloads, service
+//! - **JSON bytes** ([`RawSlice`] for borrowed read-only inputs, [`RawBuffer`]
+//!   for owned outputs and manifests) — configs, event payloads, service
 //!   values, error messages (`serde_json::Value` on both sides);
 //! - **u64 handles** — references to host-side objects (contexts,
 //!   fibers, effects) owned by the host's handle table;
 //! - **[`Blob`] references** — host-owned byte regions that messages carry
 //!   by handle, for bulk data that must not be encoded or copied;
-//! - **[`Callback`] function pointers** — component code the host invokes
-//!   later (component bodies, listeners, disposers, effect setups).
+//! - **[`Callback`] / [`AsyncCallback`] function pointers and [`RawFuture`] /
+//!   [`RawWakerFfi`] poll bridges** — synchronous and runtime-agnostic
+//!   asynchronous component code the host invokes later (component bodies,
+//!   listeners, disposers, effect setups, and [`HostFuture`] calls).
 //!
-//! The [`Component`] trait plus [`Context`] mirror the shape of the native
-//! `yacordis::Component` API, so a component source looks the same either way;
-//! [`register_component!`] generates the exported symbols.
+//! The [`Component`] / [`AsyncComponent`] traits plus [`Context`] mirror the
+//! shape of the native `yacordis::Component` API, so a component source looks
+//! the same either way; [`register_component!`] (sync) and
+//! [`register_async_component!`] (ABI v9 async) generate the exported symbols.
 //!
 //! # Authoring a component
 //!
@@ -45,14 +49,14 @@
 //!
 //! # Memory protocol
 //!
-//! Buffers travel through the process's shared `malloc`/`free`, and the
-//! rule is symmetrical on both sides:
-//!
-//! - the *callee* of a cross-boundary call frees the **input** buffers
-//!   it was handed once it is done reading them;
-//! - the *caller* frees the **output** buffers after reading them
-//!   (through `HostVTable::free_buffer`, or the component's exported
-//!   `yacordis_component_free_buffer` — both back the same allocator).
+//! - Synchronous read-only inputs cross as borrowed [`RawSlice`] views owned
+//!   by the caller for the duration of the call; the callee never frees them.
+//! - Owned outputs cross as [`RawBuffer`]s allocated through
+//!   `HostVTable::alloc_buffer` (so host and component share one heap even
+//!   with static CRTs) and freed once by the consumer via
+//!   `HostVTable::free_buffer`.
+//! - Pre-vtable manifests are allocated by the component and freed once by the
+//!   host via `yacordis_component_free_buffer`.
 //!
 //! # Trust model
 //!
@@ -71,6 +75,7 @@
 use serde_json::Value;
 
 mod abi;
+pub mod async_abi;
 pub mod blob;
 mod buffer;
 mod callback;
@@ -79,16 +84,18 @@ mod context;
 
 pub use abi::log_level;
 pub use abi::{
-    ABI_VERSION, BLOB_KEY, CODE_PANIC, CODE_REUSED, Callback, HostVTable, RawBuffer, RawCallbacks,
-    RawSlice,
+    ABI_VERSION, AsyncCallback, BLOB_KEY, CODE_PANIC, CODE_REUSED, Callback, HostVTable,
+    POLL_PANIC, POLL_PENDING, POLL_READY_DISPOSERS, POLL_READY_ERR, POLL_READY_OK, RawAsyncStart,
+    RawBuffer, RawCallbacks, RawFuture, RawInvoke, RawSlice, RawWakerFfi,
 };
+pub use async_abi::{HostFuture, RawFutureOutput, raw_waker_from_std, std_waker_from_raw};
 pub use blob::{Blob, visit_blobs};
 pub use buffer::{
     alloc_buffer, buffer_from_slice, buffer_from_vec, buffer_into_vec, buffer_to_json,
     buffer_to_string, free_buffer,
 };
 pub use callback::Disposable;
-pub use component::{Component, ComponentError, ComponentResult, Inject};
+pub use component::{AsyncComponent, Component, ComponentError, ComponentResult, Inject};
 pub use context::{Context, EffectHandle, ListenerHandle, LogLevel, WorkOutcome, WorkToken};
 
 /// Generate the exported symbols the loader expects.
@@ -133,15 +140,59 @@ macro_rules! register_component {
     };
 }
 
+/// Generate the exported symbols for an [`AsyncComponent`] (`cdylib` using
+/// ABI v9 async poll/waker bridge).
+#[macro_export]
+macro_rules! register_async_component {
+    ($component:expr) => {
+        static __CORDIS_ASYNC_COMPONENT: std::sync::OnceLock<Box<dyn $crate::AsyncComponent>> =
+            std::sync::OnceLock::new();
+
+        fn __yacordis_async_component() -> &'static dyn $crate::AsyncComponent {
+            let boxed = __CORDIS_ASYNC_COMPONENT.get_or_init(|| Box::new($component));
+            let reference: &'static dyn $crate::AsyncComponent = &**boxed;
+            reference
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn yacordis_abi_version() -> u32 {
+            $crate::ABI_VERSION
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn yacordis_component_manifest() -> $crate::RawBuffer {
+            $crate::__manifest_async(__yacordis_async_component())
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn yacordis_component_apply() -> $crate::Callback {
+            $crate::Callback::NULL
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn yacordis_component_apply_async() -> $crate::AsyncCallback {
+            $crate::__apply_async_callback(__yacordis_async_component())
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn yacordis_component_free_buffer(buffer: $crate::RawBuffer) {
+            $crate::free_buffer(buffer);
+        }
+    };
+}
+
 /// Ergonomic imports for component authors.
 pub mod prelude {
+    pub use crate::async_abi::HostFuture;
     pub use crate::blob::Blob;
     pub use crate::callback::Disposable;
-    pub use crate::component::{Component, ComponentError, ComponentResult, Inject};
+    pub use crate::component::{
+        AsyncComponent, Component, ComponentError, ComponentResult, Inject,
+    };
     pub use crate::context::{
         Context, EffectHandle, ListenerHandle, LogLevel, WorkOutcome, WorkToken,
     };
-    pub use crate::register_component;
+    pub use crate::{register_async_component, register_component};
     pub use serde_json::{Value, json};
 }
 
@@ -154,6 +205,66 @@ pub fn __manifest(component: &dyn Component) -> RawBuffer {
         &component.inject(),
         &component.provides(),
     )
+}
+
+/// Serialize an async component's manifest for the boundary.
+#[must_use]
+pub fn __manifest_async(component: &dyn AsyncComponent) -> RawBuffer {
+    context::build_manifest_with(
+        std::ptr::null(),
+        component.name(),
+        &component.inject(),
+        &component.provides(),
+    )
+}
+
+/// Build the async apply callback for a `'static` [`AsyncComponent`].
+#[must_use]
+pub fn __apply_async_callback(component: &'static dyn AsyncComponent) -> AsyncCallback {
+    let storage: Box<&'static dyn AsyncComponent> = Box::new(component);
+    let user_data = Box::into_raw(storage).cast::<std::os::raw::c_void>();
+    AsyncCallback {
+        user_data,
+        start_fn: Some(apply_async_trampoline_static),
+        drop_fn: Some(drop_apply_async_static),
+    }
+}
+
+unsafe extern "C" fn drop_apply_async_static(user_data: *mut std::os::raw::c_void) {
+    // SAFETY: `user_data` came from `__apply_async_callback`.
+    unsafe {
+        drop(Box::from_raw(
+            user_data.cast::<&'static dyn AsyncComponent>(),
+        ));
+    }
+}
+
+unsafe extern "C" fn apply_async_trampoline_static(
+    user_data: *mut std::os::raw::c_void,
+    env: *const HostVTable,
+    ctx: u64,
+    args: RawSlice,
+) -> RawFuture {
+    // SAFETY: `user_data` is a live `&'static dyn AsyncComponent`.
+    let component = unsafe { &*user_data.cast::<&'static dyn AsyncComponent>() };
+    let bytes = unsafe { args.as_bytes() };
+    let config = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(bytes).unwrap_or(Value::Null)
+    };
+    let context = Context::from_raw(env, ctx);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        component.apply(context, config)
+    })) {
+        Ok(fut) => RawFuture::from_output_future(env, async move {
+            match fut.await {
+                Ok(()) => RawFutureOutput::Empty,
+                Err(err) => RawFutureOutput::Error(err.to_string()),
+            }
+        }),
+        Err(_) => RawFuture::ready_err(env, "async component apply panicked"),
+    }
 }
 
 /// Build the apply callback for a component instance that lives for the

@@ -8,14 +8,20 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::task::Waker;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use yacordis_component_api::{ABI_VERSION, Callback, HostVTable, RawBuffer, RawSlice, log_level};
+use yacordis_component_api::{
+    ABI_VERSION, AsyncCallback, Callback, HostVTable, RawBuffer, RawFuture, RawFutureOutput,
+    RawSlice, log_level,
+};
 
-use crate::adapter::{Invocation, SendCallback};
+use crate::adapter::{Invocation, SendAsyncCallback, SendCallback, SendFuture, current_lease};
 use crate::blobs::blobs;
 use crate::handles::{HandleTable, HostObject};
 use yacordis::{CancellationToken, Context, EffectOutcome};
@@ -71,10 +77,16 @@ fn make_json(value: &Value) -> RawBuffer {
 }
 
 unsafe extern "C" fn v_alloc_buffer(len: usize) -> *mut u8 {
+    if let Some(lease) = current_lease() {
+        lease.note_buffer_alloc();
+    }
     yacordis_component_api::alloc_buffer(len)
 }
 
 unsafe extern "C" fn v_free_buffer(buffer: RawBuffer) {
+    if let Some(lease) = current_lease() {
+        lease.note_buffer_free();
+    }
     yacordis_component_api::free_buffer(buffer);
 }
 
@@ -113,11 +125,23 @@ unsafe extern "C" fn v_effect(ctx_handle: u64, label: RawSlice, setup: Callback)
         // Dropping `setup` releases the component-side state via Drop.
         return 0;
     };
-    let result = ctx.effect(label, move |_| {
-        let outcome = match setup.invoke("effect setup", ctx_handle, &Value::Null) {
-            Invocation::Disposers(disposers) => EffectOutcome::Many(disposers),
-            Invocation::Failed(message) => return Err(message.into()),
-            Invocation::Ok(_) => EffectOutcome::None,
+    let result = ctx.effect(label, move |inner_ctx| {
+        let inner_handle = handles().insert(HostObject::Context(inner_ctx.clone()));
+        let cleanup: yacordis::Disposer = Box::new(move || {
+            let _ = handles().take_lifecycle(inner_handle);
+        });
+        let outcome = match setup.invoke("effect setup", inner_handle, &Value::Null) {
+            Invocation::Disposers(mut disposers) => {
+                // Insert first so reverse-order disposal runs cleanup AFTER
+                // component disposers finish using `inner_handle`.
+                disposers.insert(0, cleanup);
+                EffectOutcome::Many(disposers)
+            }
+            Invocation::Failed(message) => {
+                cleanup();
+                return Err(message.into());
+            }
+            Invocation::Ok(_) => EffectOutcome::One(cleanup),
         };
         Ok(outcome)
     });
@@ -336,8 +360,14 @@ unsafe extern "C" fn v_component(
         set_last_error("yacordis: no active library lease for child component");
         return 0;
     };
-    let child =
-        crate::adapter::FfiComponent::create(name.clone(), inject, provides, apply, lease.clone());
+    let child = crate::adapter::FfiComponent::create(
+        name.clone(),
+        inject,
+        provides,
+        apply,
+        None,
+        lease.clone(),
+    );
     let Some(ctx) = handles().get_context(ctx_handle) else {
         set_last_error("yacordis: context handle is not live");
         return 0;
@@ -556,6 +586,358 @@ unsafe extern "C" fn v_work_blob_open(token: u64, handle: u64, out: *mut RawBuff
     reference
 }
 
+// ---------------------------------------------------------------------
+// Shared host sleep wheel for ABI v9 `v_sleep_async`
+// ---------------------------------------------------------------------
+
+struct SleepEntry {
+    deadline: Instant,
+    id: u64,
+    state: Arc<SleepState>,
+}
+
+impl PartialEq for SleepEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.id == other.id
+    }
+}
+impl Eq for SleepEntry {}
+impl PartialOrd for SleepEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SleepEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+struct SleepState {
+    done: AtomicBool,
+    cancelled: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl SleepState {
+    fn complete(&self, cancelled: bool) {
+        if cancelled {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        self.done.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+}
+
+struct HostSleepWheel {
+    next_id: AtomicU64,
+    heap: Mutex<BinaryHeap<Reverse<SleepEntry>>>,
+    cv: Condvar,
+}
+
+fn host_sleep_wheel() -> &'static HostSleepWheel {
+    static WHEEL: OnceLock<HostSleepWheel> = OnceLock::new();
+    WHEEL.get_or_init(|| {
+        let wheel = HostSleepWheel {
+            next_id: AtomicU64::new(1),
+            heap: Mutex::new(BinaryHeap::new()),
+            cv: Condvar::new(),
+        };
+        // Spawn a single shared daemon timer thread on first use.
+        let _ = std::thread::Builder::new()
+            .name("yacordis-loader-sleep".into())
+            .spawn(|| {
+                let wheel = host_sleep_wheel();
+                loop {
+                    let now = Instant::now();
+                    let ready: Vec<Arc<SleepState>> = {
+                        let mut heap = wheel.heap.lock().unwrap();
+                        let mut expired = Vec::new();
+                        loop {
+                            match heap.peek() {
+                                Some(Reverse(top)) if top.deadline <= now => {
+                                    let Reverse(entry) = heap.pop().unwrap();
+                                    expired.push(entry.state);
+                                }
+                                Some(Reverse(top)) => {
+                                    if !expired.is_empty() {
+                                        break;
+                                    }
+                                    let wait = top.deadline.saturating_duration_since(now);
+                                    drop(wheel.cv.wait_timeout(heap, wait).unwrap());
+                                    break;
+                                }
+                                None => {
+                                    if !expired.is_empty() {
+                                        break;
+                                    }
+                                    drop(wheel.cv.wait(heap).unwrap());
+                                    break;
+                                }
+                            }
+                        }
+                        expired
+                    };
+                    for state in ready {
+                        state.complete(false);
+                    }
+                }
+            });
+        wheel
+    })
+}
+
+struct HostSleepFuture {
+    state: Arc<SleepState>,
+    _effect: Option<yacordis::EffectHandle>,
+}
+
+impl std::future::Future for HostSleepFuture {
+    type Output = RawFutureOutput;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if self.state.done.load(Ordering::Acquire) {
+            if self.state.cancelled.load(Ordering::Acquire) {
+                return std::task::Poll::Ready(RawFutureOutput::Error(
+                    "sleep cancelled: fiber disposed".into(),
+                ));
+            }
+            return std::task::Poll::Ready(RawFutureOutput::Empty);
+        }
+        *self.state.waker.lock().unwrap() = Some(cx.waker().clone());
+        if self.state.done.load(Ordering::Acquire) {
+            if self.state.cancelled.load(Ordering::Acquire) {
+                return std::task::Poll::Ready(RawFutureOutput::Error(
+                    "sleep cancelled: fiber disposed".into(),
+                ));
+            }
+            return std::task::Poll::Ready(RawFutureOutput::Empty);
+        }
+        std::task::Poll::Pending
+    }
+}
+
+unsafe extern "C" fn v_serial_async(ctx_handle: u64, name: RawSlice, args: RawSlice) -> RawFuture {
+    let name = slice_to_str(name).into_owned();
+    let args = slice_to_json(args);
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
+    };
+    RawFuture::from_output_future(&HOST_VTABLE, async move {
+        match ctx.serial(&name, &args).await {
+            Some(value) => RawFutureOutput::Json(value),
+            None => RawFutureOutput::Empty,
+        }
+    })
+}
+
+unsafe extern "C" fn v_parallel_async(
+    ctx_handle: u64,
+    name: RawSlice,
+    args: RawSlice,
+) -> RawFuture {
+    let name = slice_to_str(name).into_owned();
+    let args = slice_to_json(args);
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
+    };
+    RawFuture::from_output_future(&HOST_VTABLE, async move {
+        ctx.parallel(&name, &args).await;
+        RawFutureOutput::Empty
+    })
+}
+
+unsafe extern "C" fn v_sleep_async(ctx_handle: u64, duration_ms: u64) -> RawFuture {
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
+    };
+    let state = Arc::new(SleepState {
+        done: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+        waker: Mutex::new(None),
+    });
+    let cancel_state = Arc::clone(&state);
+    let effect = match ctx.effect("ffi:sleep", move |_| {
+        Ok(EffectOutcome::One(Box::new(move || {
+            cancel_state.complete(true);
+        })))
+    }) {
+        Ok(handle) => Some(handle),
+        Err(err) => return RawFuture::ready_err(&HOST_VTABLE, err.to_string()),
+    };
+    let wheel = host_sleep_wheel();
+    let id = wheel.next_id.fetch_add(1, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_millis(duration_ms);
+    {
+        let mut heap = wheel.heap.lock().unwrap();
+        heap.push(Reverse(SleepEntry {
+            deadline,
+            id,
+            state: Arc::clone(&state),
+        }));
+        wheel.cv.notify_one();
+    }
+    RawFuture::from_output_future(
+        &HOST_VTABLE,
+        HostSleepFuture {
+            state,
+            _effect: effect,
+        },
+    )
+}
+
+unsafe extern "C" fn v_on_async(ctx_handle: u64, name: RawSlice, listener: AsyncCallback) -> u64 {
+    clear_last_error();
+    let name = slice_to_str(name);
+    let listener = Arc::new(SendAsyncCallback::capture(listener));
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        set_last_error("yacordis: context handle is not live");
+        return 0;
+    };
+    let result = ctx.on_async(name.as_ref(), move |_, args| {
+        let listener = Arc::clone(&listener);
+        async move {
+            match listener.start("async listener", ctx_handle, &args) {
+                Ok(fut) => match fut.await {
+                    Invocation::Ok(value) => value,
+                    Invocation::Disposers(_) => None,
+                    Invocation::Failed(message) => {
+                        component_log(
+                            "cordis/component",
+                            log_level::ERROR,
+                            &format!("async listener failed: {message}"),
+                        );
+                        None
+                    }
+                },
+                Err(message) => {
+                    component_log(
+                        "cordis/component",
+                        log_level::ERROR,
+                        &format!("async listener start failed: {message}"),
+                    );
+                    None
+                }
+            }
+        }
+    });
+    match result {
+        Ok(handle) => handles().insert(HostObject::Effect(handle)),
+        Err(err) => {
+            set_last_error(err.to_string());
+            0
+        }
+    }
+}
+
+unsafe extern "C" fn v_spawn_future(ctx_handle: u64, label: RawSlice, future: RawFuture) -> u64 {
+    clear_last_error();
+    let label = slice_to_str(label).into_owned();
+    let wrapped = SendFuture::new(future, current_lease());
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        set_last_error("yacordis: context handle is not live");
+        return 0;
+    };
+    let result = ctx.spawn(label, async move {
+        match wrapped.await {
+            Invocation::Ok(_) => {}
+            Invocation::Disposers(disposers) => {
+                for disposer in disposers {
+                    disposer();
+                }
+            }
+            Invocation::Failed(message) => {
+                component_log(
+                    "cordis/component",
+                    log_level::ERROR,
+                    &format!("spawned async task failed: {message}"),
+                );
+            }
+        }
+    });
+    match result {
+        Ok(handle) => handles().insert(HostObject::Work(handle)),
+        Err(err) => {
+            set_last_error(err.to_string());
+            0
+        }
+    }
+}
+
+unsafe extern "C" fn v_effect_async(
+    ctx_handle: u64,
+    label: RawSlice,
+    setup: AsyncCallback,
+) -> RawFuture {
+    let label = slice_to_str(label).into_owned();
+    let setup = SendAsyncCallback::capture(setup);
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
+    };
+    RawFuture::from_output_future(&HOST_VTABLE, async move {
+        let result = ctx
+            .effect_async(label, move |inner_ctx| async move {
+                let inner_handle = handles().insert(HostObject::Context(inner_ctx.clone()));
+                let cleanup: yacordis::Disposer = Box::new(move || {
+                    let _ = handles().take_lifecycle(inner_handle);
+                });
+                let fut = match setup.start("effect_async setup", inner_handle, &Value::Null) {
+                    Ok(fut) => fut,
+                    Err(message) => {
+                        cleanup();
+                        return Err(message.into());
+                    }
+                };
+                match fut.await {
+                    Invocation::Disposers(mut disposers) => {
+                        disposers.insert(0, cleanup);
+                        Ok(EffectOutcome::Many(disposers))
+                    }
+                    Invocation::Failed(message) => {
+                        cleanup();
+                        Err(message.into())
+                    }
+                    Invocation::Ok(_) => Ok(EffectOutcome::One(cleanup)),
+                }
+            })
+            .await;
+        match result {
+            Ok(handle) => {
+                let id = handles().insert(HostObject::Effect(handle));
+                RawFutureOutput::Json(Value::from(id))
+            }
+            Err(err) => RawFutureOutput::Error(err.to_string()),
+        }
+    })
+}
+
+unsafe extern "C" fn v_call_rpc_async(
+    ctx_handle: u64,
+    service: RawSlice,
+    method: RawSlice,
+    args: RawSlice,
+) -> RawFuture {
+    let service = slice_to_str(service).into_owned();
+    let method = slice_to_str(method).into_owned();
+    let args = slice_to_json(args);
+    let Some(ctx) = handles().get_context(ctx_handle) else {
+        return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
+    };
+    RawFuture::from_output_future(&HOST_VTABLE, async move {
+        match ctx.call_rpc(&service, &method, args).await {
+            Ok(value) => RawFutureOutput::Json(value),
+            Err(err) => RawFutureOutput::Error(err.to_string()),
+        }
+    })
+}
+
 /// The vtable pointer passed to every component callback.
 pub(crate) static HOST_VTABLE: HostVTable = HostVTable {
     abi_version: ABI_VERSION,
@@ -584,6 +966,13 @@ pub(crate) static HOST_VTABLE: HostVTable = HostVTable {
     blob_open: v_blob_open,
     blob_release: v_blob_release,
     work_blob_open: v_work_blob_open,
+    serial_async: v_serial_async,
+    parallel_async: v_parallel_async,
+    sleep_async: v_sleep_async,
+    on_async: v_on_async,
+    spawn_future: v_spawn_future,
+    effect_async: v_effect_async,
+    call_rpc_async: v_call_rpc_async,
 };
 
 #[cfg(test)]

@@ -44,12 +44,16 @@
 //!
 //! # Unloading
 //!
-//! Components unload for real. [`ComponentLibrary::unload`] unmaps the
-//! binary once the host has proven a quiet state — every fiber disposed,
-//! no component code in flight — and on Windows that releases the file
-//! lock. When the proof fails, the unload is refused with the violation
-//! named (an [`UnloadError`]) and the library stays mapped: a contract
-//! violation degrades at worst to a memory leak, never to a crash.
+//! Components unload for real. [`ComponentLibrary::unload`] (and its
+//! non-blocking async counterpart [`ComponentLibrary::unload_async`], paired
+//! with [`ComponentLibrary::install_async`] and [`ComponentLibrary::audit`])
+//! unmaps the binary once the host has proven a quiet state — every fiber
+//! disposed, no component code or async future in flight, and no rogue OS
+//! threads originating in the mapped image — and on Windows that releases the
+//! file lock. When the proof fails, the unload is refused with the violation
+//! named (an [`UnloadError`], including [`UnloadError::RogueThreads`]) and
+//! the library stays mapped: a contract violation degrades at worst to a
+//! memory leak, never to a crash.
 //!
 //! A host that rebuilds an artifact before unloading it loads a
 //! materialized copy ([`Loader::load_materialized`]) instead of mapping the
@@ -74,7 +78,7 @@
 //!   forever, unload either refuses or — if the thread never calls back
 //!   into the framework, where the host could see it — cannot prove
 //!   anything and unmapping becomes undefined behavior. Framework work
-//!   (`ctx.run_blocking`, `ctx.spawn_future`) is drained by dispose, so it
+//!   (`ctx.run_blocking`, `ctx.spawn`) is drained by dispose, so it
 //!   never blocks an unload.
 //! - **I2 (resource ownership)** — acquire everything through the
 //!   `Context` (services, effects, listeners, child components, blobs) and
@@ -88,13 +92,15 @@
 //!   behavior. A reloaded component is a fresh instance, which is what
 //!   makes unload → rebuild → reload in place produce correct semantics.
 //!
-//! Prebuilt distribution cannot re-run the source lints (`Loader::build`
-//! with `lint: true` enforces them at build time), so unloading a binary
-//! you did not build from linted sources is trusting its publisher — the
-//! runtime refusal above is the auditable remainder. Blob handles are
-//! process-level capabilities like every other handle, and their ids are
-//! global and sequential: a component that guesses another's id can read
-//! or release another fiber's blob, so that isolation rests on trust too.
+//! Prebuilt distribution cannot re-run the build-time source checks
+//! (`Loader::build` with `lint: true`, [`lint_source`], [`lint_clippy`], and
+//! [`check_source`] enforce both bundled `ast-grep` rules and semantic
+//! `clippy::disallowed_methods` checks), so unloading a binary you did not
+//! build from linted sources relies on trust plus the runtime unload proof
+//! (including [`UnloadError::RogueThreads`] and [`LibraryAudit`]). Blob
+//! handles are process-level capabilities like every other handle, and their
+//! ids are global and sequential: a component that guesses another's id can
+//! read or release another fiber's blob, so that isolation rests on trust too.
 
 #![deny(missing_docs)]
 
@@ -106,6 +112,7 @@ mod handles;
 mod lease;
 mod loader;
 mod registry;
+mod verify;
 mod vtable;
 
 pub use digest::{sha256 as sha256_digest, sha256_hex};
@@ -117,6 +124,7 @@ pub use loader::{
 pub use registry::{
     Constraint, Entry, RegistryError, RegistryIndex, Repository, Sha256Verifier, Verifier, Version,
 };
+pub use verify::{LibraryAudit, check_source, lint_clippy};
 
 /// Re-export of the ABI crate so hosts and components can agree on types.
 pub use yacordis_component_api as abi;

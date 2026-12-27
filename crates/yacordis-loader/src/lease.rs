@@ -23,13 +23,14 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use libloading::Library;
 use yacordis::{Component, FiberHandle, FiberState};
 
 use crate::adapter::FfiComponent;
+use crate::verify::{ImageRange, LibraryAudit};
 
 /// Why an unload was refused.
 #[derive(Debug)]
@@ -54,6 +55,14 @@ pub enum UnloadError {
     ComponentsAlive {
         /// e.g. `["demo-greeter"]`.
         components: Vec<String>,
+    },
+    /// One or more live OS threads still have their start address inside the
+    /// library's mapped executable image (an I1 violation such as raw
+    /// `std::thread::spawn` or a private Tokio runtime). Unmapping would cause
+    /// immediate UB, so the library degrades to keep-mapped.
+    RogueThreads {
+        /// Number of detected rogue threads executing code from this library.
+        count: usize,
     },
     /// The OS refused to unmap the library. The gate stays closed
     /// (fail-closed: every later entry into the library is refused) and
@@ -97,6 +106,12 @@ impl std::fmt::Display for UnloadError {
                 }
                 write!(f, "); dispose their fibers first")
             }
+            UnloadError::RogueThreads { count } => {
+                write!(
+                    f,
+                    "cannot unload: {count} rogue OS thread(s) still originate in this library's image (I1 violation); keeping mapped"
+                )
+            }
             UnloadError::System(error) => {
                 write!(
                     f,
@@ -130,6 +145,12 @@ pub(crate) struct LibraryLease {
     fibers: Mutex<Vec<(FiberHandle, String)>>,
     /// The artifact path, for diagnostics.
     path: PathBuf,
+    /// Mapped executable image range for runtime rogue-thread detection.
+    image_range: Option<ImageRange>,
+    /// Live component-owned async futures (`SendFuture`).
+    active_futures: AtomicUsize,
+    /// Net host-allocated boundary buffers attributed to this library.
+    allocated_buffers: AtomicUsize,
     /// Whether closing the lease also deletes the mapped file (an
     /// ephemeral materialized copy).
     remove_on_close: AtomicBool,
@@ -142,7 +163,11 @@ unsafe impl Send for LibraryLease {}
 unsafe impl Sync for LibraryLease {}
 
 impl LibraryLease {
-    pub(crate) fn new(library: Library, path: PathBuf) -> Arc<Self> {
+    pub(crate) fn new(
+        library: Library,
+        path: PathBuf,
+        image_range: Option<ImageRange>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             gate: Mutex::new(GateState {
                 closed: false,
@@ -152,8 +177,55 @@ impl LibraryLease {
             adapters: Mutex::new(Vec::new()),
             fibers: Mutex::new(Vec::new()),
             path,
+            image_range,
+            active_futures: AtomicUsize::new(0),
+            allocated_buffers: AtomicUsize::new(0),
             remove_on_close: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn inc_future(&self) {
+        self.active_futures.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn dec_future(&self) {
+        self.active_futures.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn note_buffer_alloc(&self) {
+        self.allocated_buffers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_buffer_free(&self) {
+        let mut current = self.allocated_buffers.load(Ordering::Relaxed);
+        while current > 0 {
+            match self.allocated_buffers.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    pub(crate) fn audit(&self) -> LibraryAudit {
+        let in_flight_calls: usize = self.gate.lock().unwrap().in_flight.values().sum();
+        let live_fibers = {
+            let mut fibers = self.fibers.lock().unwrap();
+            fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
+            fibers.len()
+        };
+        LibraryAudit {
+            live_fibers,
+            in_flight_calls,
+            live_futures: self.active_futures.load(Ordering::Acquire),
+            live_handles: crate::handles::HandleTable::global().len(),
+            live_blobs: crate::blobs::blobs().len(),
+            allocated_buffers: self.allocated_buffers.load(Ordering::Relaxed),
+        }
     }
 
     /// Delete the mapped file when the lease closes.
@@ -280,6 +352,18 @@ impl LibraryLease {
         if !gate.in_flight.is_empty() {
             return Err(in_flight_error(&gate.in_flight));
         }
+        let live_futures = self.active_futures.load(Ordering::Acquire);
+        if live_futures > 0 {
+            return Err(UnloadError::InFlight {
+                calls: vec![format!("async future × {live_futures}")],
+            });
+        }
+        if let Some(range) = self.image_range {
+            let rogue = crate::verify::count_rogue_threads(range);
+            if rogue > 0 {
+                return Err(UnloadError::RogueThreads { count: rogue });
+            }
+        }
         if let Some(fibers) = live_fibers(&self.fibers) {
             return Err(UnloadError::FibersAlive { fibers });
         }
@@ -313,8 +397,12 @@ impl LibraryLease {
             return Ok(());
         };
         let apply = root.disarm_apply();
+        let apply_async = root.disarm_apply_async();
         drop(gate);
         crate::adapter::release_disarmed_state(apply);
+        if let Some(async_cb) = apply_async {
+            crate::adapter::release_disarmed_async_state(async_cb);
+        }
         // On failure the gate stays closed (fail-closed): the mapping
         // degrades to keep-mapped and every later entry is refused.
         let result = library

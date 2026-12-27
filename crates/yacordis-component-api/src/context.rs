@@ -1,9 +1,15 @@
 //! The component-side context: a thin, `Copy` wrapper over a host handle
 //! that forwards every operation through the host vtable.
 
+use std::future::Future;
+
 use serde_json::{Value, json};
 
-use crate::abi::{BLOB_KEY, Callback, HostVTable, RawBuffer, RawSlice, log_level};
+use crate::abi::{
+    AsyncCallback, BLOB_KEY, Callback, HostVTable, POLL_READY_ERR, POLL_READY_OK, RawBuffer,
+    RawFuture, RawSlice, log_level,
+};
+use crate::async_abi::{HostFuture, RawFutureOutput};
 use crate::buffer;
 use crate::callback::Disposable;
 use crate::component::{Component, Inject};
@@ -14,6 +20,11 @@ pub struct Context {
     pub(crate) env: *const HostVTable,
     pub(crate) handle: u64,
 }
+
+// SAFETY: `HostVTable` is a static immutable function-pointer table and host
+// context handles are thread-safe.
+unsafe impl Send for Context {}
+unsafe impl Sync for Context {}
 
 fn with_json_slice<R>(value: &Value, f: impl FnOnce(RawSlice) -> R) -> R {
     if value.is_null() {
@@ -348,6 +359,193 @@ impl Context {
         let reference = unsafe { ((*self.env).blob_open)(self.handle, handle, &mut out) };
         crate::Blob::from_raw(self.env, reference, out, true)
     }
+
+    // -----------------------------------------------------------------
+    // ABI v9 host-bridged async primitives (zero runtime inside cdylib)
+    // -----------------------------------------------------------------
+
+    /// Asynchronously dispatch an event sequentially (`serial`) through the
+    /// host runtime, returning the first non-null result.
+    #[must_use]
+    pub fn serial_async(&self, name: &str, args: &Value) -> HostFuture<Option<Value>> {
+        let raw = with_json_slice(args, |args_slice| unsafe {
+            ((*self.env).serial_async)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                args_slice,
+            )
+        });
+        HostFuture::new(self.env, raw, |env, code, out| {
+            if code == POLL_READY_OK && !out.ptr.is_null() {
+                let value = buffer::buffer_to_json(out);
+                buffer::free_buffer_with(env, out);
+                value
+            } else {
+                if !out.ptr.is_null() {
+                    buffer::free_buffer_with(env, out);
+                }
+                None
+            }
+        })
+    }
+
+    /// Asynchronously dispatch an event concurrently (`parallel`) through the
+    /// host runtime.
+    #[must_use]
+    pub fn parallel_async(&self, name: &str, args: &Value) -> HostFuture<()> {
+        let raw = with_json_slice(args, |args_slice| unsafe {
+            ((*self.env).parallel_async)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                args_slice,
+            )
+        });
+        HostFuture::new(self.env, raw, |env, _, out| {
+            if !out.ptr.is_null() {
+                buffer::free_buffer_with(env, out);
+            }
+        })
+    }
+
+    /// Fiber-scoped non-blocking sleep mediated by the host runtime.
+    ///
+    /// Resolves to `true` when the delay elapses, or `false` if the owning
+    /// fiber unloads first.
+    #[must_use]
+    pub fn sleep(&self, duration_ms: u64) -> HostFuture<bool> {
+        let raw = unsafe { ((*self.env).sleep_async)(self.handle, duration_ms) };
+        HostFuture::new(self.env, raw, |env, code, out| {
+            let elapsed = if code == POLL_READY_OK && !out.ptr.is_null() {
+                buffer::buffer_to_json(out)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+            } else {
+                code == POLL_READY_OK
+            };
+            if !out.ptr.is_null() {
+                buffer::free_buffer_with(env, out);
+            }
+            elapsed
+        })
+    }
+
+    /// Register an asynchronous event listener participating in host `serial`
+    /// and `parallel` dispatches.
+    pub fn on_async<F, Fut>(&self, name: &str, listener: F) -> Result<ListenerHandle, String>
+    where
+        F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let id = unsafe {
+            ((*self.env).on_async)(
+                self.handle,
+                RawSlice::from_bytes(name.as_bytes()),
+                AsyncCallback::listener(listener),
+            )
+        };
+        ListenerHandle::new(self.env, id)
+            .ok_or_else(|| self.last_error("yacordis: ctx.on_async failed"))
+    }
+
+    /// Spawn a component future on the host's `WorkExecutor`, scoped to this
+    /// fiber (cancelled and dropped on fiber unload).
+    pub fn spawn<Fut>(&self, label: &str, future: Fut) -> Result<u64, String>
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let raw = RawFuture::from_output_future(self.env, async move {
+            future.await;
+            RawFutureOutput::Empty
+        });
+        let id = unsafe {
+            ((*self.env).spawn_future)(self.handle, RawSlice::from_bytes(label.as_bytes()), raw)
+        };
+        if id == 0 {
+            Err(self.last_error("yacordis: ctx.spawn failed"))
+        } else {
+            Ok(id)
+        }
+    }
+
+    /// Register an asynchronous revertible effect on this fiber.
+    #[must_use]
+    pub fn effect_async<F, Fut>(
+        &self,
+        label: &str,
+        setup: F,
+    ) -> HostFuture<Result<EffectHandle, String>>
+    where
+        F: FnOnce(Context) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Vec<Disposable>, Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'static,
+    {
+        let raw = unsafe {
+            ((*self.env).effect_async)(
+                self.handle,
+                RawSlice::from_bytes(label.as_bytes()),
+                AsyncCallback::effect_setup(setup),
+            )
+        };
+        HostFuture::new(self.env, raw, |env, code, out| {
+            if code == POLL_READY_OK && !out.ptr.is_null() {
+                let id = buffer::buffer_to_json(out)
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                buffer::free_buffer_with(env, out);
+                EffectHandle::new(env, id)
+                    .ok_or_else(|| "yacordis: ctx.effect_async returned invalid handle".to_owned())
+            } else if code == POLL_READY_ERR && !out.ptr.is_null() {
+                let msg = buffer::buffer_to_string(out);
+                buffer::free_buffer_with(env, out);
+                Err(msg)
+            } else {
+                if !out.ptr.is_null() {
+                    buffer::free_buffer_with(env, out);
+                }
+                Err(format!("yacordis: ctx.effect_async failed (code {code})"))
+            }
+        })
+    }
+
+    /// Invoke a method on a host dynamic async RPC service (`Context::call_rpc`).
+    #[must_use]
+    pub fn call_rpc_async(
+        &self,
+        service: &str,
+        method: &str,
+        args: &Value,
+    ) -> HostFuture<Result<Value, String>> {
+        let raw = with_json_slice(args, |args_slice| unsafe {
+            ((*self.env).call_rpc_async)(
+                self.handle,
+                RawSlice::from_bytes(service.as_bytes()),
+                RawSlice::from_bytes(method.as_bytes()),
+                args_slice,
+            )
+        });
+        HostFuture::new(self.env, raw, |env, code, out| {
+            if code == POLL_READY_OK {
+                let val = if out.ptr.is_null() {
+                    Value::Null
+                } else {
+                    let v = buffer::buffer_to_json(out).unwrap_or(Value::Null);
+                    buffer::free_buffer_with(env, out);
+                    v
+                };
+                Ok(val)
+            } else if code == POLL_READY_ERR && !out.ptr.is_null() {
+                let msg = buffer::buffer_to_string(out);
+                buffer::free_buffer_with(env, out);
+                Err(msg)
+            } else {
+                if !out.ptr.is_null() {
+                    buffer::free_buffer_with(env, out);
+                }
+                Err(format!("yacordis: call_rpc_async failed (code {code})"))
+            }
+        })
+    }
 }
 
 /// Cancellation token for a blocking work unit: polled from the worker
@@ -503,7 +701,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Context, LogLevel};
-    use crate::abi::{ABI_VERSION, Callback, HostVTable, RawBuffer, RawSlice};
+    use crate::abi::{
+        ABI_VERSION, AsyncCallback, Callback, HostVTable, RawBuffer, RawFuture, RawSlice,
+    };
     use crate::buffer;
     use crate::component::ComponentResult;
 
@@ -660,6 +860,48 @@ mod tests {
         0
     }
 
+    unsafe extern "C" fn no_future(_ctx: u64, _a: RawSlice, _b: RawSlice) -> RawFuture {
+        RawFuture::EMPTY
+    }
+
+    unsafe extern "C" fn no_sleep(_ctx: u64, _ms: u64) -> RawFuture {
+        RawFuture::EMPTY
+    }
+
+    unsafe extern "C" fn no_on_async(_ctx: u64, _name: RawSlice, cb: AsyncCallback) -> u64 {
+        if let Some(drop_fn) = cb.drop_fn {
+            unsafe { drop_fn(cb.user_data) };
+        }
+        1
+    }
+
+    unsafe extern "C" fn no_spawn(_ctx: u64, _label: RawSlice, fut: RawFuture) -> u64 {
+        if let Some(drop_fn) = fut.drop_fn {
+            unsafe { drop_fn(fut.data) };
+        }
+        1
+    }
+
+    unsafe extern "C" fn no_effect_async(
+        _ctx: u64,
+        _label: RawSlice,
+        cb: AsyncCallback,
+    ) -> RawFuture {
+        if let Some(drop_fn) = cb.drop_fn {
+            unsafe { drop_fn(cb.user_data) };
+        }
+        RawFuture::EMPTY
+    }
+
+    unsafe extern "C" fn no_rpc(
+        _ctx: u64,
+        _service: RawSlice,
+        _method: RawSlice,
+        _args: RawSlice,
+    ) -> RawFuture {
+        RawFuture::EMPTY
+    }
+
     /// A stand-in for the host vtable that follows the buffer rule.
     static HOST: HostVTable = HostVTable {
         abi_version: ABI_VERSION,
@@ -688,6 +930,13 @@ mod tests {
         blob_open: no_open,
         blob_release: declined,
         work_blob_open: no_open,
+        serial_async: no_future,
+        parallel_async: no_future,
+        sleep_async: no_sleep,
+        on_async: no_on_async,
+        spawn_future: no_spawn,
+        effect_async: no_effect_async,
+        call_rpc_async: no_rpc,
     };
 
     #[test]

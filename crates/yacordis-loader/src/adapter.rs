@@ -2,10 +2,16 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 
 use serde_json::Value;
-use yacordis_component_api::{Callback, RawBuffer, RawCallbacks, RawSlice};
+use yacordis_component_api::{
+    AsyncCallback, Callback, POLL_PANIC, POLL_PENDING, POLL_READY_DISPOSERS, POLL_READY_ERR,
+    POLL_READY_OK, RawBuffer, RawCallbacks, RawFuture, RawSlice,
+};
 
 use crate::frames::RootFrame;
 use crate::handles::{HandleTable, HostObject};
@@ -252,6 +258,231 @@ pub(crate) fn release_disarmed_state(callback: Callback) {
     unsafe { drop_fn(callback.user_data) };
 }
 
+/// Release the component-side state of a disarmed async callback.
+pub(crate) fn release_disarmed_async_state(callback: AsyncCallback) {
+    let Some(drop_fn) = callback.drop_fn else {
+        return;
+    };
+    let _frame = RootFrame::enter();
+    // SAFETY: `user_data` is owned by the disarmed callback record and this
+    // is its single `drop_fn` call.
+    unsafe { drop_fn(callback.user_data) };
+}
+
+/// A component-owned [`RawFuture`] wrapped for polling on the host's async
+/// executor, gated by its owning [`LibraryLease`].
+pub(crate) struct SendFuture {
+    raw: RawFuture,
+    lease: Option<Arc<LibraryLease>>,
+    done: bool,
+}
+
+// SAFETY: `RawFuture::from_output_future` requires the underlying future to be
+// `Send + 'static`, and every poll/drop passes through the owning lease gate.
+unsafe impl Send for SendFuture {}
+
+impl SendFuture {
+    pub(crate) fn new(raw: RawFuture, lease: Option<Arc<LibraryLease>>) -> Self {
+        if let Some(lease) = &lease {
+            lease.inc_future();
+        }
+        Self {
+            raw,
+            lease,
+            done: false,
+        }
+    }
+}
+
+impl Future for SendFuture {
+    type Output = Invocation;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if self.done {
+            return Poll::Ready(Invocation::Ok(None));
+        }
+        let Some(poll_fn) = self.raw.poll_fn else {
+            self.done = true;
+            return Poll::Ready(Invocation::Ok(None));
+        };
+        if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
+            self.done = true;
+            return Poll::Ready(Invocation::Failed("component library is unloaded".into()));
+        }
+        let mut frame = RootFrame::enter();
+        let _current = CurrentLeaseGuard::set(self.lease.clone());
+        let mut out_json = RawBuffer::EMPTY;
+        let mut out_callbacks = RawCallbacks::EMPTY;
+        let raw_waker = yacordis_component_api::raw_waker_from_std(cx.waker());
+        let code = match &self.lease {
+            None => unsafe { poll_fn(self.raw.data, raw_waker, &mut out_json, &mut out_callbacks) },
+            Some(lease) => {
+                let Some(_gate) = lease.enter("async poll") else {
+                    // Drop the unused owned waker before returning.
+                    unsafe { (raw_waker.drop_fn)(raw_waker.data) };
+                    self.done = true;
+                    return Poll::Ready(Invocation::Failed("component library is unloaded".into()));
+                };
+                unsafe { poll_fn(self.raw.data, raw_waker, &mut out_json, &mut out_callbacks) }
+            }
+        };
+        match code {
+            POLL_PENDING => Poll::Pending,
+            POLL_READY_OK => {
+                self.done = true;
+                let value = if out_json.ptr.is_null() {
+                    None
+                } else {
+                    let v = yacordis_component_api::buffer_to_json(out_json);
+                    yacordis_component_api::free_buffer(out_json);
+                    v
+                };
+                frame.returned(value.as_ref());
+                Poll::Ready(Invocation::Ok(value))
+            }
+            POLL_READY_DISPOSERS => {
+                self.done = true;
+                let disposers = copy_callbacks(out_callbacks);
+                if !out_callbacks.ptr.is_null() {
+                    yacordis_component_api::free_buffer(callbacks_as_buffer(out_callbacks));
+                }
+                Poll::Ready(Invocation::Disposers(disposers))
+            }
+            POLL_READY_ERR => {
+                self.done = true;
+                let message = yacordis_component_api::buffer_to_string(out_json);
+                yacordis_component_api::free_buffer(out_json);
+                Poll::Ready(Invocation::Failed(message))
+            }
+            POLL_PANIC => {
+                self.done = true;
+                Poll::Ready(Invocation::Failed("component async future panicked".into()))
+            }
+            other => {
+                self.done = true;
+                Poll::Ready(Invocation::Failed(format!(
+                    "component async future returned code {other}"
+                )))
+            }
+        }
+    }
+}
+
+impl Drop for SendFuture {
+    fn drop(&mut self) {
+        let raw = std::mem::replace(&mut self.raw, RawFuture::EMPTY);
+        if let Some(drop_fn) = raw.drop_fn {
+            match &self.lease {
+                None => {
+                    let _frame = RootFrame::enter();
+                    unsafe { drop_fn(raw.data) };
+                }
+                Some(lease) => {
+                    if let Some(_gate) = lease.enter("async drop") {
+                        let _current = CurrentLeaseGuard::set(self.lease.clone());
+                        let _frame = RootFrame::enter();
+                        unsafe { drop_fn(raw.data) };
+                    }
+                }
+            }
+        }
+        if let Some(lease) = &self.lease {
+            lease.dec_future();
+        }
+    }
+}
+
+/// An [`AsyncCallback`] erased from component code, safe to store in host
+/// structures that require `Send + Sync`.
+pub(crate) struct SendAsyncCallback {
+    callback: Mutex<AsyncCallback>,
+    lease: Option<Arc<LibraryLease>>,
+}
+
+unsafe impl Send for SendAsyncCallback {}
+unsafe impl Sync for SendAsyncCallback {}
+
+impl SendAsyncCallback {
+    fn from_raw(callback: AsyncCallback, lease: Option<Arc<LibraryLease>>) -> Self {
+        Self {
+            callback: Mutex::new(callback),
+            lease,
+        }
+    }
+
+    pub(crate) fn capture(callback: AsyncCallback) -> Self {
+        Self::from_raw(callback, current_lease())
+    }
+
+    pub(crate) fn rooted(callback: AsyncCallback, lease: Arc<LibraryLease>) -> Self {
+        Self::from_raw(callback, Some(lease))
+    }
+
+    pub(crate) fn disarm(&self) -> AsyncCallback {
+        let mut slot = self.callback.lock().unwrap();
+        std::mem::replace(&mut *slot, AsyncCallback::NULL)
+    }
+
+    pub(crate) fn start(
+        &self,
+        kind: &'static str,
+        ctx_handle: u64,
+        args: &Value,
+    ) -> Result<SendFuture, String> {
+        if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
+            return Err("component library is unloaded".into());
+        }
+        let callback = *self.callback.lock().unwrap();
+        let Some(start_fn) = callback.start_fn else {
+            let message = if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
+                "component library is unloaded"
+            } else {
+                "async callback has no entry point"
+            };
+            return Err(message.into());
+        };
+        let _frame = RootFrame::enter();
+        let owned_args = if args.is_null() {
+            None
+        } else {
+            Some(serde_json::to_vec(args).unwrap_or_default())
+        };
+        let args_slice = match &owned_args {
+            Some(bytes) => RawSlice::from_bytes(bytes),
+            None => RawSlice::from_bytes(b"null"),
+        };
+        let _current = CurrentLeaseGuard::set(self.lease.clone());
+        let raw_future = match &self.lease {
+            None => unsafe { start_fn(callback.user_data, &HOST_VTABLE, ctx_handle, args_slice) },
+            Some(lease) => {
+                let Some(_gate) = lease.enter(kind) else {
+                    return Err("component library is unloaded".into());
+                };
+                unsafe { start_fn(callback.user_data, &HOST_VTABLE, ctx_handle, args_slice) }
+            }
+        };
+        Ok(SendFuture::new(raw_future, self.lease.clone()))
+    }
+}
+
+impl Drop for SendAsyncCallback {
+    fn drop(&mut self) {
+        let callback = self.disarm();
+        if callback.drop_fn.is_none() {
+            return;
+        }
+        match &self.lease {
+            None => release_disarmed_async_state(callback),
+            Some(lease) => {
+                if let Some(_gate) = lease.enter("async callback drop") {
+                    let _current = CurrentLeaseGuard::set(self.lease.clone());
+                    release_disarmed_async_state(callback);
+                }
+            }
+        }
+    }
+}
+
 /// What a component trampoline answered with.
 pub(crate) enum Invocation {
     Ok(Option<Value>),
@@ -295,6 +526,7 @@ pub struct FfiComponent {
     inject: yacordis::Inject,
     provides: Vec<String>,
     apply: SendCallback,
+    apply_async: Option<SendAsyncCallback>,
     /// Fiber id → context handle, so a stashed component-side context
     /// stays valid across reloads of the same fiber.
     ctx_handles: Mutex<HashMap<u64, u64>>,
@@ -306,12 +538,14 @@ impl FfiComponent {
         inject: yacordis::Inject,
         provides: Vec<String>,
         apply: SendCallback,
+        apply_async: Option<SendAsyncCallback>,
     ) -> Self {
         Self {
             name,
             inject,
             provides,
             apply,
+            apply_async,
             ctx_handles: Mutex::new(HashMap::new()),
         }
     }
@@ -325,11 +559,12 @@ impl FfiComponent {
         inject: yacordis::Inject,
         provides: Vec<String>,
         apply: SendCallback,
+        apply_async: Option<SendAsyncCallback>,
         lease: Arc<LibraryLease>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak| {
             lease.register_adapter(weak.clone());
-            FfiComponent::new(name, inject, provides, apply)
+            FfiComponent::new(name, inject, provides, apply, apply_async)
         })
     }
 
@@ -338,6 +573,11 @@ impl FfiComponent {
     /// as an inert component (`apply` fails with the unloaded error).
     pub(crate) fn disarm_apply(&self) -> Callback {
         self.apply.disarm()
+    }
+
+    /// Disarm the optional root async apply callback state before unmap.
+    pub(crate) fn disarm_apply_async(&self) -> Option<AsyncCallback> {
+        self.apply_async.as_ref().map(SendAsyncCallback::disarm)
     }
 
     pub(crate) fn context_handle(&self, ctx: &yacordis::Context, handles: &HandleTable) -> u64 {
@@ -388,6 +628,36 @@ impl yacordis::Component for FfiComponent {
             }
             Invocation::Failed(message) => Err(yacordis::ComponentError::new(message)),
         }
+    }
+
+    fn apply_async(
+        &self,
+        ctx: yacordis::Context,
+        config: Value,
+        _parsed: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> yacordis::MaybeAsync<'static, yacordis::ComponentResult> {
+        let Some(apply_async) = &self.apply_async else {
+            return yacordis::MaybeAsync::Ready(self.apply(&ctx, &config));
+        };
+        let ctx_handle = self.context_handle(&ctx, handles());
+        let future = match apply_async.start("apply_async", ctx_handle, &config) {
+            Ok(future) => future,
+            Err(message) => {
+                return yacordis::MaybeAsync::Ready(Err(yacordis::ComponentError::new(message)));
+            }
+        };
+        yacordis::MaybeAsync::Pending(Box::pin(async move {
+            match future.await {
+                Invocation::Ok(_) => Ok(()),
+                Invocation::Disposers(disposers) => {
+                    for disposer in disposers {
+                        disposer();
+                    }
+                    Ok(())
+                }
+                Invocation::Failed(message) => Err(yacordis::ComponentError::new(message)),
+            }
+        }))
     }
 }
 

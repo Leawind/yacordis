@@ -16,8 +16,11 @@ use std::os::raw::c_void;
 /// intercept host function (`intercept`); v7 added `alloc_buffer`,
 /// `take_last_error`, and the `ctx` argument on `log`; v8 switched
 /// synchronous read-only inputs on `HostVTable` and `RawInvoke` to
-/// borrowed [`RawSlice`] views.
-pub const ABI_VERSION: u32 = 8;
+/// borrowed [`RawSlice`] views; v9 added C-ABI async poll/waker primitives
+/// (`RawWakerFfi`, `RawFuture`, `AsyncCallback`) and host async vtable
+/// functions (`serial_async`, `parallel_async`, `sleep_async`, `on_async`,
+/// `spawn_future`, `effect_async`, `call_rpc_async`).
+pub const ABI_VERSION: u32 = 9;
 
 /// The JSON field that references a blob: `{"$blob": <handle>, "len": <bytes>}`.
 pub const BLOB_KEY: &str = "$blob";
@@ -159,6 +162,72 @@ pub type RawInvoke = unsafe extern "C" fn(
     out_callbacks: *mut RawCallbacks,
 ) -> i32;
 
+/// C-ABI waker mirroring `std::task::RawWaker` + `RawWakerVTable`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RawWakerFfi {
+    /// Opaque waker state owned by the producing side.
+    pub data: *const c_void,
+    /// Clone `data` into a new [`RawWakerFfi`].
+    pub clone_fn: unsafe extern "C" fn(*const c_void) -> RawWakerFfi,
+    /// Wake and consume `data`.
+    pub wake_fn: unsafe extern "C" fn(*const c_void),
+    /// Wake without consuming `data`.
+    pub wake_by_ref_fn: unsafe extern "C" fn(*const c_void),
+    /// Drop `data` without waking.
+    pub drop_fn: unsafe extern "C" fn(*const c_void),
+}
+
+/// Poll return code: future is still pending.
+pub const POLL_PENDING: i32 = 0;
+/// Poll return code: future resolved successfully (`out_json` optionally filled).
+pub const POLL_READY_OK: i32 = 1;
+/// Poll return code: future resolved with disposers (`out_callbacks` filled).
+pub const POLL_READY_DISPOSERS: i32 = 2;
+/// Poll return code: future resolved with a UTF-8 error message in `out_json`.
+pub const POLL_READY_ERR: i32 = 3;
+/// Poll return code: future panicked inside `poll_fn`.
+pub const POLL_PANIC: i32 = -1;
+
+/// A boxed, pinned future crossing the C ABI in either direction.
+#[repr(C)]
+pub struct RawFuture {
+    /// Opaque state owned by the producing side (`null` for an empty/inert future).
+    pub data: *mut c_void,
+    /// Poll entry point returning one of `POLL_*`.
+    pub poll_fn: Option<
+        unsafe extern "C" fn(
+            data: *mut c_void,
+            waker: RawWakerFfi,
+            out_json: *mut RawBuffer,
+            out_callbacks: *mut RawCallbacks,
+        ) -> i32,
+    >,
+    /// Drops `data`; called at most once when the consumer is done with the future.
+    pub drop_fn: Option<unsafe extern "C" fn(data: *mut c_void)>,
+}
+
+/// Entry point that constructs a [`RawFuture`] for an asynchronous component
+/// callback (`apply_async`, `on_async`, `effect_async`).
+pub type RawAsyncStart = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    env: *const HostVTable,
+    ctx: u64,
+    args: RawSlice,
+) -> RawFuture;
+
+/// Asynchronous component callback whose invocation yields a [`RawFuture`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AsyncCallback {
+    /// Erased state owned by the component side.
+    pub user_data: *mut c_void,
+    /// Constructs a [`RawFuture`] for one invocation; `None` marks an inert placeholder.
+    pub start_fn: Option<RawAsyncStart>,
+    /// Releases `user_data`; called exactly once by the host when removed.
+    pub drop_fn: Option<unsafe extern "C" fn(user_data: *mut c_void)>,
+}
+
 /// Functions the host exposes to components. A single static instance is
 /// shared by everything the host loads; its layout is frozen by
 /// [`ABI_VERSION`].
@@ -242,6 +311,30 @@ pub struct HostVTable {
     /// handle the work callback received. Fills `out` with the bytes and
     /// returns the reference the caller now holds (0 on failure).
     pub work_blob_open: unsafe extern "C" fn(token: u64, handle: u64, out: *mut RawBuffer) -> u64,
+    /// Asynchronously dispatch an event sequentially (`serial`), returning a
+    /// host-owned [`RawFuture`] that resolves with optional JSON output.
+    pub serial_async: unsafe extern "C" fn(ctx: u64, name: RawSlice, args: RawSlice) -> RawFuture,
+    /// Asynchronously dispatch an event concurrently (`parallel`), returning a
+    /// host-owned [`RawFuture`].
+    pub parallel_async: unsafe extern "C" fn(ctx: u64, name: RawSlice, args: RawSlice) -> RawFuture,
+    /// Fiber-scoped non-blocking sleep for `duration_ms` milliseconds.
+    pub sleep_async: unsafe extern "C" fn(ctx: u64, duration_ms: u64) -> RawFuture,
+    /// Register an asynchronous event listener; returns the handle id (0 on failure).
+    pub on_async: unsafe extern "C" fn(ctx: u64, name: RawSlice, listener: AsyncCallback) -> u64,
+    /// Spawn a component-owned [`RawFuture`] on the host's `WorkExecutor`,
+    /// scoped to the context's fiber; returns the work handle id (0 on failure).
+    pub spawn_future: unsafe extern "C" fn(ctx: u64, label: RawSlice, future: RawFuture) -> u64,
+    /// Register an asynchronous revertible effect; returns a host-owned
+    /// [`RawFuture`] resolving with the effect handle id encoded as a JSON u64.
+    pub effect_async:
+        unsafe extern "C" fn(ctx: u64, label: RawSlice, setup: AsyncCallback) -> RawFuture,
+    /// Invoke a method on a host dynamic async RPC service (`Context::call_rpc`).
+    pub call_rpc_async: unsafe extern "C" fn(
+        ctx: u64,
+        service: RawSlice,
+        method: RawSlice,
+        args: RawSlice,
+    ) -> RawFuture,
 }
 
 /// Log levels for [`HostVTable::log`].

@@ -9,10 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use libloading::Library;
 use serde_json::Value;
 
-use yacordis_component_api::{ABI_VERSION, Callback, RawBuffer};
+use yacordis_component_api::{ABI_VERSION, AsyncCallback, Callback, RawBuffer};
 
-use crate::adapter::{FfiComponent, SendCallback};
+use crate::adapter::{FfiComponent, SendAsyncCallback, SendCallback};
 use crate::lease::{LibraryLease, UnloadError};
+use crate::verify::{LibraryAudit, capture_image_range};
 
 /// Why a component could not be installed.
 #[derive(Debug)]
@@ -160,10 +161,12 @@ impl ComponentLibrary {
                 .get::<unsafe extern "C" fn() -> u32>(b"yacordis_abi_version\0")
                 .map_err(|e| LoadError::Symbol("yacordis_abi_version", e))?
         };
+        let version_addr = (*version) as usize;
         let found = unsafe { version() };
         if found != ABI_VERSION {
             return Err(LoadError::AbiMismatch { found });
         }
+        let image_range = capture_image_range(version_addr);
 
         // Every export call below runs while the library is still owned
         // here; a failing step drops it and unmaps the binary again.
@@ -191,15 +194,23 @@ impl ComponentLibrary {
                 .get::<extern "C" fn() -> Callback>(b"yacordis_component_apply\0")
                 .map_err(|e| LoadError::Symbol("yacordis_component_apply", e))?
         }();
+        let apply_async_raw = unsafe {
+            library
+                .get::<extern "C" fn() -> AsyncCallback>(b"yacordis_component_apply_async\0")
+                .ok()
+                .map(|sym| sym())
+        };
 
         // The lease owns the mapping from here on: every component callback
         // in the host is gated through it, and unload goes through it.
-        let lease = LibraryLease::new(library, path.to_path_buf());
+        let lease = LibraryLease::new(library, path.to_path_buf(), image_range);
+        let apply_async = apply_async_raw.map(|cb| SendAsyncCallback::rooted(cb, lease.clone()));
         let adapter = FfiComponent::create(
             parsed.name.clone(),
             inject_of(&parsed),
             parsed.provides.clone(),
             SendCallback::rooted(apply, lease.clone()),
+            apply_async,
             lease.clone(),
         );
 
@@ -242,6 +253,18 @@ impl ComponentLibrary {
             handle.clone(),
             handle.name().or_else(|| self.manifest.name.clone()),
         );
+        Ok(handle)
+    }
+
+    /// Install into a context and asynchronously wait until the fiber reaches a
+    /// settled state (`Active`, `Pending`, `Failed`, or `Disposed`).
+    pub async fn install_async(
+        &self,
+        ctx: &yacordis::Context,
+        config: impl Into<serde_json::Value>,
+    ) -> Result<yacordis::FiberHandle, yacordis::CordisError> {
+        let handle = self.install(ctx, config)?;
+        let _ = handle.settled().await;
         Ok(handle)
     }
 
@@ -333,6 +356,28 @@ impl ComponentLibrary {
         // blob reference behind, whatever the thresholds say.
         crate::blobs::blobs().sweep();
         self.lease.close(&self.adapter)
+    }
+
+    /// Async counterpart of [`ComponentLibrary::unload`]: awaits
+    /// [`yacordis::quiesce_async`] without blocking the executor thread before
+    /// closing the lease and unmapping the binary.
+    pub async fn unload_async(&self) -> Result<(), UnloadError> {
+        if self.lease.is_closed() {
+            return Ok(());
+        }
+        self.lease.check_in_flight()?;
+        if !yacordis::executing_lifecycle_op() {
+            yacordis::quiesce_async().await;
+        }
+        crate::vtable::handles().sweep_dead_contexts();
+        crate::blobs::blobs().sweep();
+        self.lease.close(&self.adapter)
+    }
+
+    /// Snapshot of runtime audit counters for this library (I1/I2 evidence).
+    #[must_use]
+    pub fn audit(&self) -> LibraryAudit {
+        self.lease.audit()
     }
 
     /// Whether the library is unloaded (or sealed after a failed unmap).
@@ -696,8 +741,10 @@ impl Loader {
         options: &BuildOptions,
     ) -> Result<PathBuf, LoadError> {
         if options.lint {
-            let dir = source_dir.as_ref().to_path_buf();
+            let dir = source_dir.as_ref();
             lint_source(dir).map_err(LoadError::Build)?;
+            crate::verify::lint_clippy(dir, options.offline, options.target_dir.as_deref())
+                .map_err(LoadError::Build)?;
         }
         let manifest_path = source_dir.as_ref().join("Cargo.toml");
         let mut command = std::process::Command::new(
