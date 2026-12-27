@@ -36,19 +36,35 @@ use syn::{ItemFn, LitStr, Token, parse_macro_input};
 /// `provides = […]`, `schema = <expr>`.
 struct ComponentArgs {
     name: Option<LitStr>,
-    required: Vec<LitStr>,
-    optional: Vec<LitStr>,
-    provides: Vec<LitStr>,
+    required: Option<Vec<LitStr>>,
+    optional: Option<Vec<LitStr>>,
+    provides: Option<Vec<LitStr>>,
     schema: Option<syn::Expr>,
+}
+
+fn set_unique<T>(
+    slot: &mut Option<T>,
+    value: T,
+    span: proc_macro2::Span,
+    key: &str,
+) -> syn::Result<()> {
+    if slot.is_some() {
+        return Err(syn::Error::new(
+            span,
+            format!("duplicate #[component] key `{key}`"),
+        ));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 impl syn::parse::Parse for ComponentArgs {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let mut args = Self {
             name: None,
-            required: Vec::new(),
-            optional: Vec::new(),
-            provides: Vec::new(),
+            required: None,
+            optional: None,
+            provides: None,
             schema: None,
         };
         while !input.is_empty() {
@@ -57,23 +73,28 @@ impl syn::parse::Parse for ComponentArgs {
             match key_str.as_str() {
                 "name" => {
                     input.parse::<Token![=]>()?;
-                    args.name = Some(input.parse()?);
+                    let value = input.parse()?;
+                    set_unique(&mut args.name, value, key.span(), "name")?;
                 }
                 "required" => {
                     input.parse::<Token![=]>()?;
-                    args.required = parse_string_list(input)?;
+                    let value = parse_string_list(input)?;
+                    set_unique(&mut args.required, value, key.span(), "required")?;
                 }
                 "optional" => {
                     input.parse::<Token![=]>()?;
-                    args.optional = parse_string_list(input)?;
+                    let value = parse_string_list(input)?;
+                    set_unique(&mut args.optional, value, key.span(), "optional")?;
                 }
                 "provides" => {
                     input.parse::<Token![=]>()?;
-                    args.provides = parse_string_list(input)?;
+                    let value = parse_string_list(input)?;
+                    set_unique(&mut args.provides, value, key.span(), "provides")?;
                 }
                 "schema" => {
                     input.parse::<Token![=]>()?;
-                    args.schema = Some(input.parse()?);
+                    let value = input.parse()?;
+                    set_unique(&mut args.schema, value, key.span(), "schema")?;
                 }
                 "inject" => {
                     // Grouped form: inject(required = […], optional = […]).
@@ -83,8 +104,14 @@ impl syn::parse::Parse for ComponentArgs {
                         let nested: syn::Ident = content.parse()?;
                         content.parse::<Token![=]>()?;
                         match nested.to_string().as_str() {
-                            "required" => args.required = parse_string_list(&content)?,
-                            "optional" => args.optional = parse_string_list(&content)?,
+                            "required" => {
+                                let value = parse_string_list(&content)?;
+                                set_unique(&mut args.required, value, nested.span(), "required")?;
+                            }
+                            "optional" => {
+                                let value = parse_string_list(&content)?;
+                                set_unique(&mut args.optional, value, nested.span(), "optional")?;
+                            }
                             other => {
                                 return Err(syn::Error::new(
                                     nested.span(),
@@ -170,9 +197,24 @@ pub fn component(args: TokenStream, item: TokenStream) -> TokenStream {
     // Evaluate the literals at expansion time: interpolating `LitStr`
     // directly yields a string-literal token, so `.value()` cannot be
     // applied to it inside the generated code.
-    let required: Vec<String> = attr_args.required.iter().map(|lit| lit.value()).collect();
-    let optional: Vec<String> = attr_args.optional.iter().map(|lit| lit.value()).collect();
-    let provides: Vec<String> = attr_args.provides.iter().map(|lit| lit.value()).collect();
+    let required: Vec<String> = attr_args
+        .required
+        .unwrap_or_default()
+        .iter()
+        .map(|lit| lit.value())
+        .collect();
+    let optional: Vec<String> = attr_args
+        .optional
+        .unwrap_or_default()
+        .iter()
+        .map(|lit| lit.value())
+        .collect();
+    let provides: Vec<String> = attr_args
+        .provides
+        .unwrap_or_default()
+        .iter()
+        .map(|lit| lit.value())
+        .collect();
 
     // With `schema = <expr>`, the declared config schema rides along on
     // the adapter: install/update validate and resolve the config before
@@ -215,4 +257,29 @@ pub fn component(args: TokenStream, item: TokenStream) -> TokenStream {
         }
     };
     expanded.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ComponentArgs;
+
+    #[test]
+    fn rejects_duplicate_or_conflicting_component_keys() {
+        for input in [
+            r#"inject(required = ["a"]), required = ["b"]"#,
+            r#"name = "a", name = "b""#,
+            r#"provides = ["a"], provides = ["b"]"#,
+            r#"schema = s1, schema = s2"#,
+            r#"inject(required = ["a"]), inject(required = ["b"])"#,
+            r#"inject(optional = ["a"]), optional = ["b"]"#,
+        ] {
+            let err = syn::parse_str::<ComponentArgs>(input)
+                .err()
+                .unwrap_or_else(|| panic!("expected duplicate-key error for `{input}`"));
+            assert!(
+                err.to_string().contains("duplicate"),
+                "unexpected error for `{input}`: {err}"
+            );
+        }
+    }
 }
