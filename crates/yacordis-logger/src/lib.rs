@@ -25,6 +25,8 @@
 //! # let _ = ctx.component(Worker, json!(null)).unwrap();
 //! ```
 
+#![deny(missing_docs)]
+
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -124,10 +126,16 @@ struct SinkEntry {
     sink: Arc<dyn LogSink>,
 }
 
+#[derive(Default)]
+struct LevelState {
+    base: Option<LogLevel>,
+    scoped: Vec<(u64, Option<LogLevel>)>,
+}
+
 /// The logging service: level threshold + ordered sinks.
 #[derive(Default)]
 pub struct LoggerService {
-    min_level: RwLock<Option<LogLevel>>,
+    levels: RwLock<LevelState>,
     sinks: RwLock<Vec<SinkEntry>>,
     sn: AtomicU64,
 }
@@ -143,16 +151,33 @@ impl LoggerService {
     ///
     /// The change is a plain mutation of the shared service and is not
     /// reverted by any fiber unload — hosts use this directly; components
-    /// use [`LoggerContextExt::set_scoped_level`], which restores the
-    /// previous threshold when the calling fiber unloads.
+    /// use [`LoggerContextExt::set_scoped_level`], which reverts the
+    /// override when the calling fiber unloads.
     pub fn set_level(&self, level: Option<LogLevel>) {
-        *self.min_level.write().unwrap() = level;
+        self.levels.write().unwrap().base = level;
     }
 
     /// The current minimum level; `None` means the default (`Info`).
     #[must_use]
     pub fn level(&self) -> Option<LogLevel> {
-        *self.min_level.read().unwrap()
+        let levels = self.levels.read().unwrap();
+        levels
+            .scoped
+            .last()
+            .map(|(_, level)| *level)
+            .unwrap_or(levels.base)
+    }
+
+    fn push_scoped_level(&self, id: u64, level: Option<LogLevel>) {
+        self.levels.write().unwrap().scoped.push((id, level));
+    }
+
+    fn remove_scoped_level(&self, id: u64) {
+        self.levels
+            .write()
+            .unwrap()
+            .scoped
+            .retain(|(entry_id, _)| *entry_id != id);
     }
 
     /// Register a sink (on an `Arc`'d service); returns a handle that
@@ -182,7 +207,7 @@ impl LoggerService {
     /// a sink that re-enters the service (`set_level`, `add_sink`) must
     /// not deadlock against the emission that is calling it.
     pub fn log(&self, level: LogLevel, scope: &str, message: &str) {
-        let min = self.min_level.read().unwrap().unwrap_or(LogLevel::Info);
+        let min = self.level().unwrap_or(LogLevel::Info);
         if level < min {
             return;
         }
@@ -220,11 +245,16 @@ impl SinkHandle {
     /// Remove the sink. No-op when the service is already gone.
     pub fn remove(&self) {
         if let Some(service) = self.service.upgrade() {
-            service
-                .sinks
-                .write()
-                .unwrap()
-                .retain(|entry| entry.id != self.id);
+            let removed = {
+                let mut sinks = service.sinks.write().unwrap();
+                sinks
+                    .iter()
+                    .position(|entry| entry.id == self.id)
+                    .map(|index| sinks.remove(index))
+            };
+            // Drop the sink outside the lock so its destructor may
+            // re-enter the service without deadlocking.
+            drop(removed);
         }
     }
 }
@@ -288,16 +318,16 @@ impl LoggerContextExt for Context {
         let service = self
             .logger()
             .ok_or_else(|| "logger service not available".to_owned())?;
-        let previous = service.level();
-        // The restore effect is registered before the change is applied,
-        // so a failing registration leaves the threshold untouched.
+        let id = service.sn.fetch_add(1, Ordering::Relaxed);
+        service.push_scoped_level(id, level);
         let restore = service.clone();
-        self.effect("logger/level", move |_| {
-            let disposer: Disposer = Box::new(move || restore.set_level(previous));
+        if let Err(error) = self.effect("logger/level", move |_| {
+            let disposer: Disposer = Box::new(move || restore.remove_scoped_level(id));
             Ok(Some(disposer))
-        })
-        .map_err(|e| e.to_string())?;
-        service.set_level(level);
+        }) {
+            service.remove_scoped_level(id);
+            return Err(error.to_string());
+        }
         Ok(())
     }
 

@@ -311,3 +311,82 @@ fn a_sink_may_reenter_the_service_without_deadlocking() {
     );
     assert_eq!(sink.calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn dropping_removed_sink_may_reenter_service_without_deadlocking() {
+    use std::time::Duration;
+
+    struct ReenterOnDrop {
+        service: Arc<LoggerService>,
+    }
+
+    impl LogSink for ReenterOnDrop {
+        fn write(&self, _: &LogRecord) {}
+    }
+
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            self.service.log(LogLevel::Info, "drop", "cleanup");
+            let _ = self.service.add_sink(MemorySink::new());
+        }
+    }
+
+    let service = LoggerService::new();
+    let handle = service.add_sink(ReenterOnDrop {
+        service: service.clone(),
+    });
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        handle.remove();
+        let _ = done_tx.send(());
+    });
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(()),
+        "dropping a removed sink must not deadlock on the sinks lock"
+    );
+}
+
+#[test]
+fn out_of_order_scoped_level_unload_preserves_remaining_override() {
+    let ctx = Context::new();
+    ctx.component(LoggerComponent, json!(null))
+        .expect("install logger");
+    let service = ctx.logger().expect("logger service");
+
+    let fiber_a = ctx
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.set_scoped_level(Some(LogLevel::Debug))
+                    .map_err(ComponentError::new)?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install fiber A");
+    let fiber_b = ctx
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.set_scoped_level(Some(LogLevel::Error))
+                    .map_err(ComponentError::new)?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install fiber B");
+    assert_eq!(service.level(), Some(LogLevel::Error));
+
+    fiber_a.dispose();
+    assert_eq!(
+        service.level(),
+        Some(LogLevel::Error),
+        "disposing A must not clobber B's active override"
+    );
+
+    fiber_b.dispose();
+    assert_eq!(
+        service.level(),
+        None,
+        "disposing the last override restores the base level"
+    );
+}
