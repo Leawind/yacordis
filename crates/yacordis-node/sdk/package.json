@@ -2,6 +2,23 @@
   "name": "@yacordis/sdk",
   "version": "0.1.0",
   "description": "Node.js and TypeScript SDK for out-of-process yacordis components",
+  "keywords": [
+    "yacordis",
+    "cordis",
+    "plugin",
+    "component",
+    "sdk",
+    "ipc"
+  ],
+  "homepage": "https://github.com/Leawind/yacordis#readme",
+  "bugs": {
+    "url": "https://github.com/Leawind/yacordis/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Leawind/yacordis.git",
+    "directory": "crates/yacordis-node/sdk"
+  },
   "license": "MIT",
   "type": "module",
   "exports": {
@@ -12,7 +29,7 @@
   },
   "types": "./dist/sdk.d.mts",
   "bin": {
-    "yacordis-node-runner": "./dist/runner.mjs"
+    "yacordis-node-runner": "dist/runner.mjs"
   },
   "files": [
     "dist",
@@ -33,5 +50,8 @@
   },
   "engines": {
     "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
