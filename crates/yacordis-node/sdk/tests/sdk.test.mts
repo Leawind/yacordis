@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
-import type { WireFrame } from '../dist/protocol.mjs'
 import {
   Context,
   type ContextFiber,
@@ -10,17 +12,18 @@ import {
   logLevel,
   normalizeComponent,
   normalizeInject,
+  type RawWireFrame,
   type RuntimeBridge,
   Service,
   type StandardSchemaV1,
   validateConfig,
-} from '../dist/sdk.mjs'
+} from '#sdk-runtime'
 
 interface RecordedCall {
   op: string
   params: Record<string, unknown>
   ctxId: number
-  binary?: Buffer
+  binary?: Uint8Array
 }
 
 class MockRuntime implements RuntimeBridge {
@@ -65,8 +68,8 @@ class MockRuntime implements RuntimeBridge {
     op: string,
     params: Record<string, unknown>,
     ctxId: number,
-    binary?: Buffer,
-  ): Promise<WireFrame> {
+    binary?: Uint8Array,
+  ): Promise<RawWireFrame> {
     this.calls.push({ op, params, ctxId, binary })
     if (op === 'blob_read') {
       const ref = params.reference as { $blob: number }
@@ -82,7 +85,7 @@ class MockRuntime implements RuntimeBridge {
     op: string,
     params: Record<string, unknown>,
     ctxId: number,
-    binary?: Buffer,
+    binary?: Uint8Array,
   ): Promise<unknown> {
     this.calls.push({ op, params, ctxId, binary })
     if (op === 'provide' || op === 'set') {
@@ -166,7 +169,8 @@ function makeTestContext(runtime: MockRuntime): Context {
     },
     setInject: async () => {},
   }
-  return new Context(runtime, 1, fiber)
+  return (Context as unknown as { _create(r: RuntimeBridge, id: number, f: ContextFiber): Context })
+    ._create(runtime, 1, fiber)
 }
 
 test('normalizeInject handles all accepted shapes and rejects invalid input', () => {
@@ -326,7 +330,15 @@ test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and bl
   const sub = backing.subarray(2, 5)
   const blobRef = await ctx.writeBlob(sub)
   assert.deepEqual(blobRef, { $blob: 7, len: 3 })
-  assert.deepEqual(runtime.calls.find((c) => c.op === 'blob_write')?.binary, Buffer.from([2, 3, 4]))
+  assert.deepEqual(
+    Buffer.from(runtime.calls.find((c) => c.op === 'blob_write')?.binary ?? []),
+    Buffer.from([2, 3, 4]),
+  )
+
+  // Also accepts Buffer, ArrayBuffer, and DataView.
+  await ctx.writeBlob(Buffer.from([9, 8]))
+  await ctx.writeBlob(new ArrayBuffer(4))
+  await ctx.writeBlob(new DataView(backing.buffer, 1, 2))
 
   const readOk = await ctx.readBlob(blobRef)
   assert.deepEqual(readOk, new Uint8Array([10, 20, 30]))
@@ -344,4 +356,15 @@ test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and bl
   const fiberHandle = await ctx.use({ apply: () => {} })
   assert.equal(await fiberHandle.state(), 'active')
   assert.equal(await fiberHandle.dispose(), true)
+})
+
+test('emitted dist/sdk.d.mts strips internal symbols and Node Buffer references', () => {
+  const selfDir = path.dirname(fileURLToPath(import.meta.url))
+  const dts = fs.readFileSync(path.join(selfDir, '../dist/sdk.d.mts'), 'utf8')
+  const codeOnly = dts.replace(/\/\*\*[\s\S]*?\*\//g, '')
+  assert.ok(!/\bBuffer\b/.test(codeOnly), 'public sdk.d.mts must not reference Node Buffer type')
+  assert.ok(!codeOnly.includes('RuntimeBridge'), 'internal RuntimeBridge must be stripped')
+  assert.ok(!codeOnly.includes('protocol.mjs'), 'public sdk.d.mts must not import protocol.mjs')
+  assert.ok(!codeOnly.includes('normalizeComponent'), 'internal normalizeComponent must be stripped')
+  assert.ok(!codeOnly.includes('_create'), 'internal Context._create must be stripped')
 })

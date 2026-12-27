@@ -1,26 +1,91 @@
 // @yacordis/sdk — Cordis-style component SDK for out-of-process yacordis plugins.
 
-import type { WireFrame } from './protocol.mjs'
+/**
+ * Augment this interface via `declare module '@yacordis/sdk'` to enable
+ * automatic type inference for `ctx.get`, `ctx.provide`, `ctx.set`,
+ * `ctx.intercept`, `ctx.has`, and `ctx.service`.
+ *
+ * @example
+ * ```ts
+ * declare module '@yacordis/sdk' {
+ *   interface Services {
+ *     database: { url: string }
+ *     calc: { add(a: number, b: number): number }
+ *   }
+ * }
+ * ```
+ */
+// oxlint-disable-next-line typescript/no-empty-object-type -- intentional declaration-merging hook
+export interface Services {}
 
+/**
+ * Augment this interface via `declare module '@yacordis/sdk'` to enable
+ * automatic type inference for `ctx.on`, `ctx.once`, `ctx.emit`, `ctx.bail`,
+ * `ctx.serial`, and `ctx.parallel`.
+ *
+ * Each property maps an event name to its handler signature `(args) => ret`.
+ *
+ * @example
+ * ```ts
+ * declare module '@yacordis/sdk' {
+ *   interface Events {
+ *     'user/login': (args: { userId: string }) => void
+ *     'math/double': (args: { n: number }) => number
+ *   }
+ * }
+ * ```
+ */
+// oxlint-disable-next-line typescript/no-empty-object-type -- intentional declaration-merging hook
+export interface Events {}
+
+/** Known service name from {@link Services}, or any dynamic string key. */
+export type ServiceName = (keyof Services & string) | (string & {})
+
+/** Known event name from {@link Events}, or any dynamic string key. */
+export type EventName = (keyof Events & string) | (string & {})
+
+/** Extract the payload type for an augmented event key. */
+export type EventArgs<K extends keyof Events> = Events[K] extends (args: infer A, ...rest: any[]) => any ? A
+  : unknown
+
+/** Extract the awaited return type for an augmented event key. */
+export type EventRet<K extends keyof Events> = Events[K] extends (...args: any[]) => infer R ? Awaited<R>
+  : unknown
+
+/**
+ * Map form of `inject`: `{ database: true, metrics: false }` where `false`
+ * marks an optional dependency and any truthy value marks a required one.
+ */
 export type InjectMap = Record<string, boolean | null | undefined | Record<string, unknown>>
 
+/** Structured form of `inject` separating required and optional service names. */
 export interface InjectSpec {
-  required?: readonly string[]
-  optional?: readonly string[]
+  /** Services that must be active before the component body runs. */
+  required?: readonly ServiceName[]
+  /** Services that are read dynamically without gating activation. */
+  optional?: readonly ServiceName[]
 }
 
-export type InjectDeclaration = readonly string[] | InjectSpec | InjectMap
+/** Accepted `inject` declaration shapes on a component or `ctx.inject()`. */
+export type InjectDeclaration = readonly ServiceName[] | InjectSpec | InjectMap
 
+/** @internal */
 export interface NormalizedInject {
   required: string[]
   optional: string[]
 }
 
+/** One validation issue reported by a {@link StandardSchemaV1} validator. */
 export interface StandardSchemaIssue {
   message: string
   path?: ReadonlyArray<PropertyKey | { key: PropertyKey }>
 }
 
+/**
+ * Standard Schema v1 interface (implemented by Zod, Valibot, ArkType, etc.).
+ * Pass any Standard Schema v1 object as a component's `Config` property for
+ * automatic runtime validation and TypeScript config inference.
+ */
 export interface StandardSchemaV1<Output = unknown> {
   readonly '~standard': {
     readonly version: 1
@@ -35,32 +100,50 @@ export interface StandardSchemaV1<Output = unknown> {
   }
 }
 
+/** Schema accepted by `Component.Config`: a Standard Schema v1 object or validator function. */
 export type ConfigSchema<T = unknown> =
   | StandardSchemaV1<T>
   | ((config: unknown) => T | Promise<T>)
 
+/** Reference to a host-owned binary blob (`{"$blob": id, "len": bytes}`). */
 export interface BlobRef {
   $blob: number
   len: number
 }
 
+/** Binary payload accepted by {@link Context.writeBlob} (includes Node `Buffer`). */
+export type BlobInput = Uint8Array | ArrayBufferView | ArrayBuffer
+
+/** Options for {@link Context.on}. */
 export interface EventOptions {
+  /** Register ahead of previously added listeners on the same event. */
   prepend?: boolean
 }
 
+/** Options for {@link Context.middleware}. */
 export interface MiddlewareOptions {
+  /** Register ahead of previously added middleware on the same chain. */
   prepend?: boolean
+  /** `'global'` attaches to the shared bus; `'fiber'` scopes to this fiber only. */
   scope?: 'global' | 'fiber'
 }
 
+/** Middleware handler participating in {@link Context.waterfall}. */
 export type MiddlewareHandler<Value = any, Ret = Value> = (
   value: Value,
   next: (nextValue?: Value) => Promise<Value>,
   caller?: Context,
 ) => Ret | Promise<Ret>
 
+/** Cleanup callback returned from `apply()`, `effect()`, or `[Service.init]()`. */
 export type Disposer = () => void | Promise<void>
 
+/**
+ * Optimistic handle returned by registration methods (`on`, `provide`, `effect`, ...).
+ *
+ * Call directly (`off()`) to dispose, or `await` it to wait until the host
+ * acknowledges the registration (resolving to the dispose function).
+ */
 export interface AsyncDisposable<T = () => Promise<boolean>> extends PromiseLike<T> {
   (): Promise<boolean>
   then: PromiseLike<T>['then']
@@ -70,6 +153,7 @@ export interface AsyncDisposable<T = () => Promise<boolean>> extends PromiseLike
   finally(onfinally?: (() => void) | null): Promise<T>
 }
 
+/** Cordis v4 8-state fiber lifecycle state. */
 export type FiberState =
   | 'pending'
   | 'validating'
@@ -80,14 +164,25 @@ export type FiberState =
   | 'failed'
   | 'disposed'
 
+/** Resolved handle for an installed child fiber. */
 export interface ResolvedFiberHandle {
+  /** Shorthand for {@link dispose}. */
   (): Promise<boolean>
+  /** Dispose the child fiber and revert all of its effects. */
   dispose(): Promise<boolean>
+  /** Push a new config value to the child fiber. */
   update(config: unknown): Promise<void>
+  /** Dynamically replace the child fiber's `inject` declarations. */
   setInject(deps: InjectDeclaration): Promise<void>
+  /** Query the child fiber's current {@link FiberState}. */
   state(): Promise<FiberState>
 }
 
+/**
+ * Optimistic handle returned by {@link Context.use}, {@link Context.component},
+ * and {@link Context.inject}. Callable to dispose, and awaitable to wait for
+ * installation to settle.
+ */
 export interface FiberHandle extends ResolvedFiberHandle, PromiseLike<ResolvedFiberHandle> {
   then: PromiseLike<ResolvedFiberHandle>['then']
   catch<TResult = never>(
@@ -96,20 +191,30 @@ export interface FiberHandle extends ResolvedFiberHandle, PromiseLike<ResolvedFi
   finally(onfinally?: (() => void) | null): Promise<ResolvedFiberHandle>
 }
 
+/** Controls for the current component execution's owning fiber (`ctx.fiber`). */
 export interface ContextFiber {
+  /** Aborted as soon as this fiber begins unloading, restarting, or disposing. */
   readonly signal: AbortSignal
+  /** Register a fiber-scoped middleware on this fiber's private event emitter. */
   middleware<Value = any, Ret = Value>(
     name: string,
     handler: MiddlewareHandler<Value, Ret>,
     options?: Omit<MiddlewareOptions, 'scope'>,
   ): AsyncDisposable
+  /**
+   * Intercept accepted config updates on this fiber. Return a value without
+   * calling `next()` to apply the update in place without restarting; call
+   * `await next(nextConfig)` to delegate to the default restart.
+   */
   onUpdate<Config = any, Ret = Config>(
     handler: MiddlewareHandler<Config, Ret>,
     options?: Omit<MiddlewareOptions, 'scope'>,
   ): AsyncDisposable
+  /** Dynamically replace this fiber's `inject` declarations at runtime. */
   setInject(deps: InjectDeclaration): Promise<void>
 }
 
+/** Declarative JSON schema subset accepted by {@link Context.provideSchema}. */
 export interface JsonSchema {
   type?: 'any' | 'boolean' | 'string' | 'number' | 'integer' | 'array' | 'object'
   enum?: unknown[]
@@ -126,73 +231,120 @@ export interface JsonSchema {
   additionalProperties?: boolean
 }
 
+/** Options for {@link Context.provideService}. */
 export interface RpcServiceOptions {
+  /** Extra JSON metadata published alongside `$rpc` on the service value. */
   metadata?: Record<string, unknown>
+  /** Explicit event name backing RPC dispatch (defaults to an auto-generated name). */
   event?: string
 }
 
+/** `this` binding inside methods registered via {@link Context.provideService}. */
 export interface RpcMethodContext {
+  /** Provider's own context. */
   readonly ctx: Context
+  /** Transient context scoped to the remote caller's fiber (if present). */
   readonly caller?: Context
+  /** Provider fiber's cancellation signal. */
   readonly signal: AbortSignal
 }
 
+/** Method map accepted by {@link Context.provideService}. */
 export type RpcMethods = Record<string, (this: RpcMethodContext, ...args: any[]) => any>
 
+/**
+ * Async RPC client proxy returned by {@link Context.service}.
+ * Keeps callable methods from `T` and lifts their return types into `Promise`.
+ */
 export type RpcProxy<T = Record<string, (...args: any[]) => Promise<any>>> = {
-  [K in keyof T]: T[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>>
-    : (...args: any[]) => Promise<any>
+  [K in keyof T as T[K] extends (...args: any[]) => any ? K : never]: T[K] extends (
+    ...args: infer A
+  ) => infer R ? (...args: A) => Promise<Awaited<R>>
+    : never
 }
 
+/** Log level accepted by {@link Context.log}. */
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | number
 
+/** Event listener signature for {@link Context.on} and {@link Context.once}. */
 export type EventListener<Args = any, Ret = any> = (
   args: Args,
   caller?: Context,
 ) => Ret | Promise<Ret>
 
+/** Setup callback passed to {@link Context.effect}. May return disposer(s). */
 export type EffectSetup = () =>
   | void
   | Disposer
   | Disposer[]
   | Promise<void | Disposer | Disposer[]>
 
+/** Shared metadata fields accepted by all component shapes. */
 export interface ComponentBase<Config = any> {
+  /** Human-readable component name used in logs and diagnostics. */
   name?: string
+  /** Required and optional service dependencies. */
   inject?: InjectDeclaration
-  provides?: readonly string[]
+  /** Service names this component declares it will provide (for cycle diagnostics). */
+  provides?: readonly ServiceName[]
+  /** Optional schema or validator function that validates/transforms raw config. */
   Config?: ConfigSchema<Config>
 }
 
+/** Object component shape (`{ name?, inject?, Config?, apply(ctx, config) }`). */
 export interface ComponentObject<Config = any> extends ComponentBase<Config> {
-  apply(ctx: Context, config: Config): any
+  apply(ctx: Context, config: Config): unknown
 }
 
+/** Object component with a `Config` schema whose output types `apply`'s `config`. */
+export interface ComponentObjectWithSchema<Config> extends ComponentBase<Config> {
+  Config: ConfigSchema<Config>
+  apply(ctx: Context, config: NoInfer<Config>): unknown
+}
+
+/** Object component without a `Config` schema. */
+export interface ComponentObjectWithoutSchema<Config = unknown> extends ComponentBase<Config> {
+  Config?: undefined
+  apply(ctx: Context, config: Config): unknown
+}
+
+/** Function component shape (`(ctx, config) => ...`). */
 export interface ComponentFunction<Config = any> extends ComponentBase<Config> {
-  (ctx: Context, config: Config): any
+  (ctx: Context, config: Config): unknown
 }
 
+/** Class component shape (`new (ctx, config) => ...`, optionally with `[Service.init]()`). */
 export interface ComponentConstructor<Config = any> extends ComponentBase<Config> {
-  new(ctx: Context, config: Config): any
+  new(ctx: Context, config: Config): unknown
 }
 
+/** Any component form accepted by {@link Context.use} / {@link Context.component}. */
 export type Component<Config = any> =
   | ComponentObject<Config>
   | ComponentFunction<Config>
   | ComponentConstructor<Config>
 
+/** @internal */
 export interface ComponentManifest {
   name?: string
   inject: NormalizedInject
   provides: string[]
 }
 
+/** @internal */
 export interface NormalizedComponent {
   manifest: ComponentManifest
   configSchema: ConfigSchema | undefined
   apply: (ctx: Context, config: unknown) => unknown
 }
 
+/** @internal */
+export interface RawWireFrame {
+  header: Record<string, unknown>
+  binary: Uint8Array
+}
+
+/** @internal */
 export interface RuntimeBridge {
   nextHandleId(): number
   nextRpcId(): number
@@ -200,8 +352,8 @@ export interface RuntimeBridge {
   currentCaller(): Context | undefined
   registerCallback(entry: unknown): number
   inheritContextSignal(newCtxId: number, parentCtxId: number): void
-  callRaw(op: string, params: Record<string, unknown>, ctxId: number, binary?: Buffer): Promise<WireFrame>
-  call(op: string, params: Record<string, unknown>, ctxId: number, binary?: Buffer): Promise<unknown>
+  callRaw(op: string, params: Record<string, unknown>, ctxId: number, binary?: Uint8Array): Promise<RawWireFrame>
+  call(op: string, params: Record<string, unknown>, ctxId: number, binary?: Uint8Array): Promise<unknown>
   callOptimistic(op: string, params: Record<string, unknown>, ctxId: number): Promise<unknown>
   disposeHandle(handleId: number): Promise<boolean>
   disposeFiber(handleId: number): Promise<boolean>
@@ -210,6 +362,7 @@ export interface RuntimeBridge {
   fiberState(handleId: number): Promise<FiberState>
 }
 
+/** Numeric log level constants matching `yacordis-component-api::log_level`. */
 export const logLevel = Object.freeze(
   {
     DEBUG: 0,
@@ -226,20 +379,51 @@ const LOG_LEVEL_NAMES: Record<string, number> = {
   error: logLevel.ERROR,
 }
 
-export function defineComponent<C extends ComponentObject>(component: C): C {
+/**
+ * Define a typed object component with automatic inference for `ctx` and
+ * `config` (inferred from `Config` when a Standard Schema v1 or validator
+ * function is provided).
+ *
+ * @example
+ * ```ts
+ * export default defineComponent({
+ *   name: 'greeter',
+ *   inject: ['database'],
+ *   Config: (raw) => ({ greeting: String((raw as { greeting?: unknown })?.greeting ?? 'hello') }),
+ *   apply(ctx, config) {
+ *     ctx.provide('greeter', { greeting: config.greeting })
+ *   },
+ * })
+ * ```
+ */
+export function defineComponent<Config>(
+  component: ComponentObjectWithSchema<Config>,
+): ComponentObject<Config>
+export function defineComponent<Config = unknown>(
+  component: ComponentObjectWithoutSchema<Config>,
+): ComponentObject<Config>
+export function defineComponent<Config = unknown>(
+  component: ComponentObject<Config>,
+): ComponentObject<Config> {
   return component
 }
 
+/** Namespace alias providing {@link defineComponent} as `Component.define(...)`. */
 export const Component: { readonly define: typeof defineComponent } = Object.freeze({
   define: defineComponent,
 })
 
 const SERVICE_INIT: unique symbol = Symbol.for('yacordis.service.init')
 
+/**
+ * Symbol namespace for class components: implement `async [Service.init]()` to
+ * run async initialization after construction and optionally return disposers.
+ */
 export const Service: { readonly init: typeof SERVICE_INIT } = Object.freeze({
   init: SERVICE_INIT,
 })
 
+/** @internal */
 export function normalizeInject(inject?: InjectDeclaration | null): NormalizedInject {
   if (inject == null) {
     return { required: [], optional: [] }
@@ -286,6 +470,7 @@ function normalizeProvides(provides: unknown): string[] {
   return provides.map((item) => String(item))
 }
 
+/** @internal */
 export function normalizeComponent(input: unknown): NormalizedComponent {
   let target: unknown = input
   if (
@@ -342,6 +527,7 @@ export function normalizeComponent(input: unknown): NormalizedComponent {
   }
 }
 
+/** @internal */
 export async function validateConfig(schema: unknown, config: unknown): Promise<unknown> {
   if (schema == null) {
     return config
@@ -448,21 +634,36 @@ interface BailResult {
   value?: unknown
 }
 
+/**
+ * Scoped mediator passed to every component body, listener, and middleware.
+ *
+ * Registration methods (`provide`, `set`, `intercept`, `on`, `once`, `emit`,
+ * `effect`, `use`, `middleware`, `log`) execute optimistically over the IPC
+ * channel and automatically flush before the enclosing callback returns; all
+ * registrations revert in reverse order when the owning fiber disposes.
+ */
 export class Context {
   #runtime: RuntimeBridge
   #ctxId: number
   #fiber: ContextFiber
 
-  constructor(runtime: RuntimeBridge, ctxId: number, fiber: ContextFiber) {
+  private constructor(runtime: RuntimeBridge, ctxId: number, fiber: ContextFiber) {
     this.#runtime = runtime
     this.#ctxId = ctxId
     this.#fiber = fiber
   }
 
+  /** @internal */
+  static _create(runtime: RuntimeBridge, ctxId: number, fiber: ContextFiber): Context {
+    return new Context(runtime, ctxId, fiber)
+  }
+
+  /** Controls and cancellation signal for this context's owning fiber. */
   get fiber(): ContextFiber {
     return this.#fiber
   }
 
+  /** Transient context of the caller fiber during a listener, middleware, or RPC call. */
   get caller(): Context | undefined {
     return this.#runtime.currentCaller()
   }
@@ -476,24 +677,42 @@ export class Context {
     return makeAsyncDisposable(promise, disposeFn ?? (() => Promise.resolve(false)))
   }
 
+  /** Provide a JSON service value on this fiber (withdrawn automatically on dispose). */
+  provide<K extends keyof Services & string>(name: K, value: Services[K]): AsyncDisposable
+  provide(name: string & {}, value: unknown): AsyncDisposable
   provide(name: string, value: unknown): AsyncDisposable {
     return this.#optimistic('provide', { name: String(name), value: value ?? null })
   }
 
+  /** Replace the value of a service already provided by this fiber. */
+  set<K extends keyof Services & string>(name: K, value: Services[K]): AsyncDisposable
+  set(name: string & {}, value: unknown): AsyncDisposable
   set(name: string, value: unknown): AsyncDisposable {
     return this.#optimistic('set', { name: String(name), value: value ?? null })
   }
 
+  /**
+   * Register a view-layer intercept patch for a JSON service (deep-merged
+   * along the fiber chain without triggering dependent reloads).
+   */
+  intercept<K extends keyof Services & string>(name: K, patch: Partial<Services[K]>): AsyncDisposable
+  intercept(name: string & {}, patch: unknown): AsyncDisposable
   intercept(name: string, patch: unknown): AsyncDisposable {
     return this.#optimistic('intercept', { name: String(name), value: patch ?? null })
   }
 
-  provideSchema(name: string, schema: JsonSchema): AsyncDisposable {
+  /** Register a declarative JSON schema gate for a service name (reverted on dispose). */
+  provideSchema(name: ServiceName, schema: JsonSchema): AsyncDisposable {
     return this.#optimistic('provide_schema', { name: String(name), schema })
   }
 
+  /**
+   * Expose an object of async/sync methods as an RPC service backed by `serial`
+   * events. Callers invoke methods through {@link service}, and `this.caller`
+   * inside each method carries the caller's scoped {@link Context}.
+   */
   provideService(
-    name: string,
+    name: ServiceName,
     methods: RpcMethods,
     options: RpcServiceOptions = {},
   ): AsyncDisposable {
@@ -532,6 +751,12 @@ export class Context {
     return makeAsyncDisposable(ready, () => off())
   }
 
+  /**
+   * Create a typed async RPC client proxy for a service published via
+   * {@link provideService}. Dispatches calls asynchronously over `serial`.
+   */
+  service<K extends keyof Services & string>(name: K): RpcProxy<Services[K]>
+  service<T = Record<string, (...args: any[]) => Promise<any>>>(name: string & {}): RpcProxy<T>
   service<T = Record<string, (...args: any[]) => Promise<any>>>(name: string): RpcProxy<T> {
     const serviceName = String(name)
     return new Proxy(Object.create(null) as RpcProxy<T>, {
@@ -563,15 +788,34 @@ export class Context {
     })
   }
 
+  /** Read a JSON service visible from this context, or `undefined` if absent. */
+  get<K extends keyof Services & string>(name: K): Promise<Services[K] | undefined>
+  get<T = unknown>(name: string & {}): Promise<T | undefined>
   async get<T = unknown>(name: string): Promise<T | undefined> {
     const result = await this.#runtime.call('get', { name: String(name) }, this.#ctxId) as GetResult | undefined
     return result && result.found ? (result.value as T) : undefined
   }
 
-  async has(name: string): Promise<boolean> {
+  /** Check whether a service is currently resolvable from this context. */
+  async has(name: ServiceName): Promise<boolean> {
     return Boolean(await this.#runtime.call('has', { name: String(name) }, this.#ctxId))
   }
 
+  /**
+   * Subscribe to an event. Listeners participate in both sync (`emit`/`bail`)
+   * and async (`serial`/`parallel`) dispatches and are removed automatically
+   * when the owning fiber disposes.
+   */
+  on<K extends keyof Events & string>(
+    name: K,
+    listener: EventListener<EventArgs<K>, EventRet<K> | void>,
+    options?: EventOptions,
+  ): AsyncDisposable
+  on<Args = any, Ret = any>(
+    name: string & {},
+    listener: EventListener<Args, Ret>,
+    options?: EventOptions,
+  ): AsyncDisposable
   on<Args = any, Ret = any>(
     name: string,
     listener: EventListener<Args, Ret>,
@@ -595,6 +839,15 @@ export class Context {
     return makeAsyncDisposable(promise, () => this.#runtime.disposeHandle(handleId))
   }
 
+  /** Register a one-shot event listener that unsubscribes before its first call. */
+  once<K extends keyof Events & string>(
+    name: K,
+    listener: EventListener<EventArgs<K>, EventRet<K> | void>,
+  ): AsyncDisposable
+  once<Args = any, Ret = any>(
+    name: string & {},
+    listener: EventListener<Args, Ret>,
+  ): AsyncDisposable
   once<Args = any, Ret = any>(
     name: string,
     listener: EventListener<Args, Ret>,
@@ -616,10 +869,19 @@ export class Context {
     return makeAsyncDisposable(promise, () => this.#runtime.disposeHandle(handleId))
   }
 
+  /** Dispatch an event to all listeners in registration order, ignoring return values. */
+  emit<K extends keyof Events & string>(name: K, args: EventArgs<K>): AsyncDisposable
+  emit(name: string & {}, args?: unknown): AsyncDisposable
   emit(name: string, args: unknown = null): AsyncDisposable {
     return this.#optimistic('emit', { name: String(name), args: args ?? null })
   }
 
+  /**
+   * Dispatch an event and return the first non-nullish listener result,
+   * short-circuiting the remaining listeners.
+   */
+  bail<K extends keyof Events & string>(name: K, args: EventArgs<K>): Promise<EventRet<K> | undefined>
+  bail<T = unknown>(name: string & {}, args?: unknown): Promise<T | undefined>
   async bail<T = unknown>(name: string, args: unknown = null): Promise<T | undefined> {
     const result = await this.#runtime.call(
       'bail',
@@ -629,6 +891,12 @@ export class Context {
     return result && result.bailed ? (result.value as T) : undefined
   }
 
+  /**
+   * Asynchronously dispatch an event sequentially to all listeners (sync and
+   * async), short-circuiting on the first non-nullish result (Cordis v4 `serial`).
+   */
+  serial<K extends keyof Events & string>(name: K, args: EventArgs<K>): Promise<EventRet<K> | undefined>
+  serial<T = unknown>(name: string & {}, args?: unknown): Promise<T | undefined>
   async serial<T = unknown>(name: string, args: unknown = null): Promise<T | undefined> {
     const result = await this.#runtime.call(
       'serial',
@@ -638,6 +906,12 @@ export class Context {
     return result && result.bailed ? (result.value as T) : undefined
   }
 
+  /**
+   * Asynchronously dispatch an event concurrently to all listeners (sync and
+   * async) and wait until every listener has settled (Cordis v4 `parallel`).
+   */
+  parallel<K extends keyof Events & string>(name: K, args: EventArgs<K>): Promise<void>
+  parallel(name: string & {}, args?: unknown): Promise<void>
   async parallel(name: string, args: unknown = null): Promise<void> {
     await this.#runtime.call(
       'parallel',
@@ -646,7 +920,8 @@ export class Context {
     )
   }
 
-  async callRpc<T = unknown>(service: string, method: string, args: unknown = null): Promise<T> {
+  /** Invoke a method on a host-provided dynamic async RPC service (`Context::provide_rpc`). */
+  async callRpc<T = unknown>(service: ServiceName, method: string, args: unknown = null): Promise<T> {
     return await this.#runtime.call(
       'call_rpc',
       { service: String(service), method: String(method), args: args ?? null },
@@ -654,6 +929,7 @@ export class Context {
     ) as T
   }
 
+  /** Register a middleware participating in {@link waterfall}. */
   middleware<Value = any, Ret = Value>(
     name: string,
     handler: MiddlewareHandler<Value, Ret>,
@@ -678,6 +954,7 @@ export class Context {
     return makeAsyncDisposable(promise, () => this.#runtime.disposeHandle(handleId))
   }
 
+  /** Run the middleware chain for `name`, returning the transformed value. */
   async waterfall<Value = any>(name: string, init: Value | null = null): Promise<Value> {
     return await this.#runtime.call(
       'waterfall',
@@ -686,6 +963,10 @@ export class Context {
     ) as Value
   }
 
+  /**
+   * Register a revertible effect. Nested registrations inside `setup` are
+   * collected into this effect and reverted in reverse order when disposed.
+   */
   effect(setup: EffectSetup): AsyncDisposable
   effect(label: string, setup: EffectSetup): AsyncDisposable
   effect(labelOrSetup: string | EffectSetup, maybeSetup?: EffectSetup): AsyncDisposable {
@@ -712,6 +993,7 @@ export class Context {
     return makeAsyncDisposable(promise, () => this.#runtime.disposeHandle(handleId))
   }
 
+  /** Install a child component scoped to this context's fiber. */
   use<Config = any>(component: Component<Config>, config: Config | null = null): FiberHandle {
     const normalized = normalizeComponent(component)
     const callbackId = this.#runtime.registerCallback({
@@ -737,10 +1019,12 @@ export class Context {
     })
   }
 
+  /** Alias for {@link use}. */
   component<Config = any>(component: Component<Config>, config: Config | null = null): FiberHandle {
     return this.use(component, config)
   }
 
+  /** Install an inline reactive child component gated by `deps`. */
   inject(deps: InjectDeclaration, callback: (ctx: Context) => unknown): FiberHandle {
     if (typeof callback !== 'function') {
       throw new TypeError('inject callback must be a function')
@@ -751,7 +1035,8 @@ export class Context {
     })
   }
 
-  isolate(name: string): Context {
+  /** Create a derived context whose service `name` lives in a fresh isolation group. */
+  isolate(name: ServiceName): Context {
     const newCtxId = this.#runtime.nextContextId()
     this.#runtime.inheritContextSignal(newCtxId, this.#ctxId)
     this.#runtime.callOptimistic(
@@ -765,6 +1050,7 @@ export class Context {
     return new Context(this.#runtime, newCtxId, this.#fiber)
   }
 
+  /** Emit a structured log line to the host logger. */
   log(level: LogLevel, message: string, target = 'yacordis/node'): AsyncDisposable {
     const numeric = typeof level === 'number'
       ? level
@@ -776,20 +1062,25 @@ export class Context {
     })
   }
 
-  async writeBlob(bytes: Uint8Array | ArrayBuffer | Buffer): Promise<BlobRef> {
-    let buf: Buffer
-    if (Buffer.isBuffer(bytes)) {
-      buf = bytes
-    } else if (bytes instanceof Uint8Array) {
-      buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  /**
+   * Publish binary data into host-owned blob memory without JSON encoding,
+   * returning a {@link BlobRef} that can be embedded in events or RPC payloads.
+   */
+  async writeBlob(bytes: BlobInput): Promise<BlobRef> {
+    let view: Uint8Array
+    if (bytes instanceof Uint8Array) {
+      view = bytes
+    } else if (ArrayBuffer.isView(bytes)) {
+      view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     } else if (bytes instanceof ArrayBuffer) {
-      buf = Buffer.from(bytes)
+      view = new Uint8Array(bytes)
     } else {
-      throw new TypeError('writeBlob expects a Uint8Array, Buffer, or ArrayBuffer')
+      throw new TypeError('writeBlob expects a Uint8Array, ArrayBufferView, or ArrayBuffer')
     }
-    return await this.#runtime.call('blob_write', {}, this.#ctxId, buf) as BlobRef
+    return await this.#runtime.call('blob_write', {}, this.#ctxId, view) as BlobRef
   }
 
+  /** Read the bytes of a host-owned {@link BlobRef}, or `undefined` if not found. */
   async readBlob(reference: BlobRef): Promise<Uint8Array | undefined> {
     const { header, binary } = await this.#runtime.callRaw(
       'blob_read',
@@ -803,6 +1094,7 @@ export class Context {
     return new Uint8Array(binary.buffer, binary.byteOffset, binary.byteLength)
   }
 
+  /** Explicitly release a blob reference handle earlier than fiber disposal. */
   async releaseBlob(handle: number): Promise<boolean> {
     return Boolean(await this.#runtime.call('blob_release', { handle: Number(handle) }, this.#ctxId))
   }

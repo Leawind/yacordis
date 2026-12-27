@@ -3,7 +3,8 @@
   "compilerOptions": {
     "rootDir": "tests",
     "outDir": "dist-tests",
-    "declaration": false
+    "declaration": false,
+    "stripInternal": false
   },
-  "include": ["tests/**/*.mts"]
+  "include": ["tests/**/*.test.mts", "tests/sdk-runtime.d.mts"]
 }

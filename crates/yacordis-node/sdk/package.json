@@ -20,27 +20,35 @@
     "directory": "crates/yacordis-node/sdk"
   },
   "license": "MIT",
+  "sideEffects": false,
   "type": "module",
+  "imports": {
+    "#sdk-runtime": "./dist/sdk.mjs"
+  },
   "exports": {
     ".": {
       "types": "./dist/sdk.d.mts",
       "import": "./dist/sdk.mjs"
     }
   },
+  "main": "./dist/sdk.mjs",
   "types": "./dist/sdk.d.mts",
   "bin": {
     "yacordis-node-runner": "dist/runner.mjs"
   },
   "files": [
-    "dist",
+    "dist/sdk.mjs",
+    "dist/sdk.d.mts",
+    "dist/protocol.mjs",
+    "dist/runner.mjs",
     "README.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.consumer.json --noEmit",
     "lint": "oxlint --deny-warnings src tests",
-    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-tests/*.test.mjs",
-    "check": "npm run build && tsc -p tsconfig.test.json && npm run lint && node --test dist-tests/*.test.mjs",
+    "test": "npm run build && tsc -p tsconfig.test.json && tsc -p tsconfig.consumer.json --noEmit && node --test dist-tests/*.test.mjs",
+    "check": "npm run build && tsc -p tsconfig.test.json && tsc -p tsconfig.consumer.json --noEmit && npm run lint && node --test dist-tests/*.test.mjs",
     "prepack": "npm run build"
   },
   "devDependencies": {

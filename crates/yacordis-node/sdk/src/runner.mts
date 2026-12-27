@@ -205,14 +205,14 @@ class GuestRuntime {
         handler: MiddlewareHandler<Value, Ret>,
         options: Omit<MiddlewareOptions, 'scope'> = {},
       ) => {
-        const ctx = new Context(this, ctxId, fiber)
+        const ctx = Context._create(this, ctxId, fiber)
         return ctx.middleware(name, handler, { ...options, scope: 'fiber' })
       },
       onUpdate: <Config = unknown, Ret = Config>(
         handler: MiddlewareHandler<Config, Ret>,
         options: Omit<MiddlewareOptions, 'scope'> = {},
       ) => {
-        const ctx = new Context(this, ctxId, fiber)
+        const ctx = Context._create(this, ctxId, fiber)
         return ctx.middleware('update', handler, { ...options, scope: 'fiber' })
       },
       setInject: (deps: InjectDeclaration) => {
@@ -222,14 +222,14 @@ class GuestRuntime {
     if (!isTransient) {
       this.#ownCtxIds.add(ctxId)
     }
-    return new Context(this, ctxId, fiber)
+    return Context._create(this, ctxId, fiber)
   }
 
   callRaw(
     op: string,
     params: Record<string, unknown>,
     ctxId: number,
-    binary?: Buffer,
+    binary?: Uint8Array,
   ): Promise<WireFrame> {
     if (this.#shuttingDown) {
       return Promise.reject(new Error('component host is shutting down'))
@@ -258,7 +258,7 @@ class GuestRuntime {
     op: string,
     params: Record<string, unknown>,
     ctxId: number,
-    binary?: Buffer,
+    binary?: Uint8Array,
   ): Promise<unknown> {
     const { header } = await this.callRaw(op, params, ctxId, binary)
     return header ? header.value : undefined
