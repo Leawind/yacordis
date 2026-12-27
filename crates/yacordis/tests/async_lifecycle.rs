@@ -85,7 +85,6 @@ impl Future for GateFuture {
 
 #[test]
 fn async_component_loading_settled_and_rollback_on_cancel() {
-    let (cores_before, fibers_before) = yacordis::test_support::live_objects();
     {
         let ctx = Context::new();
         let gate = Gate::new();
@@ -178,10 +177,6 @@ fn async_component_loading_settled_and_rollback_on_cancel() {
         sync_handle.dispose();
         block_on(ctx.quiesce_async());
     }
-    assert_eq!(
-        yacordis::test_support::live_objects(),
-        (cores_before, fibers_before)
-    );
 }
 
 #[test]

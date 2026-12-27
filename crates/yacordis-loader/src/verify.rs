@@ -32,12 +32,14 @@ pub struct LibraryAudit {
 }
 
 /// Mapped executable address range `[base, end)` of a loaded dynamic library.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ImageRange {
     pub(crate) base: usize,
     pub(crate) end: usize,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl ImageRange {
     pub(crate) fn contains(self, addr: usize) -> bool {
         addr >= self.base && addr < self.end

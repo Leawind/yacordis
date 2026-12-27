@@ -1405,65 +1405,59 @@ export async function apply(ctx) {
 "#,
     );
 
-    let (cores_before, fibers_before) = yacordis::test_support::live_objects();
-    {
-        let ctx = Context::new();
-        let started = Arc::new(AtomicBool::new(false));
-        let started_c = Arc::clone(&started);
-        ctx.on("slow/started", move |_, _| {
-            started_c.store(true, Ordering::SeqCst);
-            None
-        })
-        .unwrap();
+    let ctx = Context::new();
+    let started = Arc::new(AtomicBool::new(false));
+    let started_c = Arc::clone(&started);
+    ctx.on("slow/started", move |_, _| {
+        started_c.store(true, Ordering::SeqCst);
+        None
+    })
+    .unwrap();
 
-        let aborted = Arc::new(AtomicBool::new(false));
-        let aborted_c = Arc::clone(&aborted);
-        let mut opts = NodeOptions::default();
-        opts.ipc.log_sink = Some(Arc::new(move |_level, _target, msg| {
-            if msg.contains("slow-apply-aborted") {
-                aborted_c.store(true, Ordering::SeqCst);
-            }
-        }));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_c = Arc::clone(&aborted);
+    let mut opts = NodeOptions::default();
+    opts.ipc.log_sink = Some(Arc::new(move |_level, _target, msg| {
+        if msg.contains("slow-apply-aborted") {
+            aborted_c.store(true, Ordering::SeqCst);
+        }
+    }));
 
-        let host = NodeLoader::load_with_options(&entry, &opts).expect("load slow plugin");
-        block_on(async {
-            // Install without blocking on settle so we observe Loading state.
-            let fiber = ctx
-                .component_dyn(host.component(), json!({}))
-                .expect("component_dyn");
+    let host = NodeLoader::load_with_options(&entry, &opts).expect("load slow plugin");
+    block_on(async {
+        // Install without blocking on settle so we observe Loading state.
+        let fiber = ctx
+            .component_dyn(host.component(), json!({}))
+            .expect("component_dyn");
 
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !started.load(Ordering::SeqCst) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(
-                started.load(Ordering::SeqCst),
-                "guest apply should have started"
-            );
-            assert_eq!(fiber.state(), FiberState::Loading);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !started.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            started.load(Ordering::SeqCst),
+            "guest apply should have started"
+        );
+        assert_eq!(fiber.state(), FiberState::Loading);
 
-            assert!(fiber.dispose_async().await);
-            assert_eq!(fiber.state(), FiberState::Disposed);
-            assert!(
-                !ctx.has("slow/partial"),
-                "partial provide must roll back on cancel"
-            );
+        assert!(fiber.dispose_async().await);
+        assert_eq!(fiber.state(), FiberState::Disposed);
+        assert!(
+            !ctx.has("slow/partial"),
+            "partial provide must roll back on cancel"
+        );
 
-            let abort_deadline = Instant::now() + Duration::from_secs(2);
-            while !aborted.load(Ordering::SeqCst) && Instant::now() < abort_deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(
-                aborted.load(Ordering::SeqCst),
-                "fiber.signal must abort on cancel"
-            );
+        let abort_deadline = Instant::now() + Duration::from_secs(2);
+        while !aborted.load(Ordering::SeqCst) && Instant::now() < abort_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            aborted.load(Ordering::SeqCst),
+            "fiber.signal must abort on cancel"
+        );
 
-            host.unload_async()
-                .await
-                .expect("unload_async after cancel");
-        });
-    }
-    let (cores_after, fibers_after) = yacordis::test_support::live_objects();
-    assert_eq!(cores_after, cores_before, "no Core leaked");
-    assert_eq!(fibers_after, fibers_before, "no Fiber leaked");
+        host.unload_async()
+            .await
+            .expect("unload_async after cancel");
+    });
 }

@@ -1240,6 +1240,9 @@ mod tests {
             )
             .expect("run_blocking_typed");
             threads.insert(rx.recv_timeout(Duration::from_secs(2)).expect("tid"));
+            // Give the worker thread a brief window to return to the idle pool
+            // before submitting the next job on slower runners.
+            thread::sleep(Duration::from_millis(5));
         }
         assert!(
             threads.len() <= 2,
