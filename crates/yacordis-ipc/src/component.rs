@@ -1,12 +1,15 @@
 //! Adapter presenting an out-of-process IPC component as `Arc<dyn Component>`.
 
+use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use yacordis::{Component, ComponentError, ComponentResult, Context, EffectOutcome, Inject};
+use yacordis::{
+    Component, ComponentError, ComponentResult, Context, EffectOutcome, Inject, MaybeAsync,
+};
 
 use crate::lease::SessionLease;
-use crate::session::{GuestCallback, Invocation, IpcSession};
+use crate::session::{AsyncInvocation, GuestCallback, Invocation, IpcSession};
 
 /// Reserved callback id for the guest module's root `apply` entry point.
 pub(crate) const ROOT_CALLBACK_ID: u64 = 0;
@@ -155,5 +158,96 @@ impl Component for IpcComponent {
                 Err(ComponentError::new(message))
             }
         }
+    }
+
+    fn apply_async(
+        &self,
+        ctx: Context,
+        config: Value,
+        _parsed: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> MaybeAsync<'static, ComponentResult> {
+        let _keep_child = self.child_callback.as_ref().map(GuestCallback::id);
+        let Some(session) = self.session() else {
+            return MaybeAsync::Ready(Err(ComponentError::new("component host is unloaded")));
+        };
+        if session.lease.is_closed() {
+            return MaybeAsync::Ready(Err(ComponentError::new("component host is unloaded")));
+        }
+
+        let (ctx_id, exec_ctx_ids) = session.register_execution_context(ctx.clone());
+
+        // START bookend: runs LAST in reverse teardown order, after guest
+        // disposers have finished reading the context.
+        let cleanup_session = Arc::clone(&session);
+        let cleanup_ids = Arc::clone(&exec_ctx_ids);
+        if let Err(err) = ctx.effect("yacordis-ipc/context-cleanup", move |_| {
+            let disposer = move || cleanup_session.remove_execution_contexts(&cleanup_ids);
+            Ok(EffectOutcome::One(Box::new(disposer)))
+        }) {
+            session.remove_execution_contexts(&exec_ctx_ids);
+            return MaybeAsync::Ready(Err(ComponentError::new(err.to_string())));
+        }
+
+        let apply_callback_id = self.apply_callback_id;
+        MaybeAsync::Pending(Box::pin(async move {
+            struct CancelOnDrop {
+                session: Arc<IpcSession>,
+                ctx_id: u64,
+                armed: bool,
+            }
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.session.send_cancel_context(self.ctx_id);
+                    }
+                }
+            }
+
+            let mut cancel_guard = CancelOnDrop {
+                session: Arc::clone(&session),
+                ctx_id,
+                armed: true,
+            };
+
+            let outcome = session
+                .invoke_async("apply", apply_callback_id, ctx_id, None, config, None)
+                .await;
+            cancel_guard.armed = false;
+
+            match outcome {
+                AsyncInvocation::Ok { .. } => {
+                    let cancel_session = Arc::clone(&session);
+                    let _ = ctx.effect("yacordis-ipc/fiber-cancel", move |_| {
+                        let disposer = move || cancel_session.send_cancel_context(ctx_id);
+                        Ok(EffectOutcome::One(Box::new(disposer)))
+                    });
+                    Ok(())
+                }
+                AsyncInvocation::Disposers(disposers) => {
+                    if !disposers.is_empty()
+                        && ctx
+                            .effect("yacordis-ipc/apply-disposers", move |_| {
+                                Ok(EffectOutcome::AsyncMany(disposers))
+                            })
+                            .is_err()
+                    {
+                        session.send_cancel_context(ctx_id);
+                        return Err(ComponentError::new(
+                            "failed to register component apply cleanup disposers",
+                        ));
+                    }
+                    let cancel_session = Arc::clone(&session);
+                    let _ = ctx.effect("yacordis-ipc/fiber-cancel", move |_| {
+                        let disposer = move || cancel_session.send_cancel_context(ctx_id);
+                        Ok(EffectOutcome::One(Box::new(disposer)))
+                    });
+                    Ok(())
+                }
+                AsyncInvocation::Failed(message) => {
+                    session.send_cancel_context(ctx_id);
+                    Err(ComponentError::new(message))
+                }
+            }
+        }))
     }
 }

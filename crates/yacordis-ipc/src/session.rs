@@ -1,19 +1,22 @@
 //! Full-duplex IPC session, non-blocking reader demux, call-stack tunneling,
 //! and host-operation dispatch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::pin::Pin;
 use std::process::{Child, ChildStderr, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use yacordis::{
-    ComponentError, Context, CordisError, Disposer, EffectHandle, EffectOutcome, FiberHandle,
-    FiberState, Inject,
+    AsyncDisposer, AsyncNext, BoxFuture, ComponentError, Context, CordisError, Disposer,
+    EffectHandle, EffectOutcome, FiberHandle, FiberState, Inject,
 };
 use yacordis_loader::blobs::{self, BlobFrame};
 
@@ -80,14 +83,158 @@ pub(crate) enum Invocation {
     Failed(String),
 }
 
+pub(crate) enum AsyncInvocation {
+    Ok { bailed: bool, value: Option<Value> },
+    Disposers(Vec<AsyncDisposer>),
+    Failed(String),
+}
+
+struct AsyncFrameState {
+    queue: VecDeque<FrameEvent>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+struct AsyncFrameChannel {
+    state: Mutex<AsyncFrameState>,
+}
+
+impl AsyncFrameChannel {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(AsyncFrameState {
+                queue: VecDeque::new(),
+                waker: None,
+                closed: false,
+            }),
+        })
+    }
+
+    fn send(&self, event: FrameEvent) -> bool {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return false;
+            }
+            state.queue.push_back(event);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+
+    fn close(&self) {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn recv(&self) -> AsyncFrameRecv<'_> {
+        AsyncFrameRecv { ch: self }
+    }
+}
+
+struct AsyncFrameRecv<'a> {
+    ch: &'a AsyncFrameChannel,
+}
+
+impl Future for AsyncFrameRecv<'_> {
+    type Output = Option<FrameEvent>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let mut state = self.ch.state.lock().unwrap();
+        if let Some(ev) = state.queue.pop_front() {
+            return Poll::Ready(Some(ev));
+        }
+        if state.closed {
+            return Poll::Ready(None);
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+#[derive(Clone)]
+enum FrameSink {
+    Sync(Sender<FrameEvent>),
+    Async(Arc<AsyncFrameChannel>),
+}
+
+impl FrameSink {
+    fn send(&self, event: FrameEvent) -> bool {
+        match self {
+            FrameSink::Sync(tx) => tx.send(event).is_ok(),
+            FrameSink::Async(ch) => ch.send(event),
+        }
+    }
+}
+
 struct ActiveFrameGuard {
-    active_frames: Arc<Mutex<HashMap<u64, Sender<FrameEvent>>>>,
+    active_frames: Arc<Mutex<HashMap<u64, FrameSink>>>,
     frame_id: u64,
 }
 
 impl Drop for ActiveFrameGuard {
     fn drop(&mut self) {
         self.active_frames.lock().unwrap().remove(&self.frame_id);
+    }
+}
+
+struct AsyncFrameGuard {
+    session: Arc<IpcSession>,
+    frame_id: u64,
+    channel: Arc<AsyncFrameChannel>,
+    finished: bool,
+}
+
+impl AsyncFrameGuard {
+    fn disarm(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for AsyncFrameGuard {
+    fn drop(&mut self) {
+        self.session
+            .active_frames
+            .lock()
+            .unwrap()
+            .remove(&self.frame_id);
+        self.channel.close();
+        if !self.finished {
+            self.session.send_cancel_frame(self.frame_id);
+        }
+    }
+}
+
+struct SyncThreadWaker(std::thread::Thread);
+
+impl Wake for SyncThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on_sync<F: Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let waker = Waker::from(Arc::new(SyncThreadWaker(std::thread::current())));
+    let mut cx = TaskContext::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => std::thread::park(),
+        }
     }
 }
 
@@ -142,7 +289,7 @@ pub(crate) struct IpcSession {
     /// Host mints odd ctx_ids (1, 3, 5, ...); guest mints even ctx_ids (2, 4, 6, ...).
     next_ctx_id: AtomicU64,
     dead: AtomicBool,
-    active_frames: Arc<Mutex<HashMap<u64, Sender<FrameEvent>>>>,
+    active_frames: Arc<Mutex<HashMap<u64, FrameSink>>>,
     contexts: Mutex<HashMap<u64, ContextEntry>>,
     handles: Mutex<HashMap<u64, LifecycleHandle>>,
     log_sink: Option<LogSink>,
@@ -356,6 +503,17 @@ impl IpcSession {
         let _ = self.send_frame(&msg, &[]);
     }
 
+    pub(crate) fn send_cancel_frame(&self, frame_id: u64) {
+        if self.dead.load(Ordering::Acquire) {
+            return;
+        }
+        let msg = json!({
+            "type": "cancel",
+            "frame_id": frame_id,
+        });
+        let _ = self.send_frame(&msg, &[]);
+    }
+
     pub(crate) fn send_drop_callback(&self, callback_id: u64) {
         if self.dead.load(Ordering::Acquire) || self.lease.is_closed() {
             return;
@@ -389,7 +547,10 @@ impl IpcSession {
 
         let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<FrameEvent>();
-        self.active_frames.lock().unwrap().insert(frame_id, tx);
+        self.active_frames
+            .lock()
+            .unwrap()
+            .insert(frame_id, FrameSink::Sync(tx));
         let _guard = ActiveFrameGuard {
             active_frames: Arc::clone(&self.active_frames),
             frame_id,
@@ -461,6 +622,230 @@ impl IpcSession {
         }
     }
 
+    /// Non-blocking async counterpart of [`IpcSession::invoke`].
+    ///
+    /// Multiplexes host calls and invoke results cooperatively over
+    /// [`AsyncFrameChannel`] without blocking any executor thread. Dropping the
+    /// returned future before completion sends `{ "type": "cancel", "frame_id" }`
+    /// to the guest.
+    pub(crate) fn invoke_async(
+        self: &Arc<Self>,
+        kind: &'static str,
+        callback_id: u64,
+        ctx_id: u64,
+        caller_ctx_id: Option<u64>,
+        args: Value,
+        ctx_override: Option<(u64, Context)>,
+    ) -> BoxFuture<'static, AsyncInvocation> {
+        let session = Arc::clone(self);
+        Box::pin(async move {
+            let Some(_gate) = session.lease.enter_owned(kind) else {
+                return AsyncInvocation::Failed("component host is unloaded".to_owned());
+            };
+            if session.dead.load(Ordering::Acquire) {
+                return AsyncInvocation::Failed("component process disconnected".to_owned());
+            }
+
+            let frame_id = session.next_frame_id.fetch_add(1, Ordering::Relaxed);
+            let ch = AsyncFrameChannel::new();
+            session
+                .active_frames
+                .lock()
+                .unwrap()
+                .insert(frame_id, FrameSink::Async(Arc::clone(&ch)));
+            let mut guard = AsyncFrameGuard {
+                session: Arc::clone(&session),
+                frame_id,
+                channel: Arc::clone(&ch),
+                finished: false,
+            };
+
+            let mut request = json!({
+                "type": "invoke",
+                "frame_id": frame_id,
+                "kind": kind,
+                "callback_id": callback_id,
+                "ctx_id": ctx_id,
+                "args": args,
+            });
+            if let Some(cid) = caller_ctx_id {
+                request["caller_ctx_id"] = Value::from(cid);
+            }
+            if let Err(err) = session.send_frame(&request, &[]) {
+                guard.disarm();
+                return AsyncInvocation::Failed(format!("failed to send invoke frame: {err}"));
+            }
+
+            loop {
+                match ch.recv().await {
+                    Some(FrameEvent::HostCall(call)) => {
+                        session
+                            .handle_host_call_async(call, ctx_override.clone())
+                            .await;
+                    }
+                    Some(FrameEvent::InvokeResult(result)) => {
+                        guard.disarm();
+                        if !result.ok {
+                            let message = result
+                                .error
+                                .unwrap_or_else(|| format!("guest {kind} callback failed"));
+                            return AsyncInvocation::Failed(message);
+                        }
+                        if !result.disposers.is_empty() {
+                            let disposers = result
+                                .disposers
+                                .into_iter()
+                                .map(|disposer_id| {
+                                    let cb = Arc::new(GuestCallback::new(
+                                        Arc::clone(&session),
+                                        disposer_id,
+                                    ));
+                                    let disp_session = Arc::clone(&session);
+                                    Box::new(move || {
+                                        let cb = Arc::clone(&cb);
+                                        let disp_session = Arc::clone(&disp_session);
+                                        Box::pin(async move {
+                                            let _ = disp_session
+                                                .invoke_async(
+                                                    "disposer",
+                                                    cb.id(),
+                                                    ctx_id,
+                                                    None,
+                                                    Value::Null,
+                                                    None,
+                                                )
+                                                .await;
+                                        })
+                                            as BoxFuture<'static, ()>
+                                    }) as AsyncDisposer
+                                })
+                                .collect();
+                            return AsyncInvocation::Disposers(disposers);
+                        }
+                        return AsyncInvocation::Ok {
+                            bailed: result.bailed,
+                            value: result.value,
+                        };
+                    }
+                    Some(FrameEvent::Disconnected(reason)) => {
+                        guard.disarm();
+                        return AsyncInvocation::Failed(reason);
+                    }
+                    None => {
+                        guard.disarm();
+                        return AsyncInvocation::Failed("IPC frame channel closed".to_owned());
+                    }
+                }
+            }
+        })
+    }
+
+    /// Non-blocking async counterpart of [`IpcSession::invoke_middleware`].
+    pub(crate) fn invoke_middleware_async(
+        self: &Arc<Self>,
+        callback_id: u64,
+        ctx_id: u64,
+        caller_ctx_id: u64,
+        value: Value,
+        next: AsyncNext<Value>,
+    ) -> BoxFuture<'static, Result<Value, CordisError>> {
+        let session = Arc::clone(self);
+        Box::pin(async move {
+            let Some(_gate) = session.lease.enter_owned("middleware") else {
+                return Err(CordisError::ComponentError(ComponentError::new(
+                    "component host is unloaded",
+                )));
+            };
+            if session.dead.load(Ordering::Acquire) {
+                return Err(CordisError::ComponentError(ComponentError::new(
+                    "component process disconnected",
+                )));
+            }
+
+            let frame_id = session.next_frame_id.fetch_add(1, Ordering::Relaxed);
+            let ch = AsyncFrameChannel::new();
+            session
+                .active_frames
+                .lock()
+                .unwrap()
+                .insert(frame_id, FrameSink::Async(Arc::clone(&ch)));
+            let mut guard = AsyncFrameGuard {
+                session: Arc::clone(&session),
+                frame_id,
+                channel: Arc::clone(&ch),
+                finished: false,
+            };
+
+            let request = json!({
+                "type": "invoke",
+                "frame_id": frame_id,
+                "kind": "middleware",
+                "callback_id": callback_id,
+                "ctx_id": ctx_id,
+                "caller_ctx_id": caller_ctx_id,
+                "args": value,
+            });
+            if let Err(err) = session.send_frame(&request, &[]) {
+                guard.disarm();
+                return Err(CordisError::ComponentError(ComponentError::new(format!(
+                    "failed to send middleware invoke frame: {err}"
+                ))));
+            }
+
+            let mut next_slot = Some(next);
+            loop {
+                match ch.recv().await {
+                    Some(FrameEvent::HostCall(call)) if call.op == "middleware_next" => {
+                        let req_id = call.req_id;
+                        let next_val = call.params.get("value").cloned().unwrap_or(Value::Null);
+                        match next_slot.take() {
+                            Some(next_fn) => match next_fn.call(next_val).await {
+                                Ok(out) => session.send_reply(req_id, true, Some(out), None, &[]),
+                                Err(err) => session.send_reply(
+                                    req_id,
+                                    false,
+                                    None,
+                                    Some(err.to_string()),
+                                    &[],
+                                ),
+                            },
+                            None => session.send_reply(
+                                req_id,
+                                false,
+                                None,
+                                Some("middleware next() may only be called once".to_owned()),
+                                &[],
+                            ),
+                        }
+                    }
+                    Some(FrameEvent::HostCall(call)) => {
+                        session.handle_host_call_async(call, None).await;
+                    }
+                    Some(FrameEvent::InvokeResult(result)) => {
+                        guard.disarm();
+                        if result.ok {
+                            return Ok(result.value.unwrap_or(Value::Null));
+                        }
+                        let message = result
+                            .error
+                            .unwrap_or_else(|| "guest middleware callback failed".to_owned());
+                        return Err(CordisError::ComponentError(ComponentError::new(message)));
+                    }
+                    Some(FrameEvent::Disconnected(reason)) => {
+                        guard.disarm();
+                        return Err(CordisError::ComponentError(ComponentError::new(reason)));
+                    }
+                    None => {
+                        guard.disarm();
+                        return Err(CordisError::ComponentError(ComponentError::new(
+                            "IPC frame channel closed",
+                        )));
+                    }
+                }
+            }
+        })
+    }
+
     /// Invoke a guest middleware callback while keeping the borrowed `next`
     /// continuation on the calling Rust stack frame.
     pub(crate) fn invoke_middleware<N>(
@@ -487,7 +872,10 @@ impl IpcSession {
 
         let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<FrameEvent>();
-        self.active_frames.lock().unwrap().insert(frame_id, tx);
+        self.active_frames
+            .lock()
+            .unwrap()
+            .insert(frame_id, FrameSink::Sync(tx));
         let _guard = ActiveFrameGuard {
             active_frames: Arc::clone(&self.active_frames),
             frame_id,
@@ -558,13 +946,263 @@ impl IpcSession {
 
     fn handle_host_call(self: &Arc<Self>, call: HostCall) {
         let req_id = call.req_id;
-        match self.execute_host_call(call) {
+        match self.execute_host_call_with_ctx(call, None) {
             Ok((value, binary)) => self.send_reply(req_id, true, Some(value), None, &binary),
             Err(error) => self.send_reply(req_id, false, None, Some(error), &[]),
         }
     }
 
-    fn execute_host_call(self: &Arc<Self>, call: HostCall) -> Result<(Value, Vec<u8>), String> {
+    fn handle_host_call_async(
+        self: &Arc<Self>,
+        call: HostCall,
+        ctx_override: Option<(u64, Context)>,
+    ) -> BoxFuture<'static, ()> {
+        let session = Arc::clone(self);
+        Box::pin(async move {
+            let req_id = call.req_id;
+            match session.execute_host_call_async(call, ctx_override).await {
+                Ok((value, binary)) => session.send_reply(req_id, true, Some(value), None, &binary),
+                Err(error) => session.send_reply(req_id, false, None, Some(error), &[]),
+            }
+        })
+    }
+
+    async fn execute_host_call_async(
+        self: &Arc<Self>,
+        call: HostCall,
+        ctx_override: Option<(u64, Context)>,
+    ) -> Result<(Value, Vec<u8>), String> {
+        let op = call.op.as_str();
+
+        match op {
+            "dispose_handle" => {
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| "dispose_handle requires numeric `handle_id`".to_owned())?;
+                let removed = self.handles.lock().unwrap().remove(&handle_id);
+                let disposed = match removed {
+                    Some(LifecycleHandle::Effect(effect)) => {
+                        effect.dispose_async().await;
+                        true
+                    }
+                    Some(LifecycleHandle::Fiber(fiber)) => fiber.dispose_async().await,
+                    None => false,
+                };
+                return Ok((Value::Bool(disposed), Vec::new()));
+            }
+            "fiber_dispose" => {
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| "fiber_dispose requires numeric `handle_id`".to_owned())?;
+                let removed = self.handles.lock().unwrap().remove(&handle_id);
+                let disposed = match removed {
+                    Some(LifecycleHandle::Fiber(fiber)) => fiber.dispose_async().await,
+                    Some(LifecycleHandle::Effect(effect)) => {
+                        effect.dispose_async().await;
+                        true
+                    }
+                    None => false,
+                };
+                return Ok((Value::Bool(disposed), Vec::new()));
+            }
+            "fiber_update" => {
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| "fiber_update requires numeric `handle_id`".to_owned())?;
+                let config = call.params.get("config").cloned().unwrap_or(Value::Null);
+                let fiber = {
+                    let handles = self.handles.lock().unwrap();
+                    match handles.get(&handle_id) {
+                        Some(LifecycleHandle::Fiber(fiber)) => fiber.clone(),
+                        _ => return Err(format!("unknown fiber handle `{handle_id}`")),
+                    }
+                };
+                fiber
+                    .update_async(config)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                return Ok((Value::Null, Vec::new()));
+            }
+            "fiber_set_inject" => {
+                let inject_val = call.params.get("inject").cloned().unwrap_or(Value::Null);
+                let (required, optional) =
+                    parse_inject(&inject_val).map_err(|err| err.to_string())?;
+                let mut inject = Inject::none();
+                for name in required {
+                    inject = inject.req(name);
+                }
+                for name in optional {
+                    inject = inject.opt(name);
+                }
+                let handle_id = call.params.get("handle_id").and_then(Value::as_u64);
+                let fiber = match handle_id {
+                    Some(id) if id != 0 => {
+                        let handles = self.handles.lock().unwrap();
+                        match handles.get(&id) {
+                            Some(LifecycleHandle::Fiber(fiber)) => fiber.clone(),
+                            _ => return Err(format!("unknown fiber handle `{id}`")),
+                        }
+                    }
+                    _ => {
+                        let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
+                        ctx.fiber()
+                    }
+                };
+                fiber
+                    .set_inject_async(inject)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                return Ok((Value::Null, Vec::new()));
+            }
+            "serial" | "bail" => {
+                let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
+                let name = required_str(&call.params, "name")?;
+                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
+                return match ctx.serial(&name, &args).await {
+                    Some(value) => Ok((json!({ "bailed": true, "value": value }), Vec::new())),
+                    None => Ok((json!({ "bailed": false, "value": null }), Vec::new())),
+                };
+            }
+            "parallel" => {
+                let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
+                let name = required_str(&call.params, "name")?;
+                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
+                ctx.parallel(&name, &args).await;
+                return Ok((Value::Null, Vec::new()));
+            }
+            "call_rpc" => {
+                let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
+                let service = required_str(&call.params, "service")?;
+                let method = required_str(&call.params, "method")?;
+                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
+                let value = ctx
+                    .call_rpc(&service, &method, args)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                return Ok((value, Vec::new()));
+            }
+            "waterfall" => {
+                let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
+                let scope = call.params["scope"].as_str().unwrap_or("global");
+                let name = required_str(&call.params, "name")?;
+                let init = call.params.get("init").cloned().unwrap_or(Value::Null);
+                let result = if scope == "fiber" {
+                    ctx.fiber_events()
+                        .waterfall_async(&name, init, |v| v)
+                        .await
+                        .map_err(|err| err.to_string())?
+                } else {
+                    ctx.waterfall_async(&name, init, |v| v)
+                        .await
+                        .map_err(|err| err.to_string())?
+                };
+                return Ok((result, Vec::new()));
+            }
+            "effect" => {
+                let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
+                let label = call.params["label"]
+                    .as_str()
+                    .unwrap_or("ipc-effect")
+                    .to_owned();
+                let callback_id = call.params["callback_id"]
+                    .as_u64()
+                    .ok_or_else(|| "effect requires numeric `callback_id`".to_owned())?;
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| "effect requires numeric `handle_id`".to_owned())?;
+                let cb = GuestCallback::new(Arc::clone(self), callback_id);
+                let session = Arc::clone(self);
+                let effect_ctx_id = call.ctx_id;
+                let handle = ctx
+                    .effect_async(label, move |inner_ctx| async move {
+                        let outcome = session
+                            .invoke_async(
+                                "effect",
+                                cb.id(),
+                                effect_ctx_id,
+                                None,
+                                Value::Null,
+                                Some((effect_ctx_id, inner_ctx)),
+                            )
+                            .await;
+                        match outcome {
+                            AsyncInvocation::Disposers(disposers) => {
+                                Ok(EffectOutcome::AsyncMany(disposers))
+                            }
+                            AsyncInvocation::Ok { .. } => Ok(EffectOutcome::None),
+                            AsyncInvocation::Failed(message) => Err(message.into()),
+                        }
+                    })
+                    .await
+                    .map_err(|err| err.to_string())?;
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .insert(handle_id, LifecycleHandle::Effect(handle));
+                return Ok((Value::Null, Vec::new()));
+            }
+            "component" => {
+                let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
+                let manifest_val = call
+                    .params
+                    .get("manifest")
+                    .ok_or_else(|| "component requires `manifest`".to_owned())?;
+                let manifest = parse_manifest(manifest_val).map_err(|err| err.to_string())?;
+                let callback_id = call.params["callback_id"]
+                    .as_u64()
+                    .ok_or_else(|| "component requires numeric `callback_id`".to_owned())?;
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| "component requires numeric `handle_id`".to_owned())?;
+                let config = call.params.get("config").cloned().unwrap_or(Value::Null);
+                let child = IpcComponent::create_child(
+                    manifest.name.clone(),
+                    inject_of(&manifest),
+                    manifest.provides.clone(),
+                    Arc::clone(self),
+                    callback_id,
+                    Arc::clone(&self.lease),
+                );
+                let handle = ctx
+                    .component_dyn(child, config)
+                    .map_err(|err| err.to_string())?;
+                let snapshot = handle.settled().await;
+                let fiber_id = handle.id();
+                let state = snapshot.state.as_str();
+                self.lease
+                    .register_fiber(handle.clone(), handle.name().or(manifest.name));
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .insert(handle_id, LifecycleHandle::Fiber(handle));
+                return Ok((json!({ "fiber_id": fiber_id, "state": state }), Vec::new()));
+            }
+            _ => {}
+        }
+
+        self.execute_host_call_with_ctx(call, ctx_override.as_ref())
+    }
+
+    fn resolve_ctx(
+        &self,
+        ctx_id: u64,
+        ctx_override: Option<&(u64, Context)>,
+    ) -> Result<Context, String> {
+        if let Some((override_id, override_ctx)) = ctx_override {
+            if *override_id == ctx_id {
+                return Ok(override_ctx.clone());
+            }
+        }
+        self.context_entry(ctx_id)
+            .map(|entry| entry.ctx)
+            .ok_or_else(|| format!("unknown or disposed context id `{ctx_id}`"))
+    }
+
+    fn execute_host_call_with_ctx(
+        self: &Arc<Self>,
+        call: HostCall,
+        ctx_override: Option<&(u64, Context)>,
+    ) -> Result<(Value, Vec<u8>), String> {
         let op = call.op.as_str();
 
         if op == "log" {
@@ -643,12 +1281,7 @@ impl IpcSession {
                     _ => FiberState::Disposed,
                 }
             };
-            let label = match state {
-                FiberState::Pending => "pending",
-                FiberState::Active => "active",
-                FiberState::Failed => "failed",
-                FiberState::Disposed => "disposed",
-            };
+            let label = state.as_str();
             return Ok((Value::String(label.to_owned()), Vec::new()));
         }
 
@@ -691,7 +1324,12 @@ impl IpcSession {
         let entry = self
             .context_entry(call.ctx_id)
             .ok_or_else(|| format!("unknown or disposed context id `{}`", call.ctx_id))?;
-        let ctx = entry.ctx;
+        let ctx = match ctx_override {
+            Some((override_id, override_ctx)) if *override_id == call.ctx_id => {
+                override_ctx.clone()
+            }
+            _ => entry.ctx,
+        };
 
         match op {
             "provide" => {
@@ -754,16 +1392,20 @@ impl IpcSession {
                     .as_u64()
                     .ok_or_else(|| format!("{op} requires numeric `handle_id`"))?;
                 let prepend = call.params["prepend"].as_bool().unwrap_or(false);
-                let cb = GuestCallback::new(Arc::clone(self), callback_id);
-                let session = Arc::clone(self);
+                let cb = Arc::new(GuestCallback::new(Arc::clone(self), callback_id));
+                let cb_sync = Arc::clone(&cb);
+                let cb_async = cb;
+                let session_sync = Arc::clone(self);
+                let session_async = Arc::clone(self);
                 let listener_ctx_id = call.ctx_id;
-                let listener_name = name.clone();
-                let listener_fn = move |event_ctx: &Context, args: &Value| -> Option<Value> {
+                let listener_name_sync = name.clone();
+                let listener_name_async = name.clone();
+                let sync_fn = move |event_ctx: &Context, args: &Value| -> Option<Value> {
                     let (caller_ctx_id, _caller_guard) =
-                        session.register_caller_context(event_ctx.clone());
-                    match session.invoke(
+                        session_sync.register_caller_context(event_ctx.clone());
+                    match session_sync.invoke(
                         "listener",
-                        cb.id(),
+                        cb_sync.id(),
                         listener_ctx_id,
                         Some(caller_ctx_id),
                         args,
@@ -777,22 +1419,61 @@ impl IpcSession {
                         }
                         Invocation::Disposers(_) => None,
                         Invocation::Failed(message) => {
-                            session.emit_log(
+                            session_sync.emit_log(
                                 log_level::ERROR,
                                 "yacordis/ipc",
-                                &format!("listener `{listener_name}` failed: {message}"),
+                                &format!("listener `{listener_name_sync}` failed: {message}"),
                             );
                             None
                         }
                     }
                 };
+                let async_fn = move |event_ctx: Context, args: Value| {
+                    let cb_async = Arc::clone(&cb_async);
+                    let session_async = Arc::clone(&session_async);
+                    let listener_name_async = listener_name_async.clone();
+                    async move {
+                        let (caller_ctx_id, _caller_guard) =
+                            session_async.register_caller_context(event_ctx);
+                        match session_async
+                            .invoke_async(
+                                "listener",
+                                cb_async.id(),
+                                listener_ctx_id,
+                                Some(caller_ctx_id),
+                                args,
+                                None,
+                            )
+                            .await
+                        {
+                            AsyncInvocation::Ok { bailed, value } => {
+                                if bailed {
+                                    value
+                                } else {
+                                    None
+                                }
+                            }
+                            AsyncInvocation::Disposers(_) => None,
+                            AsyncInvocation::Failed(message) => {
+                                session_async.emit_log(
+                                    log_level::ERROR,
+                                    "yacordis/ipc",
+                                    &format!("listener `{listener_name_async}` failed: {message}"),
+                                );
+                                None
+                            }
+                        }
+                    }
+                };
                 let handle = if op == "once" {
-                    ctx.once(name, listener_fn).map_err(|err| err.to_string())?
+                    ctx.once_dual(name, sync_fn, async_fn)
+                        .map_err(|err| err.to_string())?
                 } else if prepend {
-                    ctx.on_prepend(name, listener_fn)
+                    ctx.on_dual_prepend(name, sync_fn, async_fn)
                         .map_err(|err| err.to_string())?
                 } else {
-                    ctx.on(name, listener_fn).map_err(|err| err.to_string())?
+                    ctx.on_dual(name, sync_fn, async_fn)
+                        .map_err(|err| err.to_string())?
                 };
                 self.handles
                     .lock()
@@ -814,6 +1495,28 @@ impl IpcSession {
                     None => Ok((json!({ "bailed": false, "value": null }), Vec::new())),
                 }
             }
+            "serial" => {
+                let name = required_str(&call.params, "name")?;
+                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
+                match block_on_sync(ctx.serial(&name, &args)) {
+                    Some(value) => Ok((json!({ "bailed": true, "value": value }), Vec::new())),
+                    None => Ok((json!({ "bailed": false, "value": null }), Vec::new())),
+                }
+            }
+            "parallel" => {
+                let name = required_str(&call.params, "name")?;
+                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
+                block_on_sync(ctx.parallel(&name, &args));
+                Ok((Value::Null, Vec::new()))
+            }
+            "call_rpc" => {
+                let service = required_str(&call.params, "service")?;
+                let method = required_str(&call.params, "method")?;
+                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
+                let value = block_on_sync(ctx.call_rpc(&service, &method, args))
+                    .map_err(|err| err.to_string())?;
+                Ok((value, Vec::new()))
+            }
             "middleware" => {
                 let scope = call.params["scope"].as_str().unwrap_or("global");
                 let name = required_str(&call.params, "name")?;
@@ -824,35 +1527,60 @@ impl IpcSession {
                     .as_u64()
                     .ok_or_else(|| "middleware requires numeric `handle_id`".to_owned())?;
                 let prepend = call.params["prepend"].as_bool().unwrap_or(false);
-                let cb = GuestCallback::new(Arc::clone(self), callback_id);
-                let session = Arc::clone(self);
+                let cb = Arc::new(GuestCallback::new(Arc::clone(self), callback_id));
+                let cb_sync = Arc::clone(&cb);
+                let cb_async = cb;
+                let session_sync = Arc::clone(self);
+                let session_async = Arc::clone(self);
                 let mw_ctx_id = call.ctx_id;
-                let mw_fn = move |event_ctx: &Context,
-                                  value: Value,
-                                  next: yacordis::Next<'_, Value>|
+                let sync_mw = move |event_ctx: &Context,
+                                    value: Value,
+                                    next: yacordis::Next<'_, Value>|
                       -> Result<Value, CordisError> {
                     let (caller_ctx_id, _caller_guard) =
-                        session.register_caller_context(event_ctx.clone());
-                    session.invoke_middleware(cb.id(), mw_ctx_id, caller_ctx_id, value, |v| {
-                        next.call(v)
-                    })
+                        session_sync.register_caller_context(event_ctx.clone());
+                    session_sync.invoke_middleware(
+                        cb_sync.id(),
+                        mw_ctx_id,
+                        caller_ctx_id,
+                        value,
+                        |v| next.call(v),
+                    )
+                };
+                let async_mw = move |event_ctx: Context, value: Value, next: AsyncNext<Value>| {
+                    let cb_async = Arc::clone(&cb_async);
+                    let session_async = Arc::clone(&session_async);
+                    async move {
+                        let (caller_ctx_id, _caller_guard) =
+                            session_async.register_caller_context(event_ctx);
+                        session_async
+                            .invoke_middleware_async(
+                                cb_async.id(),
+                                mw_ctx_id,
+                                caller_ctx_id,
+                                value,
+                                next,
+                            )
+                            .await
+                    }
                 };
                 let handle = if scope == "fiber" {
                     let emitter = ctx.fiber_events();
                     if prepend {
                         emitter
-                            .middleware_prepend(name, mw_fn)
+                            .middleware_dual_prepend(name, sync_mw, async_mw)
                             .map_err(|err| err.to_string())?
                     } else {
                         emitter
-                            .middleware(name, mw_fn)
+                            .middleware_dual(name, sync_mw, async_mw)
                             .map_err(|err| err.to_string())?
                     }
                 } else if prepend {
-                    ctx.middleware_prepend(name, mw_fn)
+                    ctx.middleware_dual_prepend(name, sync_mw, async_mw)
                         .map_err(|err| err.to_string())?
                 } else {
-                    ctx.middleware(name, mw_fn).map_err(|err| err.to_string())?
+                    ctx.middleware_dual(name, sync_mw, async_mw)
+                        .map_err(|err| err.to_string())?
                 };
                 self.handles
                     .lock()
@@ -939,12 +1667,7 @@ impl IpcSession {
                     .component_dyn(child, config)
                     .map_err(|err| err.to_string())?;
                 let fiber_id = handle.id();
-                let state = match handle.state() {
-                    FiberState::Pending => "pending",
-                    FiberState::Active => "active",
-                    FiberState::Failed => "failed",
-                    FiberState::Disposed => "disposed",
-                };
+                let state = handle.state().as_str();
                 self.lease
                     .register_fiber(handle.clone(), handle.name().or(manifest.name));
                 self.handles
@@ -979,7 +1702,7 @@ impl IpcSession {
 
     fn mark_disconnected(&self, reason: String) {
         self.dead.store(true, Ordering::Release);
-        let senders: Vec<Sender<FrameEvent>> = {
+        let senders: Vec<FrameSink> = {
             let mut active = self.active_frames.lock().unwrap();
             active.drain().map(|(_, tx)| tx).collect()
         };
@@ -1120,7 +1843,7 @@ fn dispatch_frame(
                     .cloned();
                 if let Some(tx) = maybe_tx {
                     let req_id = call.req_id;
-                    if tx.send(FrameEvent::HostCall(call)).is_ok() {
+                    if tx.send(FrameEvent::HostCall(call)) {
                         return None;
                     }
                     // Frame exited just as the message arrived: reply with an error.

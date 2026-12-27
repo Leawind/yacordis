@@ -46,6 +46,18 @@ impl SessionLease {
         Some(EntryGuard { lease: self, kind })
     }
 
+    pub(crate) fn enter_owned(self: &Arc<Self>, kind: &'static str) -> Option<OwnedEntryGuard> {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.closed {
+            return None;
+        }
+        *gate.in_flight.entry(kind).or_insert(0) += 1;
+        Some(OwnedEntryGuard {
+            lease: Arc::clone(self),
+            kind,
+        })
+    }
+
     pub(crate) fn register_adapter(&self, adapter: Weak<IpcComponent>) {
         let mut adapters = self.adapters.lock().unwrap();
         adapters.retain(|entry| entry.strong_count() > 0);
@@ -173,6 +185,23 @@ impl Drop for EntryGuard<'_> {
     }
 }
 
+pub(crate) struct OwnedEntryGuard {
+    lease: Arc<SessionLease>,
+    kind: &'static str,
+}
+
+impl Drop for OwnedEntryGuard {
+    fn drop(&mut self) {
+        let mut gate = self.lease.gate.lock().unwrap();
+        if let Some(count) = gate.in_flight.get_mut(self.kind) {
+            *count -= 1;
+            if *count == 0 {
+                gate.in_flight.remove(self.kind);
+            }
+        }
+    }
+}
+
 fn format_in_flight(map: &HashMap<&'static str, usize>) -> Vec<String> {
     let mut entries: Vec<_> = map.iter().map(|(k, v)| (*k, *v)).collect();
     entries.sort_by_key(|(k, _)| *k);
@@ -183,12 +212,7 @@ fn format_in_flight(map: &HashMap<&'static str, usize>) -> Vec<String> {
 }
 
 fn format_fiber(handle: &FiberHandle, name: &str) -> String {
-    let state = match handle.state() {
-        FiberState::Pending => "pending",
-        FiberState::Active => "active",
-        FiberState::Failed => "failed",
-        FiberState::Disposed => "disposed",
-    };
+    let state = handle.state().as_str();
     match handle.id() {
         Some(id) => format!("{name}#{id} ({state})"),
         None => format!("{name} ({state})"),

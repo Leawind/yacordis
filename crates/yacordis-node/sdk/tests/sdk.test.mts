@@ -98,11 +98,23 @@ class MockRuntime implements RuntimeBridge {
     if (op === 'has') {
       return this.services.has(String(params.name))
     }
-    if (op === 'bail') {
+    if (op === 'bail' || op === 'serial') {
       const handler = this.handlers.get(String(params.name))
       if (!handler) return { bailed: false }
       const value = await handler(params.args)
       return value === undefined ? { bailed: false } : { bailed: true, value }
+    }
+    if (op === 'parallel') {
+      const handler = this.handlers.get(String(params.name))
+      if (handler) await handler(params.args)
+      return undefined
+    }
+    if (op === 'call_rpc') {
+      return {
+        service: params.service,
+        method: params.method,
+        args: params.args,
+      }
     }
     if (op === 'blob_write') {
       return { $blob: 7, len: binary?.byteLength ?? 0 }
@@ -276,8 +288,26 @@ test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and bl
   assert.equal((math as unknown as Record<string, unknown>).then, undefined)
   assert.equal((math as unknown as Record<string, unknown>).toJSON, undefined)
   assert.equal(await math.add(20, 22), 42)
+  assert.ok(
+    runtime.calls.some((c) => c.op === 'serial'),
+    'service() RPC proxy must dispatch through serial',
+  )
   await assert.rejects(() => math.fail(), /boom/)
   await assert.rejects(() => math.missing(), /unknown method "missing"/)
+
+  let parallelSeen: unknown = null
+  await ctx.on('async-ping', (args) => {
+    parallelSeen = args
+    return { pong: args }
+  })
+  assert.deepEqual(await ctx.serial('async-ping', 'hi'), { pong: 'hi' })
+  await ctx.parallel('async-ping', 'all')
+  assert.equal(parallelSeen, 'all')
+  assert.deepEqual(await ctx.callRpc('host-svc', 'mul', [3, 7]), {
+    service: 'host-svc',
+    method: 'mul',
+    args: [3, 7],
+  })
 
   const eff1 = ctx.effect(() => {})
   const eff2 = ctx.effect('labeled', () => {})

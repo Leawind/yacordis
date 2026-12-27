@@ -238,6 +238,32 @@ impl IpcComponentHost {
             handle.clone(),
             handle.name().or_else(|| self.manifest.name.clone()),
         );
+        if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
+            let _ = handle.settle(Duration::from_secs(30));
+            ctx.quiesce();
+        }
+        Ok(handle)
+    }
+
+    /// Install this component into `ctx` and asynchronously wait until the
+    /// fiber reaches a settled state (`Active`, `Pending`, `Failed`, or `Disposed`).
+    pub async fn install_async(
+        &self,
+        ctx: &Context,
+        config: impl Into<Value>,
+    ) -> Result<FiberHandle, CordisError> {
+        if self.lease.is_closed() {
+            return Err(CordisError::InactiveContext {
+                action: "install a component from an unloaded IPC host",
+                fiber: self.manifest.name.clone(),
+            });
+        }
+        let handle = ctx.component_dyn(self.component(), config)?;
+        self.lease.register_fiber(
+            handle.clone(),
+            handle.name().or_else(|| self.manifest.name.clone()),
+        );
+        let _ = handle.settled().await;
         Ok(handle)
     }
 
@@ -264,6 +290,41 @@ impl IpcComponentHost {
         if !Arc::ptr_eq(&self.lease, &replacement.lease) {
             replacement.lease.adopt_fibers_from(&self.lease, &handles);
         }
+        if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
+            for handle in &handles {
+                let _ = handle.settle(Duration::from_secs(30));
+            }
+            ctx.quiesce();
+        }
+        Ok(handles)
+    }
+
+    /// Async counterpart of [`IpcComponentHost::replace_in`]: replaces all
+    /// fibers in place and awaits every replaced fiber to settle.
+    pub async fn replace_in_async(
+        &self,
+        ctx: &Context,
+        replacement: &IpcComponentHost,
+    ) -> Result<Vec<FiberHandle>, CordisError> {
+        if self.lease.is_closed() {
+            return Err(CordisError::InactiveContext {
+                action: "replace a component from an unloaded IPC host",
+                fiber: self.manifest.name.clone(),
+            });
+        }
+        if replacement.lease.is_closed() {
+            return Err(CordisError::InactiveContext {
+                action: "replace with a component from an unloaded IPC host",
+                fiber: replacement.manifest.name.clone(),
+            });
+        }
+        let handles = ctx.replace_component(self.component(), replacement.component())?;
+        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
+            replacement.lease.adopt_fibers_from(&self.lease, &handles);
+        }
+        for handle in &handles {
+            let _ = handle.settled().await;
+        }
         Ok(handles)
     }
 
@@ -276,6 +337,36 @@ impl IpcComponentHost {
         self.lease.check_in_flight()?;
         if !yacordis::executing_lifecycle_op() {
             yacordis::quiesce();
+        }
+        blobs::sweep();
+        let closed_now = self.lease.try_close(&self.adapter)?;
+        if !closed_now {
+            return Ok(());
+        }
+        let session = self
+            .session
+            .lock()
+            .unwrap()
+            .take()
+            .or_else(|| self.adapter.detach_session());
+        let _ = self.adapter.detach_session();
+        if let Some(session) = session {
+            session.shutdown(self.shutdown_timeout);
+        }
+        blobs::sweep();
+        Ok(())
+    }
+
+    /// Async counterpart of [`IpcComponentHost::unload`]: awaits
+    /// [`yacordis::quiesce_async`] without blocking the executor thread before
+    /// closing the gate and shutting down the subprocess.
+    pub async fn unload_async(&self) -> Result<(), UnloadError> {
+        if self.lease.is_closed() {
+            return Ok(());
+        }
+        self.lease.check_in_flight()?;
+        if !yacordis::executing_lifecycle_op() {
+            yacordis::quiesce_async().await;
         }
         blobs::sweep();
         let closed_now = self.lease.try_close(&self.adapter)?;

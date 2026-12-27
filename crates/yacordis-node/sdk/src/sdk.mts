@@ -70,7 +70,15 @@ export interface AsyncDisposable<T = () => Promise<boolean>> extends PromiseLike
   finally(onfinally?: (() => void) | null): Promise<T>
 }
 
-export type FiberState = 'pending' | 'active' | 'failed' | 'disposed'
+export type FiberState =
+  | 'pending'
+  | 'validating'
+  | 'loading'
+  | 'active'
+  | 'updating'
+  | 'unloading'
+  | 'failed'
+  | 'disposed'
 
 export interface ResolvedFiberHandle {
   (): Promise<boolean>
@@ -542,7 +550,7 @@ export class Context {
           if (!meta || !meta.$rpc || typeof meta.$rpc.event !== 'string') {
             throw new Error(`service "${serviceName}" is not available or does not expose RPC`)
           }
-          const reply = await this.bail<RpcReply>(meta.$rpc.event, { method: prop, args })
+          const reply = await this.serial<RpcReply>(meta.$rpc.event, { method: prop, args })
           if (!reply || typeof reply !== 'object') {
             throw new Error(`service "${serviceName}" did not respond to "${prop}"`)
           }
@@ -619,6 +627,31 @@ export class Context {
       this.#ctxId,
     ) as BailResult | undefined
     return result && result.bailed ? (result.value as T) : undefined
+  }
+
+  async serial<T = unknown>(name: string, args: unknown = null): Promise<T | undefined> {
+    const result = await this.#runtime.call(
+      'serial',
+      { name: String(name), args: args ?? null },
+      this.#ctxId,
+    ) as BailResult | undefined
+    return result && result.bailed ? (result.value as T) : undefined
+  }
+
+  async parallel(name: string, args: unknown = null): Promise<void> {
+    await this.#runtime.call(
+      'parallel',
+      { name: String(name), args: args ?? null },
+      this.#ctxId,
+    )
+  }
+
+  async callRpc<T = unknown>(service: string, method: string, args: unknown = null): Promise<T> {
+    return await this.#runtime.call(
+      'call_rpc',
+      { service: String(service), method: String(method), args: args ?? null },
+      this.#ctxId,
+    ) as T
   }
 
   middleware<Value = any, Ret = Value>(

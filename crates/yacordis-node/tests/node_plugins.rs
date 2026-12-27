@@ -1,12 +1,36 @@
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use yacordis::{Context, FiberState, Schema};
+use yacordis::{ComponentError, Context, FiberState, Schema};
 use yacordis_loader::blobs::{self, HostBlob};
 use yacordis_node::{IpcError, IpcOptions, NodeLoader, NodeOptions, UnloadError};
+
+struct ThreadWaker(std::thread::Thread);
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = TaskContext::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
 
 struct TempPluginDir {
     path: PathBuf,
@@ -246,6 +270,7 @@ export function apply() {}
             json!(null),
         )
         .unwrap();
+    ctx.quiesce();
     assert_eq!(f_consumer.state(), FiberState::Active);
     assert_eq!(*ctx.get::<Value>("app").unwrap(), json!({ "ready": true }));
 
@@ -508,6 +533,7 @@ export function apply(ctx) {
             json!(null),
         )
         .unwrap();
+    ctx.quiesce();
     assert_eq!(
         *ctx.get::<Value>("late-result").unwrap(),
         json!({ "from": "late" })
@@ -932,6 +958,7 @@ export function apply(ctx, config) {
     fiber
         .update(json!({ "inPlace": false, "value": 99 }))
         .unwrap();
+    ctx.quiesce();
     assert_eq!(*apply_count.lock().unwrap(), 2, "delegated update restarts");
     assert_eq!(
         *ctx.get::<Value>("mw/stats").unwrap(),
@@ -996,6 +1023,7 @@ export function apply(ctx) {
             json!(null),
         )
         .unwrap();
+    ctx.quiesce();
     assert_eq!(
         *ctx.get::<Value>("dyn/child-seen").unwrap(),
         json!({ "hasDep": true })
@@ -1015,6 +1043,7 @@ export function apply(ctx) {
             json!(null),
         )
         .unwrap();
+    ctx.quiesce();
     assert_eq!(fiber.state(), FiberState::Active);
     assert_eq!(
         *ctx.get::<Value>("dyn/root-active").unwrap(),
@@ -1256,4 +1285,185 @@ export async function apply(ctx) {
         fibers_after, fibers_before,
         "no Fiber leaked across caller_ctx_id"
     );
+}
+
+#[test]
+fn async_install_serial_parallel_and_host_rpc() {
+    let dir = TempPluginDir::new("async_serial_rpc");
+    let entry = dir.write(
+        "async_plugin.mjs",
+        r#"
+export const name = 'async-serial-plugin'
+export async function apply(ctx) {
+  const rpcReply = await ctx.callRpc('host-math', 'triple', 14)
+  const serialReply = await ctx.serial('host/echo', { n: rpcReply })
+  await ctx.parallel('host/broadcast', { from: 'node', val: serialReply })
+
+  ctx.on('node/compute', async (args) => {
+    await new Promise((r) => setTimeout(r, 10))
+    return { doubled: args.n * 2 }
+  })
+  ctx.on('node/notify', async (args) => {
+    await new Promise((r) => setTimeout(r, 5))
+    ctx.emit('node/notified', { tag: args.tag })
+  })
+
+  ctx.provide('async/summary', { rpcReply, serialReply })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    ctx.provide_rpc(
+        "host-math",
+        Arc::new(|_caller, method, args: Value| {
+            Box::pin(async move {
+                if method == "triple" {
+                    Ok(json!(args.as_i64().unwrap_or(0) * 3))
+                } else {
+                    Err(ComponentError::new("unknown method"))
+                }
+            })
+        }),
+    )
+    .expect("provide_rpc");
+
+    ctx.on_async("host/echo", |_, args| async move {
+        Some(json!({ "echoed": args["n"] }))
+    })
+    .unwrap();
+
+    let broadcast_seen = Arc::new(Mutex::new(None::<Value>));
+    let bs = Arc::clone(&broadcast_seen);
+    ctx.on_async("host/broadcast", move |_, args| {
+        let bs = Arc::clone(&bs);
+        async move {
+            *bs.lock().unwrap() = Some(args);
+            None
+        }
+    })
+    .unwrap();
+
+    let notified = Arc::new(AtomicBool::new(false));
+    let notified_c = Arc::clone(&notified);
+    ctx.on("node/notified", move |_, args| {
+        if args["tag"] == json!("ok") {
+            notified_c.store(true, Ordering::SeqCst);
+        }
+        None
+    })
+    .unwrap();
+
+    let host = NodeLoader::load_file(&entry).expect("load async node plugin");
+    block_on(async {
+        let fiber = host
+            .install_async(&ctx, json!({}))
+            .await
+            .expect("install_async");
+        assert_eq!(fiber.state(), FiberState::Active);
+        assert_eq!(
+            *ctx.get::<Value>("async/summary").unwrap(),
+            json!({ "rpcReply": 42, "serialReply": { "echoed": 42 } })
+        );
+        assert_eq!(
+            *broadcast_seen.lock().unwrap(),
+            Some(json!({ "from": "node", "val": { "echoed": 42 } }))
+        );
+
+        let reply = ctx.serial("node/compute", &json!({ "n": 21 })).await;
+        assert_eq!(reply, Some(json!({ "doubled": 42 })));
+
+        ctx.parallel("node/notify", &json!({ "tag": "ok" })).await;
+        assert!(notified.load(Ordering::SeqCst));
+
+        assert!(fiber.dispose_async().await);
+        host.unload_async().await.expect("unload_async");
+    });
+}
+
+#[test]
+fn async_node_apply_cancels_cleanly_on_dispose_async() {
+    let dir = TempPluginDir::new("async_cancel");
+    let entry = dir.write(
+        "slow_apply.mjs",
+        r#"
+export const name = 'slow-apply'
+export async function apply(ctx) {
+  ctx.provide('slow/partial', { leaked: true })
+  ctx.fiber.signal.addEventListener('abort', () => {
+    console.log('slow-apply-aborted')
+  })
+  ctx.emit('slow/started', { started: true })
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, 10000)
+    ctx.fiber.signal.addEventListener('abort', () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+"#,
+    );
+
+    let (cores_before, fibers_before) = yacordis::test_support::live_objects();
+    {
+        let ctx = Context::new();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_c = Arc::clone(&started);
+        ctx.on("slow/started", move |_, _| {
+            started_c.store(true, Ordering::SeqCst);
+            None
+        })
+        .unwrap();
+
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_c = Arc::clone(&aborted);
+        let mut opts = NodeOptions::default();
+        opts.ipc.log_sink = Some(Arc::new(move |_level, _target, msg| {
+            if msg.contains("slow-apply-aborted") {
+                aborted_c.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let host = NodeLoader::load_with_options(&entry, &opts).expect("load slow plugin");
+        block_on(async {
+            // Install without blocking on settle so we observe Loading state.
+            let fiber = ctx
+                .component_dyn(host.component(), json!({}))
+                .expect("component_dyn");
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !started.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                started.load(Ordering::SeqCst),
+                "guest apply should have started"
+            );
+            assert_eq!(fiber.state(), FiberState::Loading);
+
+            assert!(fiber.dispose_async().await);
+            assert_eq!(fiber.state(), FiberState::Disposed);
+            assert!(
+                !ctx.has("slow/partial"),
+                "partial provide must roll back on cancel"
+            );
+
+            let abort_deadline = Instant::now() + Duration::from_secs(2);
+            while !aborted.load(Ordering::SeqCst) && Instant::now() < abort_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                aborted.load(Ordering::SeqCst),
+                "fiber.signal must abort on cancel"
+            );
+
+            host.unload_async()
+                .await
+                .expect("unload_async after cancel");
+        });
+    }
+    let (cores_after, fibers_after) = yacordis::test_support::live_objects();
+    assert_eq!(cores_after, cores_before, "no Core leaked");
+    assert_eq!(fibers_after, fibers_before, "no Fiber leaked");
 }
