@@ -335,7 +335,7 @@ impl IpcSession {
             stderr_tail,
         });
 
-        let (bg_tx, bg_rx) = mpsc::channel::<HostCall>();
+        let (bg_tx, bg_rx) = mpsc::channel::<BackgroundHostCall>();
 
         let bg_session = Arc::clone(&session);
         let bg_thread = std::thread::Builder::new()
@@ -944,12 +944,20 @@ impl IpcSession {
         }
     }
 
-    fn handle_host_call(self: &Arc<Self>, call: HostCall) {
+    fn handle_host_call_with_ctx(
+        self: &Arc<Self>,
+        call: HostCall,
+        ctx_override: Option<(u64, Context)>,
+    ) {
         let req_id = call.req_id;
-        match self.execute_host_call_with_ctx(call, None) {
+        match self.execute_host_call_with_ctx(call, ctx_override.as_ref()) {
             Ok((value, binary)) => self.send_reply(req_id, true, Some(value), None, &binary),
             Err(error) => self.send_reply(req_id, false, None, Some(error), &[]),
         }
+    }
+
+    fn handle_host_call(self: &Arc<Self>, call: HostCall) {
+        self.handle_host_call_with_ctx(call, None);
     }
 
     fn handle_host_call_async(
@@ -1776,9 +1784,14 @@ fn required_str(params: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing string parameter `{key}`"))
 }
 
-fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<HostCall>) {
-    while let Ok(call) = rx.recv() {
-        let req_id = call.req_id;
+struct BackgroundHostCall {
+    call: HostCall,
+    ctx_override: Option<(u64, Context)>,
+}
+
+fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<BackgroundHostCall>) {
+    while let Ok(bg) = rx.recv() {
+        let req_id = bg.call.req_id;
         let Some(_gate) = session.lease.enter("background host_call") else {
             session.send_reply(
                 req_id,
@@ -1790,14 +1803,14 @@ fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<HostCall>) {
             continue;
         };
         let _blob_frame = BlobFrame::enter();
-        session.handle_host_call(call);
+        session.handle_host_call_with_ctx(bg.call, bg.ctx_override);
     }
 }
 
 fn reader_loop(
     session: Arc<IpcSession>,
     mut reader: Box<dyn Read + Send>,
-    bg_tx: Sender<HostCall>,
+    bg_tx: Sender<BackgroundHostCall>,
     max_frame_bytes: usize,
 ) {
     let reason = loop {
@@ -1821,7 +1834,7 @@ fn reader_loop(
 fn dispatch_frame(
     session: &Arc<IpcSession>,
     frame: Frame,
-    bg_tx: &Sender<HostCall>,
+    bg_tx: &Sender<BackgroundHostCall>,
 ) -> Option<String> {
     let msg_type = frame.header["type"].as_str().unwrap_or("");
     match msg_type {
@@ -1857,7 +1870,12 @@ fn dispatch_frame(
                     return None;
                 }
             }
-            let _ = bg_tx.send(call);
+            // Snapshot the context in wire arrival order before any subsequent
+            // `invoke_result` frame unblocks teardown and removes `ctx_id`.
+            let ctx_override = session
+                .context_entry(call.ctx_id)
+                .map(|entry| (call.ctx_id, entry.ctx));
+            let _ = bg_tx.send(BackgroundHostCall { call, ctx_override });
             None
         }
         "invoke_result" => {
