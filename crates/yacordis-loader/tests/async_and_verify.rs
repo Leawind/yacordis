@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
-use yacordis_loader::{Loader, UnloadError, lint_clippy};
+#[cfg(windows)]
+use yacordis_loader::UnloadError;
+use yacordis_loader::{Loader, lint_clippy};
 
 struct ThreadWaker(thread::Thread);
 impl Wake for ThreadWaker {

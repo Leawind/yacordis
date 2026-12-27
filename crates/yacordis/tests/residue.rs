@@ -10,7 +10,9 @@
 //!   cascade entry retires with it instead of accumulating one spent
 //!   effect per install.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+static SERIAL: Mutex<()> = Mutex::new(());
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
@@ -29,6 +31,7 @@ impl Component for Native {
 
 #[test]
 fn the_lifecycle_returns_to_its_baseline() {
+    let _serial = SERIAL.lock().unwrap();
     // Warm up: first-use allocations (lazy registries, thread-locals) are
     // not residue.
     for _ in 0..10 {
@@ -71,7 +74,8 @@ fn the_lifecycle_returns_to_its_baseline() {
 
 #[test]
 fn completed_work_and_dropped_pending_future_leave_no_residue() {
-    use std::sync::{Mutex, mpsc};
+    let _serial = SERIAL.lock().unwrap();
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     let ctx = Context::new();
