@@ -267,7 +267,7 @@ fn bench_events_dispatch(c: &mut Criterion) {
     for depth in [0usize, 1, 4, 8] {
         let ctx = Context::new();
         for _ in 0..depth {
-            ctx.middleware("bench/wf", |_, v, next| next(v))
+            ctx.middleware("bench/wf", |_, v, next| next.call(v))
                 .expect("register middleware");
         }
         group.bench_with_input(BenchmarkId::new("waterfall", depth), &depth, |b, _| {

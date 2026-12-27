@@ -7,77 +7,140 @@
 //! itself.
 
 use std::any::Any;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::component::{Component, Inject, InjectClosure};
+use crate::component::{Component, Inject, InjectClosure, TypedAdapter, TypedComponent};
+use crate::cow_map::CowMap;
 use crate::effect::{EffectHandle, attach_effect};
 use crate::error::{ComponentError, ComponentResult, CordisError};
 use crate::events;
 use crate::fiber::{Fiber, FiberSnapshot, FiberState, ServiceImpl, disposal_disposer};
 use crate::registry::{Registry, component_key};
+use crate::service::{InterceptableService, ServiceSpec};
+use crate::work::WorkExecutor;
 
-/// Identity of one isolation group for a service name. Labels compare by
-/// pointer identity; every [`Context::isolate`] derivation mints a fresh
-/// one, and everything outside any isolation shares the default label.
-#[derive(Clone, Debug)]
-pub struct IsolateLabel(Arc<()>);
+/// Identity of one isolation group for a service name. Every
+/// [`Context::isolate`] derivation mints a fresh non-zero id; `0` is the
+/// shared default group across the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IsolateLabel(u64);
 
 impl IsolateLabel {
-    pub(crate) fn shared() -> Self {
-        static SHARED: OnceLock<IsolateLabel> = OnceLock::new();
-        SHARED.get_or_init(|| IsolateLabel(Arc::new(()))).clone()
-    }
+    pub(crate) const SHARED: Self = Self(0);
 
     pub(crate) fn fresh() -> Self {
-        Self(Arc::new(()))
-    }
-}
-
-impl PartialEq for IsolateLabel {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl Eq for IsolateLabel {}
-impl Hash for IsolateLabel {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.0).hash(state);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
 
 /// Name → label map, carried by contexts and captured by fibers at
-/// install time. Cheap to clone; deriving inserts one fresh label.
+/// install time. Un-isolated contexts allocate nothing.
 #[derive(Clone, Default)]
-pub(crate) struct IsolateMap {
-    labels: HashMap<String, IsolateLabel>,
-}
+pub(crate) struct IsolateMap(Option<Arc<HashMap<Arc<str>, IsolateLabel>>>);
 
 impl IsolateMap {
     pub(crate) fn label(&self, name: &str) -> IsolateLabel {
-        self.labels
-            .get(name)
-            .cloned()
-            .unwrap_or_else(IsolateLabel::shared)
+        match &self.0 {
+            None => IsolateLabel::SHARED,
+            Some(map) => map.get(name).copied().unwrap_or(IsolateLabel::SHARED),
+        }
     }
 
     pub(crate) fn isolated(&self, name: &str) -> Self {
-        let mut labels = self.labels.clone();
-        labels.insert(name.to_owned(), IsolateLabel::fresh());
-        Self { labels }
+        let mut labels = match &self.0 {
+            Some(existing) => (**existing).clone(),
+            None => HashMap::with_capacity(1),
+        };
+        labels.insert(Arc::from(name), IsolateLabel::fresh());
+        Self(Some(Arc::new(labels)))
+    }
+}
+
+/// Borrowed view over a `(name, label)` store key so lookups never allocate.
+pub(crate) trait ServiceKeyRef {
+    fn name(&self) -> &str;
+    fn label(&self) -> IsolateLabel;
+}
+
+impl PartialEq for dyn ServiceKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.label() == other.label() && self.name() == other.name()
+    }
+}
+
+impl Eq for dyn ServiceKeyRef + '_ {}
+
+impl Hash for dyn ServiceKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.label().hash(state);
+        self.name().hash(state);
     }
 }
 
 /// Store key: a service name **within one isolation group**.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub(crate) struct ServiceKey {
-    pub name: String,
+    pub name: Arc<str>,
     pub label: IsolateLabel,
+}
+
+impl ServiceKey {
+    pub(crate) fn new(name: impl Into<Arc<str>>, label: IsolateLabel) -> Self {
+        Self {
+            name: name.into(),
+            label,
+        }
+    }
+}
+
+impl ServiceKeyRef for ServiceKey {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn label(&self) -> IsolateLabel {
+        self.label
+    }
+}
+
+impl PartialEq for ServiceKey {
+    fn eq(&self, other: &Self) -> bool {
+        (self as &dyn ServiceKeyRef) == (other as &dyn ServiceKeyRef)
+    }
+}
+
+impl Eq for ServiceKey {}
+
+impl Hash for ServiceKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn ServiceKeyRef).hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn ServiceKeyRef + 'a> for ServiceKey {
+    fn borrow(&self) -> &(dyn ServiceKeyRef + 'a) {
+        self
+    }
+}
+
+pub(crate) struct ServiceLookup<'a>(pub(crate) &'a str, pub(crate) IsolateLabel);
+
+impl ServiceKeyRef for ServiceLookup<'_> {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    fn label(&self) -> IsolateLabel {
+        self.1
+    }
 }
 
 pub(crate) struct Core {
@@ -87,17 +150,24 @@ pub(crate) struct Core {
     pub(crate) events: Arc<events::EventBus>,
     pub(crate) registry_events: Arc<events::EventBus>,
     pub(crate) service_events: Arc<events::EventBus>,
-    pub(crate) store: Mutex<HashMap<ServiceKey, Arc<ServiceImpl>>>,
+    pub(crate) store: CowMap<ServiceKey, Arc<ServiceImpl>>,
     /// Cycle shapes already reported (dedup key).
     pub(crate) reported_cycles: Mutex<HashSet<String>>,
+    /// Whether `reported_cycles` may be non-empty.
+    pub(crate) has_reported_cycles: AtomicBool,
     /// Service value schemas (the `check` predicate, Rust-shaped): for
     /// each (name, label), the stacked schema registrations every
     /// provide/set of that JSON service must satisfy (top entry wins).
     /// Registered as effects.
-    pub(crate) service_schemas: Mutex<HashMap<ServiceKey, Vec<(u64, crate::schema::Schema)>>>,
+    pub(crate) service_schemas: CowMap<ServiceKey, Vec<(u64, crate::schema::Schema)>>,
+    /// Fast-path counters maintained by `FiberInnerGuard` and `reflect`.
+    pub(crate) active_committed_fibers: AtomicUsize,
+    pub(crate) active_intercept_entries: AtomicUsize,
+    pub(crate) declared_provides_fibers: AtomicUsize,
+    pub(crate) pending_required_fibers: AtomicUsize,
     /// Pending lifecycle operations scoped to this runtime.
     pub(crate) pending_ops: crate::fiber::QuiesceCounter,
-    /// Framework work substrate: id counter + lazy executor.
+    /// Framework work substrate: id counter + pluggable executor.
     pub(crate) work: crate::work::WorkRegistry,
 }
 
@@ -114,6 +184,14 @@ impl Drop for Core {
 
 impl Core {
     fn new() -> Arc<Core> {
+        Self::build(crate::work::WorkRegistry::default())
+    }
+
+    fn with_executor(executor: Arc<dyn WorkExecutor>) -> Arc<Core> {
+        Self::build(crate::work::WorkRegistry::with_executor(executor))
+    }
+
+    fn build(work: crate::work::WorkRegistry) -> Arc<Core> {
         LIVE_CORES.fetch_add(1, Ordering::Relaxed);
         let root = Fiber::new_root();
         let core = Arc::new(Core {
@@ -123,11 +201,16 @@ impl Core {
             events: events::EventBus::new(),
             registry_events: events::EventBus::new(),
             service_events: events::EventBus::new(),
-            store: Mutex::new(HashMap::new()),
+            store: CowMap::new(),
             reported_cycles: Mutex::new(HashSet::new()),
-            service_schemas: Mutex::new(HashMap::new()),
+            has_reported_cycles: AtomicBool::new(false),
+            service_schemas: CowMap::new(),
+            active_committed_fibers: AtomicUsize::new(0),
+            active_intercept_entries: AtomicUsize::new(0),
+            declared_provides_fibers: AtomicUsize::new(0),
+            pending_required_fibers: AtomicUsize::new(0),
             pending_ops: crate::fiber::QuiesceCounter::new(),
-            work: crate::work::WorkRegistry::default(),
+            work,
         });
         let _ = root.core.set(Arc::downgrade(&core));
         core
@@ -148,12 +231,9 @@ impl Core {
         self.hook_sn.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(crate) fn store_impl(&self, name: &str, label: &IsolateLabel) -> Option<Arc<ServiceImpl>> {
-        let key = ServiceKey {
-            name: name.to_owned(),
-            label: label.clone(),
-        };
-        self.store.lock().unwrap().get(&key).cloned()
+    pub(crate) fn store_impl(&self, name: &str, label: IsolateLabel) -> Option<Arc<ServiceImpl>> {
+        let lookup = ServiceLookup(name, label);
+        self.store.get(&lookup as &dyn ServiceKeyRef)
     }
 
     pub(crate) fn root_weak(&self) -> Weak<Fiber> {
@@ -171,7 +251,7 @@ pub struct Context {
     /// this context keep their identity after the fiber is disposed and
     /// collected, without keeping the fiber alive.
     pub(crate) fiber_id: u64,
-    pub(crate) isolate: Arc<IsolateMap>,
+    pub(crate) isolate: IsolateMap,
 }
 
 impl Context {
@@ -184,7 +264,20 @@ impl Context {
             fiber,
             fiber_id,
             core,
-            isolate: Arc::new(IsolateMap::default()),
+            isolate: IsolateMap::default(),
+        }
+    }
+
+    /// Create a fresh runtime using a host-supplied [`WorkExecutor`].
+    pub fn with_executor(executor: Arc<dyn WorkExecutor>) -> Context {
+        let core = Core::with_executor(executor);
+        let fiber = Arc::downgrade(&core.root);
+        let fiber_id = core.root.id();
+        Context {
+            fiber,
+            fiber_id,
+            core,
+            isolate: IsolateMap::default(),
         }
     }
 
@@ -194,7 +287,7 @@ impl Context {
             core: self.core.clone(),
             fiber: Arc::downgrade(&self.core.root),
             fiber_id: self.core.root.id(),
-            isolate: Arc::new(IsolateMap::default()),
+            isolate: IsolateMap::default(),
         }
     }
 
@@ -209,7 +302,7 @@ impl Context {
             core: self.core.clone(),
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
-            isolate: Arc::new(self.isolate.isolated(name.as_ref())),
+            isolate: self.isolate.isolated(name.as_ref()),
         }
     }
 
@@ -282,6 +375,16 @@ impl Context {
         self.component_dyn(Arc::new(component), config.into())
     }
 
+    /// Install a [`TypedComponent`] whose config is validated and parsed into
+    /// its strongly-typed `Config` once per install/update/replacement.
+    pub fn component_typed<C: TypedComponent>(
+        &self,
+        component: C,
+        config: impl Into<Value>,
+    ) -> Result<FiberHandle, CordisError> {
+        self.component_dyn(Arc::new(TypedAdapter::new(component)), config.into())
+    }
+
     /// Install an already-erased component. This is the entry point used by
     /// the dynamic loader for cdylib components.
     pub fn component_dyn(
@@ -326,7 +429,7 @@ impl Context {
         // The child keeps its own disposal effect, so disposing the child
         // directly retires the parent's cascade entry instead of leaving a
         // spent entry behind for as long as the parent lives.
-        fiber.inner.lock().unwrap().disposal = Some(handle.clone());
+        fiber.lock_inner().disposal = Some(handle.clone());
         attach_effect(&parent, handle);
 
         fiber.run_install_effect(&self.core);
@@ -410,6 +513,11 @@ impl Context {
         self.provide_raw(name, value as Arc<dyn Any + Send + Sync>)
     }
 
+    /// Provide a strongly-typed service described by [`ServiceSpec`].
+    pub fn provide_service<S: ServiceSpec>(&self, value: Arc<S::Value>) -> Result<(), CordisError> {
+        self.provide(S::NAME, value)
+    }
+
     /// Replace the value of a service previously provided by this fiber.
     pub fn set_raw(
         &self,
@@ -428,6 +536,11 @@ impl Context {
         self.set_raw(name, value as Arc<dyn Any + Send + Sync>)
     }
 
+    /// Replace a strongly-typed service previously provided by this fiber.
+    pub fn set_service<S: ServiceSpec>(&self, value: Arc<S::Value>) -> Result<(), CordisError> {
+        self.set(S::NAME, value)
+    }
+
     /// Set an intercept override for a JSON service: JSON values
     /// resolved through this context are merged with the intercept
     /// layers along the fiber chain, the nearest fiber winning
@@ -441,6 +554,23 @@ impl Context {
     ) -> Result<(), CordisError> {
         let fiber = self.active_fiber("set an intercept")?;
         crate::reflect::set_intercept(&self.core, &fiber, name.into(), value.into())
+    }
+
+    /// Set a strongly-typed intercept metadata layer for an
+    /// [`InterceptableService`]. Removed automatically when the fiber unloads.
+    pub fn intercept_service<S: InterceptableService>(
+        &self,
+        value: S::Intercept,
+    ) -> Result<(), CordisError> {
+        let fiber = self.active_fiber("set a typed intercept")?;
+        crate::reflect::set_service_intercept::<S>(&self.core, &fiber, value)
+    }
+
+    /// Resolve merged intercept metadata for an [`InterceptableService`]
+    /// along this context's fiber chain, or `None` if no layer is registered.
+    #[must_use]
+    pub fn resolve_intercept<S: InterceptableService>(&self) -> Option<S::Intercept> {
+        crate::reflect::resolve_service_intercept::<S>(&self.core, self)
     }
 
     /// Register a value schema for a JSON service (the `check`
@@ -467,9 +597,21 @@ impl Context {
         self.get_raw(name)?.downcast::<T>().ok()
     }
 
+    /// Resolve a strongly-typed service described by [`ServiceSpec`].
+    #[must_use]
+    pub fn service<S: ServiceSpec>(&self) -> Option<Arc<S::Value>> {
+        self.get::<S::Value>(S::NAME)
+    }
+
     /// Whether a service is currently resolvable from this context.
     pub fn has(&self, name: &str) -> bool {
-        self.get_raw(name).is_some()
+        crate::reflect::resolve(&self.core, self, name).is_some()
+    }
+
+    /// Whether a strongly-typed service is currently resolvable from this context.
+    #[must_use]
+    pub fn has_service<S: ServiceSpec>(&self) -> bool {
+        self.has(S::NAME)
     }
 
     // -----------------------------------------------------------------
@@ -506,7 +648,7 @@ impl Context {
         let bus = self
             .fiber
             .upgrade()
-            .map(|fiber| fiber.events.clone())
+            .map(|fiber| fiber.events())
             .unwrap_or_default();
         events::EventEmitter::from_bus(self, bus, "ctx.fiber")
     }
@@ -592,7 +734,7 @@ impl Context {
     /// Register a middleware participating in [`Context::waterfall`].
     pub fn middleware<F>(&self, name: impl Into<String>, mw: F) -> Result<EffectHandle, CordisError>
     where
-        F: Fn(&Context, Value, events::Next<'_>) -> Result<Value, CordisError>
+        F: Fn(&Context, Value, events::Next<'_, Value>) -> Result<Value, CordisError>
             + Send
             + Sync
             + 'static,
@@ -610,7 +752,7 @@ impl Context {
         mw: F,
     ) -> Result<EffectHandle, CordisError>
     where
-        F: Fn(&Context, Value, events::Next<'_>) -> Result<Value, CordisError>
+        F: Fn(&Context, Value, events::Next<'_, Value>) -> Result<Value, CordisError>
             + Send
             + Sync
             + 'static,
@@ -628,7 +770,7 @@ impl Context {
         init: Value,
         fallback: impl FnOnce(Value) -> Value,
     ) -> Result<Value, CordisError> {
-        events::waterfall(&self.core, self, name, init, Box::new(fallback))
+        events::waterfall(&self.core, self, name, init, fallback)
     }
 
     /// Convenience for events carrying a single serializable argument.
@@ -659,27 +801,14 @@ impl Context {
     /// isolation groups (labels are not part of the summary; compare by
     /// owner instead).
     pub fn provided_services(&self) -> Vec<ServiceSummary> {
-        // Snapshot under the store lock, then read fiber states without
-        // it — the store lock is never held while taking a fiber lock.
-        let entries: Vec<(String, String, Weak<Fiber>)> = {
-            let store = self.core.store.lock().unwrap();
-            store
-                .values()
-                .map(|impl_| {
-                    (
-                        impl_.name.clone(),
-                        impl_.owner_name.clone(),
-                        impl_.owner.clone(),
-                    )
-                })
-                .collect()
-        };
-        entries
-            .into_iter()
-            .map(|(name, owner, weak)| ServiceSummary {
-                name,
-                owner,
-                active: weak
+        let store = self.core.store.load();
+        store
+            .values()
+            .map(|impl_| ServiceSummary {
+                name: impl_.name.clone(),
+                owner: impl_.owner_name.clone(),
+                active: impl_
+                    .owner
                     .upgrade()
                     .map(|fiber| fiber.is_ready())
                     .unwrap_or(false),
@@ -752,7 +881,7 @@ impl Core {
                         "{}[{}]state={:?} idle={}",
                         f.name,
                         f.id,
-                        f.inner.lock().unwrap().state,
+                        f.state(),
                         f.schedule_debug_idle()
                     )
                 })
@@ -841,7 +970,7 @@ impl FiberHandle {
     /// Current lifecycle state; [`FiberState::Disposed`] once gone.
     pub fn state(&self) -> FiberState {
         match self.upgrade() {
-            Some(fiber) => fiber.inner.lock().unwrap().state,
+            Some(fiber) => fiber.state(),
             None => FiberState::Disposed,
         }
     }
@@ -854,7 +983,7 @@ impl FiberHandle {
         let Some(fiber) = self.upgrade() else {
             return crate::work::CancellationToken::cancelled();
         };
-        let mut inner = fiber.inner.lock().unwrap();
+        let mut inner = fiber.lock_inner();
         if !inner.is_live() {
             return crate::work::CancellationToken::cancelled();
         }
@@ -1005,5 +1134,29 @@ impl std::fmt::Debug for FiberHandle {
             Some(name) => write!(f, "FiberHandle <{}#{}>", name, self.id),
             None => write!(f, "FiberHandle <disposed#{}>", self.id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+
+    #[test]
+    fn service_key_and_lookup_hash_identically() {
+        let label = IsolateLabel::fresh();
+        let owned = ServiceKey::new("database", label);
+        let lookup = ServiceLookup("database", label);
+        let mut h1 = DefaultHasher::new();
+        owned.hash(&mut h1);
+        let mut h2 = DefaultHasher::new();
+        (&lookup as &dyn ServiceKeyRef).hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+
+        let mut map = HashMap::new();
+        map.insert(owned, 42usize);
+        assert_eq!(map.get(&lookup as &dyn ServiceKeyRef), Some(&42));
+        let other_label = ServiceLookup("database", IsolateLabel::SHARED);
+        assert_eq!(map.get(&other_label as &dyn ServiceKeyRef), None);
     }
 }

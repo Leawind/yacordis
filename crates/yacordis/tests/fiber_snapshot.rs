@@ -48,7 +48,7 @@ fn blocking_update_gate(ctx: &Context) -> (mpsc::Receiver<()>, mpsc::Sender<()>)
     ctx.middleware("internal/update", move |_, config: Value, next| {
         let _ = entered_tx.send(());
         wait_release(&release_rx).map_err(CordisError::ComponentError)?;
-        next(config)
+        next.call(config)
     })
     .expect("register update middleware");
     (entered_rx, release_tx)
@@ -690,7 +690,7 @@ fn pending_update_rejects_registration_and_is_not_live_or_ready() {
         ));
         let _ = entered_tx.send(());
         wait_release(&release_rx).map_err(CordisError::ComponentError)?;
-        next(config)
+        next.call(config)
     })
     .expect("register update middleware");
 
@@ -1130,7 +1130,7 @@ fn fiber_update_middleware_is_live_ready_and_observes_updating() {
                             ));
                             let _ = entered_tx.send(());
                             wait_release(&release_rx).map_err(CordisError::ComponentError)?;
-                            next(resolved)
+                            next.call(resolved)
                         })?;
                     Ok(())
                 }
@@ -1203,7 +1203,7 @@ fn failed_update_is_not_written_back_over_a_newer_update_from_status() {
                                     "handler failed",
                                 )))
                             } else {
-                                next(resolved)
+                                next.call(resolved)
                             }
                         })?;
                     Ok(())

@@ -62,7 +62,7 @@ fn registration_during_unload_is_rejected_without_leaks() {
                             "provide",
                             matches!(&r, Err(CordisError::InactiveContext { .. })),
                         ));
-                        let r = ctx.middleware("late-mw", |_ctx, v, next| next(v));
+                        let r = ctx.middleware("late-mw", |_ctx, v, next| next.call(v));
                         results.push((
                             "middleware",
                             matches!(&r, Err(CordisError::InactiveContext { .. })),

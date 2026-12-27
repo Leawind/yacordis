@@ -27,7 +27,7 @@ fn event_sources_do_not_keep_their_runtime_alive() {
             .once("once", |_, _| None)
             .expect("register one-shot");
         standalone
-            .middleware("pipe", |_, value, next| next(value))
+            .middleware("pipe", |_, value, next| next.call(value))
             .expect("register middleware");
         let shared = ctx.events();
         shared

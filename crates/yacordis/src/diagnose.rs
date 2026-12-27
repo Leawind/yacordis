@@ -18,15 +18,24 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::context::{Core, IsolateLabel};
-use crate::fiber::Fiber;
+use crate::fiber::{Fiber, FiberState};
+
+fn can_have_cycles(core: &Core) -> bool {
+    core.declared_provides_fibers.load(Ordering::Acquire) > 0
+        && core.pending_required_fibers.load(Ordering::Acquire) > 0
+}
 
 /// Groups of installed fibers that mutually wait for each other's
 /// declared provides. Each group is a list of `name#id` labels (sorted);
 /// empty unless `Component::provides` declarations close a loop among
 /// pending fibers.
 pub(crate) fn dependency_cycles(core: &Arc<Core>) -> Vec<Vec<String>> {
+    if !can_have_cycles(core) {
+        return Vec::new();
+    }
     let (fibers, groups) = cycle_groups(core);
     let mut cycles: Vec<Vec<String>> = groups
         .into_iter()
@@ -55,18 +64,24 @@ fn cycle_groups(core: &Arc<Core>) -> (Vec<Arc<Fiber>>, Vec<Vec<usize>>) {
             claims.entry((name, label)).or_default().push(i);
         }
     }
+    if claims.is_empty() {
+        return (fibers, Vec::new());
+    }
 
-    // Edge i → j for every missing required dependency of i claimed by j
-    // in the same isolation group.
+    // Edge i → j for every missing required dependency of a pending fiber i
+    // claimed by j in the same isolation group.
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); fibers.len()];
     for (i, fiber) in fibers.iter().enumerate() {
+        if fiber.state() != FiberState::Pending {
+            continue;
+        }
         for (name, required) in fiber.inject_names() {
             if !required {
                 continue;
             }
             let label = fiber.isolate.label(&name);
             let satisfied = core
-                .store_impl(&name, &label)
+                .store_impl(&name, label)
                 .and_then(|impl_| impl_.owner.upgrade())
                 .map(|owner| owner.is_ready())
                 .unwrap_or(false);
@@ -147,9 +162,17 @@ fn cycle_groups(core: &Arc<Core>) -> (Vec<Arc<Fiber>>, Vec<Vec<usize>>) {
 /// Report newly-detected cycles through the component error event, once
 /// per group shape (so a persisting loop does not spam on every notify).
 pub(crate) fn report_cycles(core: &Arc<Core>) {
+    if !can_have_cycles(core) {
+        if core.has_reported_cycles.swap(false, Ordering::AcqRel) {
+            core.reported_cycles.lock().unwrap().clear();
+        }
+        return;
+    }
     let (fibers, groups) = cycle_groups(core);
     if groups.is_empty() {
-        core.reported_cycles.lock().unwrap().clear();
+        if core.has_reported_cycles.swap(false, Ordering::AcqRel) {
+            core.reported_cycles.lock().unwrap().clear();
+        }
         return;
     }
     let fresh: Vec<(usize, Vec<String>)> = {
@@ -168,6 +191,7 @@ pub(crate) fn report_cycles(core: &Arc<Core>) {
             }
         }
         seen.retain(|key| active.contains(key));
+        core.has_reported_cycles.store(true, Ordering::Release);
         fresh
     };
     for (first, labels) in fresh {

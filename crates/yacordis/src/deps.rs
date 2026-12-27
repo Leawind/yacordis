@@ -12,13 +12,18 @@ use std::sync::Arc;
 use crate::component::Inject;
 use crate::fiber::ServiceImpl;
 
+pub(crate) type CommittedMap = HashMap<Arc<str>, Arc<ServiceImpl>>;
+
 pub(crate) struct DependencyState {
     pub inject: Inject,
     /// Available implementations for the names currently declared in `inject`.
-    pub staged: HashMap<String, Arc<ServiceImpl>>,
+    pub staged: HashMap<Arc<str>, Arc<ServiceImpl>>,
     /// Required implementations held by the active execution. `None` while no
     /// execution is loaded.
-    pub committed: Option<HashMap<String, Arc<ServiceImpl>>>,
+    pub committed: Option<CommittedMap>,
+    /// Set whenever `committed` changes so `FiberInnerGuard` swaps the
+    /// lock-free `ArcSwapOption` projection after updating `inner`.
+    committed_dirty: bool,
     owner_id: u64,
 }
 
@@ -28,8 +33,17 @@ impl DependencyState {
             inject,
             staged: HashMap::new(),
             committed: None,
+            committed_dirty: false,
             owner_id,
         }
+    }
+
+    pub(crate) fn has_required(&self) -> bool {
+        self.inject.iter().any(|(_, required)| required)
+    }
+
+    pub(crate) fn take_committed_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.committed_dirty, false)
     }
 
     fn track_impl(&self, impl_: &Arc<ServiceImpl>) {
@@ -44,7 +58,7 @@ impl DependencyState {
         }
     }
 
-    fn untrack_map(&self, map: &HashMap<String, Arc<ServiceImpl>>) {
+    fn untrack_map(&self, map: &CommittedMap) {
         for impl_ in map.values() {
             self.untrack_impl(impl_);
         }
@@ -89,7 +103,7 @@ impl DependencyState {
         match (self.staged.get(name), impl_) {
             (Some(old), Some(new)) if Arc::ptr_eq(old, &new) => (false, None),
             (None, None) => (false, None),
-            (_, Some(new)) => (true, self.staged.insert(name.to_owned(), new)),
+            (_, Some(new)) => (true, self.staged.insert(Arc::from(name), new)),
             (Some(_), None) => (true, self.staged.remove(name)),
         }
     }
@@ -98,25 +112,31 @@ impl DependencyState {
     /// the exact implementation it already holds. Removed declarations are
     /// dropped from the committed view. Returns the replaced committed map so
     /// the caller can drop it after releasing the fiber lock.
-    pub(crate) fn try_commit_active(
-        &mut self,
-    ) -> Result<Option<HashMap<String, Arc<ServiceImpl>>>, ()> {
+    pub(crate) fn try_commit_active(&mut self) -> Result<Option<CommittedMap>, ()> {
         let Some(prev) = self.committed.as_ref() else {
             return Err(());
         };
         let mut next = HashMap::new();
         for name in self.required_names() {
-            let Some(impl_) = self.staged.get(&name) else {
+            let Some(impl_) = self.staged.get(name.as_str()) else {
                 return Err(());
             };
-            match prev.get(&name) {
+            match prev.get(name.as_str()) {
                 Some(held) if Arc::ptr_eq(held, impl_) => {
-                    next.insert(name, impl_.clone());
+                    next.insert(Arc::from(name.as_str()), impl_.clone());
                 }
                 _ => return Err(()),
             }
         }
+        let unchanged = prev.len() == next.len()
+            && prev
+                .iter()
+                .all(|(k, v)| next.get(k).is_some_and(|n| Arc::ptr_eq(v, n)));
+        if unchanged {
+            return Ok(None);
+        }
         let old = self.committed.replace(next);
+        self.committed_dirty = true;
         if let (Some(prev), Some(next)) = (&old, &self.committed) {
             for (name, impl_) in prev {
                 let kept = next
@@ -138,31 +158,33 @@ impl DependencyState {
         }
         let mut next = HashMap::new();
         for name in self.required_names() {
-            let Some(impl_) = self.staged.get(&name) else {
+            let Some(impl_) = self.staged.get(name.as_str()) else {
                 return false;
             };
-            next.insert(name, impl_.clone());
+            next.insert(Arc::from(name.as_str()), impl_.clone());
         }
         for impl_ in next.values() {
             self.track_impl(impl_);
         }
         self.committed = Some(next);
+        self.committed_dirty = true;
         true
     }
 
-    pub(crate) fn clear_execution(&mut self) -> Option<HashMap<String, Arc<ServiceImpl>>> {
+    pub(crate) fn clear_execution(&mut self) -> Option<CommittedMap> {
         let prev = self.committed.take();
         if let Some(map) = &prev {
+            self.committed_dirty = true;
             self.untrack_map(map);
         }
         prev
     }
 
-    fn epoch_from(&self, map: Option<&HashMap<String, Arc<ServiceImpl>>>) -> Option<Vec<u64>> {
+    fn epoch_from(&self, map: Option<&CommittedMap>) -> Option<Vec<u64>> {
         let map = map?;
         let mut out = Vec::new();
         for name in self.required_names() {
-            let impl_ = map.get(&name)?;
+            let impl_ = map.get(name.as_str())?;
             out.push(impl_.owner_id);
             out.push(impl_.uid);
         }

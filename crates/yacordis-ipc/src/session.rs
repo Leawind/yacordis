@@ -827,15 +827,16 @@ impl IpcSession {
                 let cb = GuestCallback::new(Arc::clone(self), callback_id);
                 let session = Arc::clone(self);
                 let mw_ctx_id = call.ctx_id;
-                let mw_fn =
-                    move |event_ctx: &Context,
-                          value: Value,
-                          next: Box<dyn FnOnce(Value) -> Result<Value, CordisError> + '_>|
-                          -> Result<Value, CordisError> {
-                        let (caller_ctx_id, _caller_guard) =
-                            session.register_caller_context(event_ctx.clone());
-                        session.invoke_middleware(cb.id(), mw_ctx_id, caller_ctx_id, value, next)
-                    };
+                let mw_fn = move |event_ctx: &Context,
+                                  value: Value,
+                                  next: yacordis::Next<'_, Value>|
+                      -> Result<Value, CordisError> {
+                    let (caller_ctx_id, _caller_guard) =
+                        session.register_caller_context(event_ctx.clone());
+                    session.invoke_middleware(cb.id(), mw_ctx_id, caller_ctx_id, value, |v| {
+                        next.call(v)
+                    })
+                };
                 let handle = if scope == "fiber" {
                     let emitter = ctx.fiber_events();
                     if prepend {

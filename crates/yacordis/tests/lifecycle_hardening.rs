@@ -139,7 +139,7 @@ fn concurrent_updates_are_serialized() {
             }
             _ => {}
         }
-        next(config)
+        next.call(config)
     })
     .expect("register update middleware");
 

@@ -423,7 +423,7 @@ fn update_does_not_commit_after_reentrant_dispose() {
                 target.dispose();
                 *observed_in_mw.lock().unwrap() = target.config();
             }
-            next(config)
+            next.call(config)
         })
         .expect("install middleware");
     assert!(handle.update(json!({ "n": 1 })).is_err());
@@ -447,7 +447,7 @@ fn reentrant_update_during_middleware_supersedes_outer_update() {
         if !once.swap(true, Ordering::SeqCst) {
             target.update(json!({ "uri": "pg://two" }))?;
         }
-        next(config)
+        next.call(config)
     })
     .expect("register middleware");
 
@@ -485,7 +485,7 @@ fn reentrant_replace_during_middleware_supersedes_outer_update() {
         if !once.swap(true, Ordering::SeqCst) {
             ctx.replace_component(old_for_mw.clone(), new_for_mw.clone())?;
         }
-        next(config)
+        next.call(config)
     })
     .expect("register middleware");
 
@@ -566,9 +566,9 @@ fn internal_update_transform_precedes_validation_and_survives_restart() {
     ctx.middleware("internal/update", move |_, config: Value, next| {
         count.fetch_add(1, Ordering::SeqCst);
         if let Some(alias) = config.get("alias").and_then(Value::as_str) {
-            return next(json!({ "uri": alias }));
+            return next.call(json!({ "uri": alias }));
         }
-        next(config)
+        next.call(config)
     })
     .expect("register middleware");
 

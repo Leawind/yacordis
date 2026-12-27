@@ -45,6 +45,11 @@ use yacordis::{Component, ComponentError, ComponentResult, Context, Disposer};
 /// The name under which [`TimerComponent`] provides [`TimerWheel`].
 pub const TIMER_SERVICE: &str = "timer";
 
+impl yacordis::ServiceSpec for TimerWheel {
+    const NAME: &'static str = TIMER_SERVICE;
+    type Value = TimerWheel;
+}
+
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Extract the message from a caught panic payload.

@@ -312,11 +312,11 @@ fn event_modes_emit_once_bail_waterfall_and_removal() {
 
     ctx.middleware("pipeline", |_, mut value, next| {
         value["extra"] = json!(true);
-        next(value)
+        next.call(value)
     })
     .expect("mw");
     ctx.middleware("pipeline", |_, value, next| {
-        next(json!({ "wrapped": value }))
+        next.call(json!({ "wrapped": value }))
     })
     .expect("mw2");
     let out = ctx

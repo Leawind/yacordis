@@ -111,7 +111,7 @@ unsafe extern "C" fn v_effect(ctx_handle: u64, label: RawBuffer, setup: Callback
         // Dropping `setup` releases the component-side state via Drop.
         return 0;
     };
-    let result = ctx.effect(&label, move |_| {
+    let result = ctx.effect(label, move |_| {
         let outcome = match setup.invoke("effect setup", ctx_handle, &Value::Null) {
             Invocation::Disposers(disposers) => EffectOutcome::Many(disposers),
             Invocation::Failed(message) => return Err(message.into()),

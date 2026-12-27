@@ -94,20 +94,20 @@ impl Component for Probe {
                 );
                 let current_mode = *mode.lock().unwrap();
                 match current_mode {
-                    Mode::Next => next(resolved),
+                    Mode::Next => next.call(resolved),
                     Mode::ShortCircuit => Ok(resolved),
                     Mode::FailBeforeNext => Err(CordisError::ComponentError(ComponentError::new(
                         "handler failed",
                     ))),
                     Mode::PanicBeforeNext => panic!("handler panic"),
                     Mode::FailAfterNext => {
-                        let _ = next(resolved)?;
+                        let _ = next.call(resolved)?;
                         Err(CordisError::ComponentError(ComponentError::new(
                             "handler failed after next",
                         )))
                     }
                     Mode::AcceptDownstreamThenFail => {
-                        let _ = next(resolved)?;
+                        let _ = next.call(resolved)?;
                         Err(CordisError::ComponentError(ComponentError::new(
                             "handler failed after accepting",
                         )))
@@ -117,14 +117,14 @@ impl Component for Probe {
                             let target = handle.lock().unwrap().clone().expect("fiber handle");
                             target.update(json!({ "uri": "pg://nested" }))?;
                         }
-                        next(resolved)
+                        next.call(resolved)
                     }
                     Mode::ReentrantDispose => {
                         if armed.swap(false, Ordering::SeqCst) {
                             let target = handle.lock().unwrap().clone().expect("fiber handle");
                             assert!(target.dispose());
                         }
-                        next(resolved)
+                        next.call(resolved)
                     }
                 }
             })?;

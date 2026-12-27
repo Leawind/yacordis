@@ -21,7 +21,7 @@ fn update_middleware_dies_with_its_fiber() {
                         let calls = calls.clone();
                         move |_, _config, next| {
                             calls.lock().unwrap().push("interceptor");
-                            next(json!({ "marked": true }))
+                            next.call(json!({ "marked": true }))
                         }
                     })?;
                     Ok(())
@@ -76,14 +76,14 @@ fn prepended_update_middleware_runs_first() {
                         let calls = calls.clone();
                         move |_, config: Value, next| {
                             calls.lock().unwrap().push("a");
-                            next(config)
+                            next.call(config)
                         }
                     })?;
                     let handle = ctx.middleware_prepend("internal/update", {
                         let calls = calls.clone();
                         move |_, config: Value, next| {
                             calls.lock().unwrap().push("b");
-                            next(config)
+                            next.call(config)
                         }
                     })?;
                     *dispose_b.lock().unwrap() = Some(handle);
@@ -91,14 +91,14 @@ fn prepended_update_middleware_runs_first() {
                         let calls = calls.clone();
                         move |_, config: Value, next| {
                             calls.lock().unwrap().push("c");
-                            next(config)
+                            next.call(config)
                         }
                     })?;
                     ctx.middleware_prepend("internal/update", {
                         let calls = calls.clone();
                         move |_, config: Value, next| {
                             calls.lock().unwrap().push("d");
-                            next(config)
+                            next.call(config)
                         }
                     })?;
                     Ok(())

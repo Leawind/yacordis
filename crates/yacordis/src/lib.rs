@@ -136,6 +136,7 @@
 
 mod component;
 mod context;
+mod cow_map;
 mod deps;
 mod diagnose;
 mod effect;
@@ -145,17 +146,19 @@ mod fiber;
 mod reflect;
 mod registry;
 mod schema;
+mod service;
 mod work;
 
-pub use component::{Component, Inject};
+pub use component::{Component, Inject, TypedAdapter, TypedComponent};
 pub use context::{Context, FiberHandle};
 pub use effect::{Disposer, EffectHandle, EffectOutcome};
 pub use error::{ComponentError, ComponentResult, CordisError};
-pub use events::{Event, EventEmitter};
+pub use events::{Cascade, Event, EventEmitter, NativeEvent, Next};
 pub use fiber::{FiberSnapshot, FiberState, FiberTransition};
 pub use schema::{Diagnostic, Schema, SchemaBuilder};
 pub use serde_json;
-pub use work::{CancellationToken, WorkHandle, WorkOutcome};
+pub use service::{InterceptableService, ServiceSpec};
+pub use work::{CancellationToken, WorkExecutor, WorkHandle, WorkOutcome};
 pub use yacordis_macros::component;
 
 /// Wait until every lifecycle operation in every runtime of this process
@@ -233,15 +236,16 @@ pub mod test_support {
 /// Ergonomic imports for typical hosts and components.
 pub mod prelude {
     pub use crate::component;
-    pub use crate::component::{Component, Inject};
+    pub use crate::component::{Component, Inject, TypedAdapter, TypedComponent};
     pub use crate::context::{Context, FiberHandle};
     pub use crate::effect::{Disposer, EffectHandle, EffectOutcome};
     pub use crate::error::{ComponentError, ComponentResult, CordisError};
-    pub use crate::events::{Event, EventEmitter};
+    pub use crate::events::{Cascade, Event, EventEmitter, NativeEvent, Next};
     pub use crate::executing_lifecycle_op;
     pub use crate::fiber::{FiberSnapshot, FiberState, FiberTransition};
     pub use crate::quiesce;
     pub use crate::schema::{Diagnostic, Schema, SchemaBuilder};
     pub use crate::serde_json;
-    pub use crate::work::{CancellationToken, WorkHandle, WorkOutcome};
+    pub use crate::service::{InterceptableService, ServiceSpec};
+    pub use crate::work::{CancellationToken, WorkExecutor, WorkHandle, WorkOutcome};
 }

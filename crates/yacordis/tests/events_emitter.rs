@@ -492,12 +492,12 @@ fn waterfall_skips_removed_and_defers_added_middleware() {
                             let log = log.clone();
                             move |_, value, next| {
                                 push(&log, "d");
-                                next(value)
+                                next.call(value)
                             }
                         })
                         .expect("add middleware mid-dispatch");
                 }
-                next(value)
+                next.call(value)
             }
         })
         .expect("middleware a");
@@ -506,7 +506,7 @@ fn waterfall_skips_removed_and_defers_added_middleware() {
             let log = log.clone();
             move |_, value, next| {
                 push(&log, "b");
-                next(value)
+                next.call(value)
             }
         })
         .expect("middleware b");
@@ -516,7 +516,7 @@ fn waterfall_skips_removed_and_defers_added_middleware() {
             let log = log.clone();
             move |_, value, next| {
                 push(&log, "c");
-                next(value)
+                next.call(value)
             }
         })
         .expect("middleware c");
@@ -657,7 +657,7 @@ fn fiber_events_do_not_cross_other_fibers() {
                 ctx.fiber_events()
                     .middleware("update", move |_, config, next| {
                         calls.lock().unwrap().push(tag);
-                        next(config)
+                        next.call(config)
                     })?;
                 Ok(())
             },
@@ -736,7 +736,7 @@ fn fiber_update_listener_is_removed_when_the_fiber_restarts() {
                     ctx.fiber_events()
                         .middleware("update", move |_, config, next| {
                             calls.fetch_add(1, Ordering::SeqCst);
-                            next(config)
+                            next.call(config)
                         })?;
                 }
                 Ok(())

@@ -10,16 +10,18 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use serde_json::{Value, json};
 
 use crate::component::{Component, Inject};
-use crate::context::{Context, Core};
-use crate::deps::DependencyState;
+use crate::context::{Context, Core, IsolateLabel, IsolateMap};
+use crate::deps::{CommittedMap, DependencyState};
 use crate::effect::{EffectHandle, ScopeGuard, run_component_apply};
 use crate::error::{ComponentError, CordisError};
 use crate::events;
@@ -159,11 +161,11 @@ pub(crate) mod lifecycle_trace {
 pub(crate) struct ServiceImpl {
     pub uid: u64,
     pub name: String,
-    pub value: Mutex<Arc<dyn Any + Send + Sync>>,
+    pub value: ArcSwap<Arc<dyn Any + Send + Sync>>,
     pub owner: Weak<Fiber>,
     pub owner_id: u64,
     pub owner_name: String,
-    pub label: crate::context::IsolateLabel,
+    pub label: IsolateLabel,
     /// Fibers whose committed execution holds this implementation.
     pub(crate) dependents: Mutex<HashSet<u64>>,
     pub(crate) dependents_signal: Condvar,
@@ -176,7 +178,11 @@ pub(crate) fn next_service_uid() -> u64 {
 
 impl ServiceImpl {
     pub fn get_value(&self) -> Arc<dyn Any + Send + Sync> {
-        self.value.lock().unwrap().clone()
+        Arc::clone(&**self.value.load())
+    }
+
+    pub fn set_value(&self, value: Arc<dyn Any + Send + Sync>) {
+        self.value.store(Arc::new(value));
     }
 
     pub(crate) fn add_dependent(&self, fiber_id: u64) {
@@ -214,6 +220,8 @@ pub(crate) struct FiberInner {
     /// Config resolved through the current component's schema. `None` when
     /// validation has not run or was rejected.
     pub resolved_config: Option<Value>,
+    /// Optional strongly-typed config cached by `Component::resolve_config`.
+    pub parsed_config: Option<Arc<dyn Any + Send + Sync>>,
     /// Validation rejection for `config` under the current component schema.
     pub config_error: Option<ComponentError>,
     /// Changes whenever `config` or the component is replaced, so a
@@ -266,6 +274,10 @@ pub(crate) struct FiberInner {
     /// A keep-alive unload cleared the execution and still has to re-stage
     /// dependencies and run any follow-up transition.
     pub rechecking: bool,
+    /// Accounting flags mirrored to `Core` atomic fast-path counters.
+    counted_pending_req: bool,
+    counted_provides: bool,
+    counted_committed: bool,
 }
 
 impl FiberInner {
@@ -351,42 +363,58 @@ impl FiberInner {
     }
 }
 
-/// Condition-variable-backed counter for pending lifecycle operations.
+/// Lock-free-fast-path counter for pending lifecycle operations.
 pub(crate) struct QuiesceCounter {
-    count: Mutex<i64>,
+    count: AtomicI64,
+    waiters: AtomicUsize,
+    wait_lock: Mutex<()>,
     signal: Condvar,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl QuiesceCounter {
     pub(crate) fn new() -> Self {
         Self {
-            count: Mutex::new(0),
+            count: AtomicI64::new(0),
+            waiters: AtomicUsize::new(0),
+            wait_lock: Mutex::new(()),
             signal: Condvar::new(),
         }
     }
 
     pub(crate) fn load(&self) -> i64 {
-        *self.count.lock().unwrap()
+        self.count.load(Ordering::SeqCst)
     }
 
     pub(crate) fn inc(&self) {
-        let mut count = self.count.lock().unwrap();
-        *count += 1;
+        self.count.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn dec(&self) {
-        let mut count = self.count.lock().unwrap();
-        *count -= 1;
-        if *count <= 0 {
+        if self.count.fetch_sub(1, Ordering::SeqCst) <= 1 && self.waiters.load(Ordering::SeqCst) > 0
+        {
+            let _guard = self.wait_lock.lock().unwrap();
             self.signal.notify_all();
         }
     }
 
     pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        if self.count.load(Ordering::SeqCst) <= 0 {
+            return true;
+        }
         let started = Instant::now();
-        let mut count = self.count.lock().unwrap();
+        let mut guard = self.wait_lock.lock().unwrap();
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter = WaiterGuard(&self.waiters);
         loop {
-            if *count <= 0 {
+            if self.count.load(Ordering::SeqCst) <= 0 {
                 return true;
             }
             let elapsed = started.elapsed();
@@ -396,8 +424,8 @@ impl QuiesceCounter {
             let remaining = timeout
                 .saturating_sub(elapsed)
                 .min(Duration::from_secs(3600));
-            let (guard, _) = self.signal.wait_timeout(count, remaining).unwrap();
-            count = guard;
+            let (next, _) = self.signal.wait_timeout(guard, remaining).unwrap();
+            guard = next;
         }
     }
 }
@@ -450,6 +478,192 @@ impl Drop for PendingOp {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum InterceptValue {
+    Json(Value),
+    Typed(Arc<dyn Any + Send + Sync>),
+}
+
+type InterceptStacks = HashMap<Arc<str>, Vec<(u64, InterceptValue)>>;
+type InterceptSnap = HashMap<Arc<str>, InterceptValue>;
+
+pub(crate) struct InterceptTable {
+    stacks: Mutex<InterceptStacks>,
+    snap: ArcSwap<InterceptSnap>,
+    entry_count: AtomicUsize,
+}
+
+impl Default for InterceptTable {
+    fn default() -> Self {
+        Self {
+            stacks: Mutex::new(HashMap::new()),
+            snap: ArcSwap::from_pointee(HashMap::new()),
+            entry_count: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl InterceptTable {
+    fn push(&self, name: Arc<str>, id: u64, value: InterceptValue) {
+        let mut stacks = self.stacks.lock().unwrap();
+        stacks
+            .entry(name.clone())
+            .or_default()
+            .push((id, value.clone()));
+        let mut next = (**self.snap.load()).clone();
+        next.insert(name, value);
+        self.snap.store(Arc::new(next));
+        self.entry_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn remove(&self, name: &str, id: u64) -> bool {
+        let mut stacks = self.stacks.lock().unwrap();
+        let Some(stack) = stacks.get_mut(name) else {
+            return false;
+        };
+        let before = stack.len();
+        stack.retain(|(entry_id, _)| *entry_id != id);
+        if stack.len() == before {
+            return false;
+        }
+        let mut next = (**self.snap.load()).clone();
+        if let Some((_, top)) = stack.last() {
+            next.insert(Arc::from(name), top.clone());
+        } else {
+            next.remove(name);
+            stacks.remove(name);
+        }
+        self.snap.store(Arc::new(next));
+        self.entry_count.fetch_sub(1, Ordering::AcqRel);
+        true
+    }
+
+    fn get_top(&self, name: &str) -> Option<InterceptValue> {
+        self.snap.load().get(name).cloned()
+    }
+}
+
+const BIT_STATE_MASK: u32 = 0b11;
+const BIT_READY: u32 = 1 << 2;
+const BIT_LIVE: u32 = 1 << 3;
+const BIT_DISPOSE_REQUESTED: u32 = 1 << 4;
+const BIT_HAS_PROVISIONS: u32 = 1 << 5;
+const BIT_HAS_COMMITTED: u32 = 1 << 6;
+
+fn pack_state_bits(inner: &FiberInner) -> u32 {
+    let state = match inner.state {
+        FiberState::Pending => 0,
+        FiberState::Active => 1,
+        FiberState::Failed => 2,
+        FiberState::Disposed => 3,
+    };
+    let mut bits = state;
+    if inner.is_ready() {
+        bits |= BIT_READY;
+    }
+    if inner.is_live() {
+        bits |= BIT_LIVE;
+    }
+    if inner.is_dispose_requested() {
+        bits |= BIT_DISPOSE_REQUESTED;
+    }
+    if !inner.provisions.is_empty() {
+        bits |= BIT_HAS_PROVISIONS;
+    }
+    if inner
+        .deps
+        .committed
+        .as_ref()
+        .is_some_and(|map| !map.is_empty())
+    {
+        bits |= BIT_HAS_COMMITTED;
+    }
+    bits
+}
+
+fn unpack_state(bits: u32) -> FiberState {
+    match bits & BIT_STATE_MASK {
+        0 => FiberState::Pending,
+        1 => FiberState::Active,
+        2 => FiberState::Failed,
+        _ => FiberState::Disposed,
+    }
+}
+
+pub(crate) struct FiberInnerGuard<'a> {
+    fiber: &'a Fiber,
+    guard: Option<MutexGuard<'a, FiberInner>>,
+}
+
+impl Deref for FiberInnerGuard<'_> {
+    type Target = FiberInner;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_deref().expect("guard alive")
+    }
+}
+
+impl DerefMut for FiberInnerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_deref_mut().expect("guard alive")
+    }
+}
+
+impl Drop for FiberInnerGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut guard) = self.guard.take() else {
+            return;
+        };
+        let has_nonempty_committed = guard
+            .deps
+            .committed
+            .as_ref()
+            .is_some_and(|map| !map.is_empty());
+        let old_committed = if guard.deps.take_committed_dirty() {
+            let next = if has_nonempty_committed {
+                guard.deps.committed.clone().map(Arc::new)
+            } else {
+                None
+            };
+            self.fiber.committed.swap(next)
+        } else {
+            None
+        };
+        let bits = pack_state_bits(&guard);
+        self.fiber.state_bits.store(bits, Ordering::Release);
+
+        let want_pending_req = guard.state == FiberState::Pending && guard.deps.has_required();
+        let want_provides = !guard.disposed && !guard.provides.is_empty();
+        let want_committed = has_nonempty_committed;
+
+        let pending_delta = want_pending_req as isize - guard.counted_pending_req as isize;
+        let provides_delta = want_provides as isize - guard.counted_provides as isize;
+        let committed_delta = want_committed as isize - guard.counted_committed as isize;
+        guard.counted_pending_req = want_pending_req;
+        guard.counted_provides = want_provides;
+        guard.counted_committed = want_committed;
+
+        drop(guard);
+        drop(old_committed);
+
+        if pending_delta != 0 || provides_delta != 0 || committed_delta != 0 {
+            if let Some(core) = self.fiber.core.get().and_then(Weak::upgrade) {
+                adjust_counter(&core.pending_required_fibers, pending_delta);
+                adjust_counter(&core.declared_provides_fibers, provides_delta);
+                adjust_counter(&core.active_committed_fibers, committed_delta);
+            }
+        }
+    }
+}
+
+fn adjust_counter(counter: &AtomicUsize, delta: isize) {
+    if delta > 0 {
+        counter.fetch_add(delta as usize, Ordering::AcqRel);
+    } else if delta < 0 {
+        counter.fetch_sub((-delta) as usize, Ordering::AcqRel);
+    }
+}
+
 pub(crate) struct Fiber {
     pub id: u64,
     pub name: String,
@@ -462,6 +676,11 @@ pub(crate) struct Fiber {
     /// here would form a cycle no `Arc` can collect).
     pub core: OnceLock<Weak<Core>>,
     pub inner: Mutex<FiberInner>,
+    /// Lock-free projection of `FiberInner` state flags, kept in sync by
+    /// `FiberInnerGuard::drop`.
+    state_bits: AtomicU32,
+    /// Lock-free projection of `FiberInner::deps.committed`.
+    committed: ArcSwapOption<CommittedMap>,
     /// Serializes lifecycle ops on this fiber. `busy` + the deferred queue
     /// live under one lock so a racer can never push an op after the
     /// holder released the flag without it being drained (lost wakeup).
@@ -476,14 +695,15 @@ pub(crate) struct Fiber {
     /// completes.
     settle_signal: Condvar,
     /// The isolation group map this fiber was installed under.
-    pub(crate) isolate: Arc<crate::context::IsolateMap>,
-    /// Service intercept overrides: name → stacked `(id, JSON value)`
-    /// entries, top entry merged nearest-fiber-first over the provided base
-    /// at resolution time. Entries are effects; unload removes only its own.
-    pub(crate) intercepts: Mutex<HashMap<String, Vec<(u64, Value)>>>,
-    /// This fiber's own event source, carrying its `update` middleware
-    /// chain. Kept per fiber so update handlers never cross fibers.
-    pub(crate) events: Arc<events::EventBus>,
+    pub(crate) isolate: IsolateMap,
+    /// Lazily-allocated intercept table for JSON and typed service overrides.
+    intercepts: OnceLock<InterceptTable>,
+    has_intercepts: AtomicBool,
+    /// Lazily-allocated per-fiber event source carrying its `update` chain.
+    events: OnceLock<Arc<events::EventBus>>,
+    /// Set when any effect owned by this fiber finishes early so the next
+    /// push prunes spent entries in O(1) amortized time.
+    batches_dirty: AtomicBool,
 }
 
 struct QueuedOp {
@@ -742,6 +962,7 @@ fn fresh_inner(
         state,
         config,
         resolved_config,
+        parsed_config: None,
         config_error: None,
         config_revision: 0,
         epoch: if matches!(state, FiberState::Active) {
@@ -767,6 +988,9 @@ fn fresh_inner(
         deferred_dispose: false,
         updating: 0,
         rechecking: false,
+        counted_pending_req: false,
+        counted_provides: false,
+        counted_committed: false,
     }
 }
 
@@ -776,17 +1000,11 @@ fn update_superseded_error() -> CordisError {
     ))
 }
 
-fn resolve_component_config(component: &Arc<dyn Component>, raw: &Value) -> Result<Value, String> {
-    match component.schema() {
-        Some(schema) => schema.resolve(raw).map_err(|diagnostics| {
-            diagnostics
-                .iter()
-                .map(|d| d.to_string())
-                .collect::<Vec<_>>()
-                .join("; ")
-        }),
-        None => Ok(raw.clone()),
-    }
+fn resolve_component_config(
+    component: &Arc<dyn Component>,
+    raw: &Value,
+) -> Result<(Value, Option<Arc<dyn Any + Send + Sync>>), String> {
+    component.resolve_config(raw)
 }
 
 /// Live `Fiber` allocations: residue tests assert this returns to its
@@ -796,6 +1014,26 @@ pub(crate) static LIVE_FIBERS: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for Fiber {
     fn drop(&mut self) {
+        self.committed.store(None);
+        if let Some(core) = self.core.get().and_then(Weak::upgrade) {
+            let inner = self.inner.get_mut().unwrap();
+            if inner.counted_pending_req {
+                core.pending_required_fibers.fetch_sub(1, Ordering::AcqRel);
+            }
+            if inner.counted_provides {
+                core.declared_provides_fibers.fetch_sub(1, Ordering::AcqRel);
+            }
+            if inner.counted_committed {
+                core.active_committed_fibers.fetch_sub(1, Ordering::AcqRel);
+            }
+            if let Some(table) = self.intercepts.get() {
+                let remaining = table.entry_count.swap(0, Ordering::AcqRel);
+                if remaining > 0 {
+                    core.active_intercept_entries
+                        .fetch_sub(remaining, Ordering::AcqRel);
+                }
+            }
+        }
         LIVE_FIBERS.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -803,6 +1041,15 @@ impl Drop for Fiber {
 impl Fiber {
     pub(crate) fn new_root() -> Arc<Fiber> {
         LIVE_FIBERS.fetch_add(1, Ordering::Relaxed);
+        let inner = fresh_inner(
+            0,
+            FiberState::Active,
+            Value::Null,
+            None,
+            Inject::none(),
+            Vec::new(),
+        );
+        let bits = pack_state_bits(&inner);
         Arc::new_cyclic(|weak| Fiber {
             id: 0,
             name: "root".into(),
@@ -810,27 +1057,24 @@ impl Fiber {
             runtime: RwLock::new(None),
             self_weak: OnceLock::from(weak.clone()),
             core: OnceLock::new(),
-            inner: Mutex::new(fresh_inner(
-                0,
-                FiberState::Active,
-                Value::Null,
-                None,
-                Inject::none(),
-                Vec::new(),
-            )),
+            inner: Mutex::new(inner),
+            state_bits: AtomicU32::new(bits),
+            committed: ArcSwapOption::from(None),
             schedule: Mutex::new(ScheduleState::default()),
             scheduling: AtomicBool::new(false),
             lifecycle: LifecycleGate::new(),
             settle_signal: Condvar::new(),
-            isolate: Arc::new(crate::context::IsolateMap::default()),
-            intercepts: Mutex::new(HashMap::new()),
-            events: events::EventBus::new(),
+            isolate: IsolateMap::default(),
+            intercepts: OnceLock::new(),
+            has_intercepts: AtomicBool::new(false),
+            events: OnceLock::new(),
+            batches_dirty: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn install(
         core: &Arc<Core>,
-        isolate: Arc<crate::context::IsolateMap>,
+        isolate: IsolateMap,
         parent: Weak<Fiber>,
         component: Arc<dyn Component>,
         config: Value,
@@ -840,6 +1084,23 @@ impl Fiber {
         let provides = component.provides();
         let id = core.next_fiber_id();
         LIVE_FIBERS.fetch_add(1, Ordering::Relaxed);
+        let mut inner = fresh_inner(
+            id,
+            FiberState::Pending,
+            config,
+            Some(component),
+            inject,
+            provides,
+        );
+        let bits = pack_state_bits(&inner);
+        if inner.state == FiberState::Pending && inner.deps.has_required() {
+            inner.counted_pending_req = true;
+            core.pending_required_fibers.fetch_add(1, Ordering::AcqRel);
+        }
+        if !inner.provides.is_empty() {
+            inner.counted_provides = true;
+            core.declared_provides_fibers.fetch_add(1, Ordering::AcqRel);
+        }
         let fiber = Arc::new_cyclic(|weak| Fiber {
             id,
             name,
@@ -847,24 +1108,74 @@ impl Fiber {
             runtime: RwLock::new(None),
             self_weak: OnceLock::from(weak.clone()),
             core: OnceLock::new(),
-            inner: Mutex::new(fresh_inner(
-                id,
-                FiberState::Pending,
-                config,
-                Some(component),
-                inject,
-                provides,
-            )),
+            inner: Mutex::new(inner),
+            state_bits: AtomicU32::new(bits),
+            committed: ArcSwapOption::from(None),
             schedule: Mutex::new(ScheduleState::default()),
             scheduling: AtomicBool::new(false),
             lifecycle: LifecycleGate::new(),
             settle_signal: Condvar::new(),
             isolate,
-            intercepts: Mutex::new(HashMap::new()),
-            events: events::EventBus::new(),
+            intercepts: OnceLock::new(),
+            has_intercepts: AtomicBool::new(false),
+            events: OnceLock::new(),
+            batches_dirty: AtomicBool::new(false),
         });
         let _ = fiber.core.set(Arc::downgrade(core));
         fiber
+    }
+
+    pub(crate) fn lock_inner(&self) -> FiberInnerGuard<'_> {
+        FiberInnerGuard {
+            fiber: self,
+            guard: Some(self.inner.lock().unwrap()),
+        }
+    }
+
+    pub(crate) fn events(&self) -> Arc<events::EventBus> {
+        self.events.get_or_init(events::EventBus::new).clone()
+    }
+
+    pub(crate) fn events_if_init(&self) -> Option<&Arc<events::EventBus>> {
+        self.events.get()
+    }
+
+    pub(crate) fn push_intercept(
+        &self,
+        core: &Arc<Core>,
+        name: Arc<str>,
+        id: u64,
+        value: InterceptValue,
+    ) {
+        let table = self.intercepts.get_or_init(InterceptTable::default);
+        table.push(name, id, value);
+        self.has_intercepts.store(true, Ordering::Release);
+        core.active_intercept_entries.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn remove_intercept(&self, core: Option<&Core>, name: &str, id: u64) {
+        let Some(table) = self.intercepts.get() else {
+            return;
+        };
+        if table.remove(name, id) {
+            if table.entry_count.load(Ordering::Acquire) == 0 {
+                self.has_intercepts.store(false, Ordering::Release);
+            }
+            if let Some(core) = core {
+                core.active_intercept_entries.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    pub(crate) fn get_intercept(&self, name: &str) -> Option<InterceptValue> {
+        if !self.has_intercepts.load(Ordering::Acquire) {
+            return None;
+        }
+        self.intercepts.get()?.get_top(name)
+    }
+
+    pub(crate) fn has_provisions(&self) -> bool {
+        (self.state_bits.load(Ordering::Acquire) & BIT_HAS_PROVISIONS) != 0
     }
 
     pub fn id(&self) -> u64 {
@@ -910,22 +1221,22 @@ impl Fiber {
     }
 
     pub(crate) fn state(&self) -> FiberState {
-        self.inner.lock().unwrap().state
+        unpack_state(self.state_bits.load(Ordering::Acquire))
     }
 
     /// Whether this fiber accepts new effects and tasks.
     pub(crate) fn is_live(&self) -> bool {
-        self.inner.lock().unwrap().is_live()
+        (self.state_bits.load(Ordering::Acquire) & BIT_LIVE) != 0
     }
 
     /// Whether this fiber currently provides its services.
     pub(crate) fn is_ready(&self) -> bool {
-        self.inner.lock().unwrap().is_ready()
+        (self.state_bits.load(Ordering::Acquire) & BIT_READY) != 0
     }
 
     /// Whether disposal has been requested or performed.
     pub(crate) fn is_disposed(&self) -> bool {
-        self.inner.lock().unwrap().is_dispose_requested()
+        (self.state_bits.load(Ordering::Acquire) & BIT_DISPOSE_REQUESTED) != 0
     }
 
     /// Current lifecycle snapshot.
@@ -984,7 +1295,7 @@ impl Fiber {
 
     /// Mark an in-flight synchronous update/restart until the guard drops.
     fn begin_update(&self) -> UpdateGuard<'_> {
-        self.inner.lock().unwrap().updating += 1;
+        self.lock_inner().updating += 1;
         UpdateGuard { fiber: self }
     }
 
@@ -993,7 +1304,7 @@ impl Fiber {
             return;
         }
         let cleared = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.rechecking {
                 inner.rechecking = false;
                 true
@@ -1009,13 +1320,8 @@ impl Fiber {
     /// Record a service provision. Pending-body provisions are announced once
     /// the fiber activates; active provisions notify immediately from
     /// `provide` itself.
-    pub(crate) fn note_provided(
-        &self,
-        name: &str,
-        label: crate::context::IsolateLabel,
-        impl_: Arc<ServiceImpl>,
-    ) {
-        let mut inner = self.inner.lock().unwrap();
+    pub(crate) fn note_provided(&self, name: &str, label: IsolateLabel, impl_: Arc<ServiceImpl>) {
+        let mut inner = self.lock_inner();
         inner
             .provisions
             .retain(|existing| !Arc::ptr_eq(existing, &impl_));
@@ -1027,13 +1333,13 @@ impl Fiber {
 
     /// Drop one provision record when its provide effect is disposed.
     pub(crate) fn note_withdrawn(&self, impl_: &Arc<ServiceImpl>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner
             .provisions
             .retain(|existing| !Arc::ptr_eq(existing, impl_));
         inner
             .provided
-            .retain(|(name, label)| name != &impl_.name || label != &impl_.label);
+            .retain(|(name, label)| name != &impl_.name || *label != impl_.label);
     }
 
     /// Resolve a service from this fiber's own views: its live provisions
@@ -1042,20 +1348,20 @@ impl Fiber {
     pub(crate) fn resolve_own_impl(
         &self,
         name: &str,
-        label: &crate::context::IsolateLabel,
+        label: IsolateLabel,
     ) -> Option<Arc<ServiceImpl>> {
-        let inner = self.inner.lock().unwrap();
-        if let Some(impl_) = inner
-            .provisions
-            .iter()
-            .rev()
-            .find(|impl_| impl_.name == name && impl_.label == *label)
-        {
-            return Some(impl_.clone());
+        if self.has_provisions() {
+            let inner = self.inner.lock().unwrap();
+            if let Some(impl_) = inner
+                .provisions
+                .iter()
+                .rev()
+                .find(|impl_| impl_.name == name && impl_.label == label)
+            {
+                return Some(impl_.clone());
+            }
         }
-        let committed = inner.deps.committed.as_ref()?;
-        let impl_ = committed.get(name)?;
-        (impl_.label == *label).then(|| impl_.clone())
+        self.resolve_committed_impl(name, label)
     }
 
     /// Resolve a required binding inherited from an ancestor execution. Only
@@ -1064,12 +1370,12 @@ impl Fiber {
     pub(crate) fn resolve_committed_impl(
         &self,
         name: &str,
-        label: &crate::context::IsolateLabel,
+        label: IsolateLabel,
     ) -> Option<Arc<ServiceImpl>> {
-        let inner = self.inner.lock().unwrap();
-        let committed = inner.deps.committed.as_ref()?;
-        let impl_ = committed.get(name)?;
-        (impl_.label == *label).then(|| impl_.clone())
+        let committed = self.committed.load();
+        let map = committed.as_ref()?;
+        let impl_ = map.get(name)?;
+        (impl_.label == label).then(|| impl_.clone())
     }
 
     pub(crate) fn refresh_ops(&self) -> Vec<(Arc<Fiber>, Op)> {
@@ -1083,18 +1389,19 @@ impl Fiber {
 
     /// Append an effect batch to this fiber's effect list. If the fiber is
     /// going away, the effect is reverted immediately.
+    pub(crate) fn mark_batches_dirty(&self) {
+        self.batches_dirty.store(true, Ordering::Release);
+    }
+
     pub(crate) fn push_effect_batch(&self, handle: EffectHandle) {
         let revert_now = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.disposed || inner.unloading {
                 true
             } else {
-                // Spent entries are dead weight: an effect disposed early
-                // keeps its slot otherwise until the fiber unloads. Cordis
-                // deletes an entry from the parent's list at dispose time
-                // (`DisposableList.push` returns a cancel closure); this
-                // prune is that model's lazy variant.
-                inner.batches.retain(|batched| !batched.is_finished());
+                if self.batches_dirty.swap(false, Ordering::AcqRel) {
+                    inner.batches.retain(|batched| !batched.is_finished());
+                }
                 inner.batches.push(handle.clone());
                 false
             }
@@ -1105,7 +1412,10 @@ impl Fiber {
     }
 
     pub(crate) fn prune_finished_batches(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        if !self.batches_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut inner = self.lock_inner();
         inner.batches.retain(|batched| !batched.is_finished());
     }
 
@@ -1132,7 +1442,7 @@ impl Fiber {
 
     fn resolve_staged_impl(&self, core: &Arc<Core>, name: &str) -> Option<Arc<ServiceImpl>> {
         let label = self.isolate.label(name);
-        let impl_ = core.store_impl(name, &label)?;
+        let impl_ = core.store_impl(name, label)?;
         let owner = impl_.owner.upgrade()?;
         (owner.id == self.id || owner.is_ready()).then_some(impl_)
     }
@@ -1162,7 +1472,7 @@ impl Fiber {
         }
         let mut deferred: Vec<Arc<ServiceImpl>> = Vec::new();
         let changed = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.disposed {
                 false
             } else {
@@ -1196,12 +1506,19 @@ impl Fiber {
 
     /// Commit a validated config result if the fiber is still alive and the
     /// config/component revision it was computed for is current.
-    fn record_config_valid(&self, revision: u64, resolved: Value, clear_error: bool) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+    fn record_config_valid(
+        &self,
+        revision: u64,
+        resolved: Value,
+        parsed: Option<Arc<dyn Any + Send + Sync>>,
+        clear_error: bool,
+    ) -> bool {
+        let mut inner = self.lock_inner();
         if inner.is_disposing() || inner.config_revision != revision {
             return false;
         }
         inner.resolved_config = Some(resolved);
+        inner.parsed_config = parsed;
         inner.config_error = None;
         if clear_error {
             inner.error = None;
@@ -1229,7 +1546,7 @@ impl Fiber {
         }
         let mut deferred = Vec::new();
         let old_state = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.is_disposing() {
                 return false;
             }
@@ -1239,6 +1556,7 @@ impl Fiber {
                 return false;
             }
             inner.resolved_config = None;
+            inner.parsed_config = None;
             inner.config_error = Some(ComponentError::new(full));
             inner.epoch = None;
             deferred.push(std::mem::take(&mut inner.deps.staged));
@@ -1292,7 +1610,7 @@ impl Fiber {
         let _lifecycle = self.lifecycle.enter();
         let mut deferred_staged = Vec::new();
         let (old_names, new_names) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.disposed {
                 return Err(CordisError::InactiveContext {
                     action: "set inject on a fiber",
@@ -1322,8 +1640,8 @@ impl Fiber {
     /// Recompute the lifecycle target from the staged/committed views. Returns
     /// ops to drive when a transition is due.
     fn refresh(&self) -> Vec<(Arc<Fiber>, Op)> {
-        let mut deferred: Vec<HashMap<String, Arc<ServiceImpl>>> = Vec::new();
-        let mut inner = self.inner.lock().unwrap();
+        let mut deferred: Vec<CommittedMap> = Vec::new();
+        let mut inner = self.lock_inner();
         if inner.is_dispose_requested()
             || inner.error.is_some()
             || inner.config_error.is_some()
@@ -1419,8 +1737,8 @@ impl Fiber {
         };
         if let Some(component) = component {
             match resolve_component_config(&component, &raw) {
-                Ok(resolved) => {
-                    if !self.record_config_valid(revision, resolved, true) {
+                Ok((resolved, parsed)) => {
+                    if !self.record_config_valid(revision, resolved, parsed, true) {
                         return;
                     }
                 }
@@ -1453,8 +1771,8 @@ impl Fiber {
 
     fn reload(&self, core: &Arc<Core>) {
         self.revalidate(core);
-        let (component, config) = {
-            let mut inner = self.inner.lock().unwrap();
+        let (component, config, parsed) = {
+            let mut inner = self.lock_inner();
             if inner.is_disposing()
                 || inner.error.is_some()
                 || inner.config_error.is_some()
@@ -1467,12 +1785,12 @@ impl Fiber {
                 return;
             };
             inner.provided.clear();
-            (inner.component.clone(), config)
+            (inner.component.clone(), config, inner.parsed_config.clone())
         };
         let Some(component) = component else { return };
         lifecycle_trace::trace("reload-enter", self);
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.is_disposing()
                 || inner.error.is_some()
                 || inner.config_error.is_some()
@@ -1495,10 +1813,10 @@ impl Fiber {
 
         let ctx = self.ctx().clone();
         let (batch, result) = ScopeGuard::collect(&self.strong(), || {
-            run_component_apply(&component, &ctx, &config)
+            run_component_apply(&component, &ctx, &config, parsed.as_deref())
         });
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             inner.loading = false;
             if result.is_err() {
                 // Failure rollback drains work next: cancel the execution
@@ -1527,7 +1845,7 @@ impl Fiber {
                 let _ = self.stage_services(core, &names);
                 let mut deferred = Vec::new();
                 let (old_state, activated, abandoning) = {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.lock_inner();
                     inner.finishing = false;
                     if inner.is_disposing() {
                         inner.provided.clear();
@@ -1570,8 +1888,8 @@ impl Fiber {
                     }
                     // Activate dependents waiting on the services we provide.
                     if activated {
-                        let provided: Vec<(String, crate::context::IsolateLabel)> = {
-                            let mut inner = self.inner.lock().unwrap();
+                        let provided: Vec<(String, IsolateLabel)> = {
+                            let mut inner = self.lock_inner();
                             std::mem::take(&mut inner.provided)
                         };
                         if !provided.is_empty() {
@@ -1595,7 +1913,7 @@ impl Fiber {
                 // `inner.batches` / `inner.provisions`; withdraw and revert
                 // them before the fiber is published as Failed.
                 let (provisions, extra_batches) = {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.lock_inner();
                     (inner.provisions.clone(), std::mem::take(&mut inner.batches))
                 };
                 let touched = crate::reflect::withdraw_provisions(core, &provisions);
@@ -1618,7 +1936,7 @@ impl Fiber {
                 let mut deferred_provisions: Vec<Arc<ServiceImpl>> = Vec::new();
                 let mut deferred = Vec::new();
                 let old_state = {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.lock_inner();
                     inner.finishing = false;
                     inner.epoch = None;
                     inner.unloading = false;
@@ -1654,7 +1972,7 @@ impl Fiber {
     /// scope once the owning operation is no longer unwinding.
     fn finish_deferred_dispose(&self, core: &Arc<Core>) {
         let deferred = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.deferred_dispose && !inner.disposed {
                 inner.deferred_dispose = false;
                 true
@@ -1702,7 +2020,7 @@ impl Fiber {
 
     fn unload(&self, core: &Arc<Core>, keep_alive: bool) {
         let batches = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.unloading {
                 return;
             }
@@ -1753,7 +2071,7 @@ impl Fiber {
             let mut deferred_provisions: Vec<Arc<ServiceImpl>> = Vec::new();
             let mut deferred_views = Vec::new();
             let result = {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.lock_inner();
                 inner.unloading = false;
                 deferred_provisions.append(&mut inner.provisions);
                 inner.provided.clear();
@@ -1796,7 +2114,7 @@ impl Fiber {
         let in_fiber_lifecycle = !active_fiber_lifecycles().is_empty();
         let mut early_return = false;
         let deferred = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.disposed || inner.deferred_dispose {
                 if owns_gate || own_callback || in_fiber_lifecycle {
                     return false;
@@ -1842,7 +2160,7 @@ impl Fiber {
 
     fn finalize_dispose(&self, core: &Arc<Core>) -> bool {
         let (disposal, old_state, batches) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.disposed || inner.unloading {
                 return false;
             }
@@ -1882,6 +2200,9 @@ impl Fiber {
         // which returns early above.
         if let Some(handle) = disposal {
             handle.dispose();
+            if let Some(parent) = self.parent.as_ref().and_then(Weak::upgrade) {
+                parent.prune_finished_batches();
+            }
         }
         lifecycle_trace::trace("dispose", self);
         crate::registry::remove_fiber(core, &self.strong());
@@ -1912,7 +2233,7 @@ impl Fiber {
             LeavePending(Option<FiberState>),
         }
         let action = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.is_disposing() {
                 return Err(CordisError::InactiveContext {
                     action: "restart a fiber",
@@ -1988,7 +2309,7 @@ impl Fiber {
         }
         let mut deferred = Vec::new();
         let old_state = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.is_disposing() {
                 return CordisError::InactiveContext {
                     action: "update a fiber",
@@ -2073,10 +2394,10 @@ impl Fiber {
             }
         }
         let component = self.inner.lock().unwrap().component.clone();
-        let resolved = match component {
+        let (resolved, parsed) = match component {
             Some(component) => resolve_component_config(&component, &config)
                 .map_err(|message| CordisError::ComponentError(ComponentError(message.into())))?,
-            None => config.clone(),
+            None => (config.clone(), None),
         };
         let active = {
             let inner = self.inner.lock().unwrap();
@@ -2096,7 +2417,7 @@ impl Fiber {
         // Epoch, service state and the execution signal stay untouched so a
         // short-circuiting local handler preserves them.
         let accepted_revision = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.is_disposing() {
                 return Err(CordisError::InactiveContext {
                     action: "update a fiber",
@@ -2108,6 +2429,7 @@ impl Fiber {
             }
             inner.config = config;
             inner.resolved_config = Some(resolved.clone());
+            inner.parsed_config = parsed;
             inner.config_error = None;
             inner.error = None;
             inner.config_revision = inner.config_revision.wrapping_add(1);
@@ -2192,7 +2514,7 @@ impl Fiber {
         let new_provides = new.provides();
         let mut deferred_staged = Vec::new();
         let (old_names, new_names, old_component) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.is_disposing() {
                 return Err(CordisError::InactiveContext {
                     action: "replace a disposed fiber",
@@ -2226,6 +2548,7 @@ impl Fiber {
             inner.error = None;
             inner.config_error = None;
             inner.resolved_config = None;
+            inner.parsed_config = None;
             inner.epoch = None;
             inner.config_revision = inner.config_revision.wrapping_add(1);
             let new_names = inner.deps.inject_names();
@@ -2259,8 +2582,8 @@ impl Fiber {
         // Revalidate the retained raw config against the replacement's
         // schema; resolved defaults from the old schema are never reused.
         match resolve_component_config(&component, &raw) {
-            Ok(resolved) => {
-                if !self.record_config_valid(revision, resolved, true) {
+            Ok((resolved, parsed)) => {
+                if !self.record_config_valid(revision, resolved, parsed, true) {
                     if self.lifecycle_blocked() {
                         return Err(CordisError::InactiveContext {
                             action: "replace a disposed fiber",

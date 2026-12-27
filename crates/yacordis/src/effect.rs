@@ -12,7 +12,9 @@
 //! strict reverse registration order.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, ThreadId};
 
@@ -105,36 +107,37 @@ pub(crate) fn panic_message(payload: &Box<dyn Any + Send>) -> String {
 }
 
 #[derive(Default)]
-struct DisposeStatus {
+struct EffectData {
+    disposers: Vec<Disposer>,
     started: bool,
     finished: bool,
     owner: Option<ThreadId>,
 }
 
-struct EffectState {
-    status: Mutex<DisposeStatus>,
+struct EffectInner {
+    data: Mutex<EffectData>,
     signal: Condvar,
+    started: AtomicBool,
+    finished: AtomicBool,
+    label: Cow<'static, str>,
+    fiber: Weak<Fiber>,
 }
 
-impl EffectState {
-    fn new() -> Self {
-        Self {
-            status: Mutex::new(DisposeStatus::default()),
-            signal: Condvar::new(),
-        }
-    }
+struct FinishGuard<'a> {
+    inner: &'a EffectInner,
 }
 
-struct FinishGuard {
-    state: Arc<EffectState>,
-}
-
-impl Drop for FinishGuard {
+impl Drop for FinishGuard<'_> {
     fn drop(&mut self) {
-        let mut status = self.state.status.lock().unwrap();
-        status.finished = true;
-        status.owner = None;
-        self.state.signal.notify_all();
+        let mut data = self.inner.data.lock().unwrap();
+        data.finished = true;
+        data.owner = None;
+        self.inner.finished.store(true, Ordering::Release);
+        self.inner.signal.notify_all();
+        drop(data);
+        if let Some(fiber) = self.inner.fiber.upgrade() {
+            fiber.mark_batches_dirty();
+        }
     }
 }
 
@@ -146,35 +149,36 @@ impl Drop for FinishGuard {
 /// nothing: the effect has already been reverted.
 #[derive(Clone)]
 pub struct EffectHandle {
-    batch: Arc<Mutex<Vec<Disposer>>>,
-    state: Arc<EffectState>,
-    label: Arc<str>,
-    fiber: Weak<Fiber>,
+    inner: Arc<EffectInner>,
 }
 
 impl EffectHandle {
-    pub(crate) fn new(label: impl Into<String>, fiber: &Arc<Fiber>) -> Self {
+    pub(crate) fn new(label: impl Into<Cow<'static, str>>, fiber: &Arc<Fiber>) -> Self {
         Self {
-            batch: Arc::new(Mutex::new(Vec::new())),
-            state: Arc::new(EffectState::new()),
-            label: Arc::from(label.into().as_str()),
-            fiber: Arc::downgrade(fiber),
+            inner: Arc::new(EffectInner {
+                data: Mutex::new(EffectData::default()),
+                signal: Condvar::new(),
+                started: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                label: label.into(),
+                fiber: Arc::downgrade(fiber),
+            }),
         }
     }
 
     /// The label this effect was registered with.
     pub fn label(&self) -> &str {
-        &self.label
+        &self.inner.label
     }
 
     /// Whether this effect has not been disposed yet.
     pub fn is_alive(&self) -> bool {
-        !self.state.status.lock().unwrap().started
+        !self.inner.started.load(Ordering::Acquire)
     }
 
     /// Whether the teardown has finished.
     pub(crate) fn is_finished(&self) -> bool {
-        self.state.status.lock().unwrap().finished
+        self.inner.finished.load(Ordering::Acquire)
     }
 
     /// Run this effect's disposers in reverse order and wait for a
@@ -182,33 +186,34 @@ impl EffectHandle {
     /// isolated; once all have run, their failures are reported through
     /// the component error event.
     pub fn dispose(&self) {
-        let me = thread::current().id();
-        {
-            let mut status = self.state.status.lock().unwrap();
-            loop {
-                if status.finished {
-                    return;
-                }
-                if !status.started {
-                    status.started = true;
-                    status.owner = Some(me);
-                    break;
-                }
-                if status.owner == Some(me) {
-                    return;
-                }
-                status = self.state.signal.wait(status).unwrap();
-            }
+        if self.inner.finished.load(Ordering::Acquire) {
+            return;
         }
-        let _finish = FinishGuard {
-            state: self.state.clone(),
+        let me = thread::current().id();
+        let disposers = {
+            let mut data = self.inner.data.lock().unwrap();
+            loop {
+                if data.finished {
+                    return;
+                }
+                if !data.started {
+                    data.started = true;
+                    data.owner = Some(me);
+                    self.inner.started.store(true, Ordering::Release);
+                    break std::mem::take(&mut data.disposers);
+                }
+                if data.owner == Some(me) {
+                    return;
+                }
+                data = self.inner.signal.wait(data).unwrap();
+            }
         };
-        let disposers = self.batch.lock().unwrap().drain(..).collect::<Vec<_>>();
+        let _finish = FinishGuard { inner: &self.inner };
         let errors = run_disposers(disposers);
         if errors.is_empty() {
             return;
         }
-        let Some(fiber) = self.fiber.upgrade() else {
+        let Some(fiber) = self.inner.fiber.upgrade() else {
             return;
         };
         let detail = if errors.len() == 1 {
@@ -220,23 +225,28 @@ impl EffectHandle {
         crate::registry::report_error(
             &ctx.core,
             &fiber,
-            format!("disposers of effect `{}` failed: {detail}", self.label),
+            format!(
+                "disposers of effect `{}` failed: {detail}",
+                self.inner.label
+            ),
         );
     }
 
     pub(crate) fn push(&self, disposer: Disposer) {
-        self.batch.lock().unwrap().push(disposer);
+        self.inner.data.lock().unwrap().disposers.push(disposer);
     }
 
     pub(crate) fn push_all(&self, disposers: Vec<Disposer>) {
-        self.batch.lock().unwrap().extend(disposers);
+        if !disposers.is_empty() {
+            self.inner.data.lock().unwrap().disposers.extend(disposers);
+        }
     }
 }
 
 impl std::fmt::Debug for EffectHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EffectHandle")
-            .field("label", &self.label)
+            .field("label", &self.inner.label)
             .field("alive", &self.is_alive())
             .finish()
     }
@@ -248,20 +258,20 @@ impl std::fmt::Debug for EffectHandle {
 /// it on the same thread.
 struct EffectScope {
     fiber_id: u64,
-    batch: Arc<Mutex<Vec<Disposer>>>,
+    handle: EffectHandle,
 }
 
 thread_local! {
     static SCOPES: RefCell<Vec<EffectScope>> = const { RefCell::new(Vec::new()) };
 }
 
-fn innermost_scope_of(fiber_id: u64) -> Option<Arc<Mutex<Vec<Disposer>>>> {
+fn innermost_scope_of(fiber_id: u64) -> Option<EffectHandle> {
     SCOPES.with(|s| {
         s.borrow()
             .iter()
             .rev()
             .find(|scope| scope.fiber_id == fiber_id)
-            .map(|scope| scope.batch.clone())
+            .map(|scope| scope.handle.clone())
     })
 }
 
@@ -270,12 +280,9 @@ fn innermost_scope_of(fiber_id: u64) -> Option<Arc<Mutex<Vec<Disposer>>>> {
 /// list.
 pub(crate) fn attach_effect(fiber: &Arc<Fiber>, handle: EffectHandle) {
     match innermost_scope_of(fiber.id()) {
-        Some(batch) => {
+        Some(enclosing) => {
             let claimed = handle.clone();
-            batch
-                .lock()
-                .unwrap()
-                .push(Box::new(move || claimed.dispose()));
+            enclosing.push(Box::new(move || claimed.dispose()));
         }
         None => fiber.push_effect_batch(handle),
     }
@@ -291,7 +298,7 @@ impl ScopeGuard {
         SCOPES.with(|s| {
             s.borrow_mut().push(EffectScope {
                 fiber_id: fiber.id(),
-                batch: handle.batch.clone(),
+                handle: handle.clone(),
             });
         });
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
@@ -314,9 +321,10 @@ pub(crate) fn run_component_apply(
     component: &Arc<dyn Component>,
     ctx: &Context,
     config: &Value,
+    parsed: Option<&(dyn Any + Send + Sync)>,
 ) -> Result<(), ComponentError> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        component.apply(ctx, config)
+        component.apply_resolved(ctx, config, parsed)
     }));
     match result {
         Ok(inner) => inner,
@@ -341,19 +349,19 @@ impl Context {
     /// disposed or unloading.
     pub fn effect<E>(
         &self,
-        label: impl Into<String>,
+        label: impl Into<Cow<'static, str>>,
         setup: impl FnOnce(&Context) -> Result<E, Box<dyn std::error::Error + Send + Sync>>,
     ) -> Result<EffectHandle, CordisError>
     where
         E: Into<EffectOutcome>,
     {
         let fiber = self.active_fiber("register an effect")?;
-        let handle = EffectHandle::new(label.into(), &fiber);
+        let handle = EffectHandle::new(label, &fiber);
 
         SCOPES.with(|s| {
             s.borrow_mut().push(EffectScope {
                 fiber_id: fiber.id(),
-                batch: handle.batch.clone(),
+                handle: handle.clone(),
             });
         });
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| setup(self)));

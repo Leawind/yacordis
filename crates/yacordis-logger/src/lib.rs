@@ -63,6 +63,11 @@ impl fmt::Display for LogLevel {
 /// The name under which [`LoggerComponent`] provides [`LoggerService`].
 pub const LOGGER_SERVICE: &str = "logger";
 
+impl yacordis::ServiceSpec for LoggerService {
+    const NAME: &'static str = LOGGER_SERVICE;
+    type Value = LoggerService;
+}
+
 /// One log record handed to every sink.
 #[derive(Debug, Clone)]
 pub struct LogRecord {

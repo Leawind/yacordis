@@ -164,13 +164,10 @@ impl Registry {
                     .lock()
                     .unwrap()
                     .iter()
-                    .map(|fiber| {
-                        let inner = fiber.inner.lock().unwrap();
-                        crate::context::FiberSummary {
-                            id: fiber.id,
-                            name: fiber.name.clone(),
-                            state: inner.state,
-                        }
+                    .map(|fiber| crate::context::FiberSummary {
+                        id: fiber.id,
+                        name: fiber.name.clone(),
+                        state: fiber.state(),
                     })
                     .collect(),
             })
