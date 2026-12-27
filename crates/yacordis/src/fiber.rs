@@ -615,6 +615,25 @@ impl Drop for PendingOp {
     }
 }
 
+/// Wraps a spawned async lifecycle future so its [`PendingOp`] token drops
+/// strictly after the inner future (and all `Arc<Fiber>` / `Arc<Core>`
+/// captures inside it) has been dropped by the executor.
+struct PendingOpFuture<F> {
+    fut: F,
+    _pending: PendingOp,
+}
+
+impl<F: std::future::Future + Unpin> std::future::Future for PendingOpFuture<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.fut).poll(cx)
+    }
+}
+
 /// Per-`Core` non-blocking FIFO mailbox serializing cross-thread lifecycle
 /// transition micro-steps while keeping re-entrant calls on the active driver
 /// thread inline and never holding the lock across user callbacks.
@@ -2115,67 +2134,69 @@ impl Fiber {
         let spawn_res = exec.spawn_future(
             task_id,
             cancelled,
-            Box::pin(async move {
-                let _pending = pending;
-                let result = CatchAsyncPoll(fut).await;
-                if task_cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                let core_for_mail = Arc::clone(&core_clone);
-                core_clone.mailbox.submit(Box::new(move || {
-                    let old_state = {
-                        let mut inner = fiber.lock_inner();
-                        if inner.config_revision != revision || inner.is_disposing() {
-                            if inner
-                                .in_flight_validation
-                                .as_ref()
-                                .is_some_and(|t| t.id == task_id)
-                            {
-                                inner.in_flight_validation = None;
-                                inner.validating = false;
-                            }
-                            return;
-                        }
-                        inner.in_flight_validation = None;
-                        inner.validating = false;
-                        // Keep `is_settled() == false` across the handoff into
-                        // `refresh()` / `drive_ops()` so `settled()` does not
-                        // return a transient `Pending` snapshot before `Loading`.
-                        inner.rechecking = true;
-                        FiberState::Validating
-                    };
-                    match result {
-                        Ok(Ok((resolved, parsed))) => {
-                            if !fiber.record_config_valid(revision, resolved, parsed, true) {
-                                fiber.clear_rechecking();
+            Box::pin(PendingOpFuture {
+                fut: Box::pin(async move {
+                    let result = CatchAsyncPoll(fut).await;
+                    if task_cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let core_for_mail = Arc::clone(&core_clone);
+                    core_clone.mailbox.submit(Box::new(move || {
+                        let old_state = {
+                            let mut inner = fiber.lock_inner();
+                            if inner.config_revision != revision || inner.is_disposing() {
+                                if inner
+                                    .in_flight_validation
+                                    .as_ref()
+                                    .is_some_and(|t| t.id == task_id)
+                                {
+                                    inner.in_flight_validation = None;
+                                    inner.validating = false;
+                                }
                                 return;
                             }
-                            if old_state != fiber.state() {
-                                events::emit_status(&core_for_mail, &fiber, old_state);
+                            inner.in_flight_validation = None;
+                            inner.validating = false;
+                            // Keep `is_settled() == false` across the handoff into
+                            // `refresh()` / `drive_ops()` so `settled()` does not
+                            // return a transient `Pending` snapshot before `Loading`.
+                            inner.rechecking = true;
+                            FiberState::Validating
+                        };
+                        match result {
+                            Ok(Ok((resolved, parsed))) => {
+                                if !fiber.record_config_valid(revision, resolved, parsed, true) {
+                                    fiber.clear_rechecking();
+                                    return;
+                                }
+                                if old_state != fiber.state() {
+                                    events::emit_status(&core_for_mail, &fiber, old_state);
+                                }
+                                let names: Vec<String> = fiber
+                                    .inject_names()
+                                    .into_iter()
+                                    .map(|(name, _)| name)
+                                    .collect();
+                                let _ = fiber.stage_services(&core_for_mail, &names);
+                                let ops = fiber.refresh();
+                                drive_ops(ops);
+                                fiber.clear_rechecking();
+                                crate::diagnose::report_cycles(&core_for_mail);
                             }
-                            let names: Vec<String> = fiber
-                                .inject_names()
-                                .into_iter()
-                                .map(|(name, _)| name)
-                                .collect();
-                            let _ = fiber.stage_services(&core_for_mail, &names);
-                            let ops = fiber.refresh();
-                            drive_ops(ops);
-                            fiber.clear_rechecking();
-                            crate::diagnose::report_cycles(&core_for_mail);
+                            Ok(Err(message)) => {
+                                fiber.reject_config(&core_for_mail, revision, &message);
+                            }
+                            Err(panic_msg) => {
+                                fiber.reject_config(
+                                    &core_for_mail,
+                                    revision,
+                                    &format!("config validation panicked: {panic_msg}"),
+                                );
+                            }
                         }
-                        Ok(Err(message)) => {
-                            fiber.reject_config(&core_for_mail, revision, &message);
-                        }
-                        Err(panic_msg) => {
-                            fiber.reject_config(
-                                &core_for_mail,
-                                revision,
-                                &format!("config validation panicked: {panic_msg}"),
-                            );
-                        }
-                    }
-                }));
+                    }));
+                }),
+                _pending: pending,
             }),
         );
         if let Err(err) = spawn_res {
@@ -2282,7 +2303,6 @@ impl Fiber {
             fiber: Arc<Fiber>,
             batch: Option<EffectHandle>,
             load_gen: u64,
-            pending: Option<PendingOp>,
         }
 
         impl Drop for AsyncLoadDropGuard {
@@ -2290,12 +2310,14 @@ impl Fiber {
                 let Some(batch) = self.batch.take() else {
                     return;
                 };
-                let pending = self.pending.take();
                 let core = Arc::clone(&self.core);
                 let fiber = Arc::clone(&self.fiber);
                 let load_gen = self.load_gen;
                 // Cancelled/aborted before completing: roll back partial
                 // registrations asynchronously without re-entering Drop locks.
+                // Take a fresh PendingOp before the outer PendingOpFuture's
+                // token drops so async_pending_ops never transiently hits 0.
+                let abort_pending = PendingOp::new_async(Some(&core));
                 let exec = core.work.executor();
                 let id = core.work.next_work_id();
                 let cancelled = Arc::new(AtomicBool::new(false));
@@ -2305,11 +2327,13 @@ impl Fiber {
                 let spawned = exec.spawn_future(
                     id,
                     cancelled,
-                    Box::pin(async move {
-                        let _pending = pending;
-                        task_fiber
-                            .finish_reload_aborted(&task_core, task_batch, load_gen)
-                            .await;
+                    Box::pin(PendingOpFuture {
+                        fut: Box::pin(async move {
+                            task_fiber
+                                .finish_reload_aborted(&task_core, task_batch, load_gen)
+                                .await;
+                        }),
+                        _pending: abort_pending,
                     }),
                 );
                 if spawned.is_err() {
@@ -2353,30 +2377,31 @@ impl Fiber {
             fiber: Arc::clone(&fiber),
             batch: Some(batch),
             load_gen,
-            pending: Some(pending),
         };
         let spawned = exec.spawn_future(
             task_id,
             cancelled,
-            Box::pin(async move {
-                let outcome = CatchAsyncPoll(fut).await;
-                let Some(batch) = drop_guard.batch.take() else {
-                    return;
-                };
-                let _pending = drop_guard.pending.take();
-                if task_cancelled.load(Ordering::Acquire) {
+            Box::pin(PendingOpFuture {
+                fut: Box::pin(async move {
+                    let outcome = CatchAsyncPoll(fut).await;
+                    let Some(batch) = drop_guard.batch.take() else {
+                        return;
+                    };
+                    if task_cancelled.load(Ordering::Acquire) {
+                        fiber
+                            .finish_reload_aborted(&core_clone, batch, load_gen)
+                            .await;
+                        return;
+                    }
+                    let result = match outcome {
+                        Ok(res) => res,
+                        Err(msg) => Err(ComponentError::new(format!("component panicked: {msg}"))),
+                    };
                     fiber
-                        .finish_reload_aborted(&core_clone, batch, load_gen)
+                        .finish_reload_async(&core_clone, batch, load_gen, result)
                         .await;
-                    return;
-                }
-                let result = match outcome {
-                    Ok(res) => res,
-                    Err(msg) => Err(ComponentError::new(format!("component panicked: {msg}"))),
-                };
-                fiber
-                    .finish_reload_async(&core_clone, batch, load_gen, result)
-                    .await;
+                }),
+                _pending: pending,
             }),
         );
         if let Err(err) = spawned {
@@ -2884,6 +2909,8 @@ impl Fiber {
         let (old_state, new_state) = {
             let mut deferred_provisions: Vec<Arc<ServiceImpl>> = Vec::new();
             let mut deferred_views = Vec::new();
+            let mut deferred_component: Option<Arc<dyn Component>> = None;
+            let mut deferred_parsed: Option<Arc<dyn Any + Send + Sync>> = None;
             let result = {
                 let mut inner = self.lock_inner();
                 let old = inner.effective_state();
@@ -2900,6 +2927,8 @@ impl Fiber {
                 };
                 if new_state == FiberState::Disposed || inner.disposed {
                     inner.epoch = None;
+                    deferred_component = inner.component.take();
+                    deferred_parsed = inner.parsed_config.take();
                 }
                 let keep_staged_for_recheck = new_state == FiberState::Pending;
                 if !keep_staged_for_recheck {
@@ -2911,6 +2940,8 @@ impl Fiber {
             };
             drop(deferred_provisions);
             drop(deferred_views);
+            drop(deferred_component);
+            drop(deferred_parsed);
             result
         };
         self.settle_signal.notify_all();
@@ -2953,6 +2984,8 @@ impl Fiber {
         let (old_state, new_state) = {
             let mut deferred_provisions: Vec<Arc<ServiceImpl>> = Vec::new();
             let mut deferred_views = Vec::new();
+            let mut deferred_component: Option<Arc<dyn Component>> = None;
+            let mut deferred_parsed: Option<Arc<dyn Any + Send + Sync>> = None;
             let result = {
                 let mut inner = self.lock_inner();
                 let old = inner.effective_state();
@@ -2969,6 +3002,8 @@ impl Fiber {
                 };
                 if new_state == FiberState::Disposed || inner.disposed {
                     inner.epoch = None;
+                    deferred_component = inner.component.take();
+                    deferred_parsed = inner.parsed_config.take();
                 }
                 let keep_staged_for_recheck = new_state == FiberState::Pending;
                 if !keep_staged_for_recheck {
@@ -2980,6 +3015,8 @@ impl Fiber {
             };
             drop(deferred_provisions);
             drop(deferred_views);
+            drop(deferred_component);
+            drop(deferred_parsed);
             result
         };
         self.settle_signal.notify_all();

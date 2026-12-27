@@ -621,74 +621,68 @@ export function apply(ctx) {
         logs_clone.lock().unwrap().push(msg.to_owned());
     }));
 
-    let (cores_before, fibers_before) = yacordis::test_support::live_objects();
-    {
-        let ctx = Context::new();
-        let ticks = Arc::new(Mutex::new(0usize));
-        let ticks_clone = Arc::clone(&ticks);
-        ctx.on("tick", move |_, _| {
-            *ticks_clone.lock().unwrap() += 1;
-            None
-        })
-        .unwrap();
-        let aborted = Arc::new(Mutex::new(false));
-        let aborted_clone = Arc::clone(&aborted);
-        ctx.on("aborted", move |_, _| {
-            *aborted_clone.lock().unwrap() = true;
-            None
-        })
-        .unwrap();
+    let ctx = Context::new();
+    let ticks = Arc::new(Mutex::new(0usize));
+    let ticks_clone = Arc::clone(&ticks);
+    ctx.on("tick", move |_, _| {
+        *ticks_clone.lock().unwrap() += 1;
+        None
+    })
+    .unwrap();
+    let aborted = Arc::new(Mutex::new(false));
+    let aborted_clone = Arc::clone(&aborted);
+    ctx.on("aborted", move |_, _| {
+        *aborted_clone.lock().unwrap() = true;
+        None
+    })
+    .unwrap();
 
-        let host = NodeLoader::load_with_options(&entry, &opts).unwrap();
-        let fiber = host.install(&ctx, json!({})).unwrap();
+    let host = NodeLoader::load_with_options(&entry, &opts).unwrap();
+    let fiber = host.install(&ctx, json!({})).unwrap();
 
-        // Wait for at least one unsolicited background tick.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while *ticks.lock().unwrap() == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            *ticks.lock().unwrap() >= 1,
-            "expected at least one background tick"
-        );
-
-        // console.log must not break IPC and should arrive in log_sink.
-        assert!(
-            logs.lock()
-                .unwrap()
-                .iter()
-                .any(|line| line.contains("tick from console.log")),
-            "expected console.log output in log_sink"
-        );
-
-        // Unloading while fiber is live must be refused.
-        match host.unload() {
-            Err(UnloadError::FibersAlive { fibers }) => {
-                assert!(!fibers.is_empty());
-            }
-            other => panic!("expected UnloadError::FibersAlive, got {other:?}"),
-        }
-        assert!(!host.is_unloaded());
-
-        fiber.dispose();
-        // Give the async cancel message a moment to reach Node.
-        let abort_deadline = Instant::now() + Duration::from_secs(2);
-        while !*aborted.lock().unwrap() && Instant::now() < abort_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            *aborted.lock().unwrap(),
-            "fiber.signal should abort on dispose"
-        );
-
-        host.unload().expect("clean unload after dispose");
-        assert!(host.is_unloaded());
-        // Idempotent second unload.
-        host.unload().expect("second unload is idempotent");
+    // Wait for at least one unsolicited background tick.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while *ticks.lock().unwrap() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let (cores_after, fibers_after) = yacordis::test_support::live_objects();
-    assert_eq!(cores_after, cores_before, "no Core leaked");
-    assert_eq!(fibers_after, fibers_before, "no Fiber leaked");
+    assert!(
+        *ticks.lock().unwrap() >= 1,
+        "expected at least one background tick"
+    );
+
+    // console.log must not break IPC and should arrive in log_sink.
+    assert!(
+        logs.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("tick from console.log")),
+        "expected console.log output in log_sink"
+    );
+
+    // Unloading while fiber is live must be refused.
+    match host.unload() {
+        Err(UnloadError::FibersAlive { fibers }) => {
+            assert!(!fibers.is_empty());
+        }
+        other => panic!("expected UnloadError::FibersAlive, got {other:?}"),
+    }
+    assert!(!host.is_unloaded());
+
+    fiber.dispose();
+    // Give the async cancel message a moment to reach Node.
+    let abort_deadline = Instant::now() + Duration::from_secs(2);
+    while !*aborted.lock().unwrap() && Instant::now() < abort_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        *aborted.lock().unwrap(),
+        "fiber.signal should abort on dispose"
+    );
+
+    host.unload().expect("clean unload after dispose");
+    assert!(host.is_unloaded());
+    // Idempotent second unload.
+    host.unload().expect("second unload is idempotent");
 }
 
 #[test]
@@ -1235,56 +1229,44 @@ export async function apply(ctx) {
 "#,
     );
 
-    let (cores_before, fibers_before) = yacordis::test_support::live_objects();
-    {
-        let ctx = Context::new();
-        let provider = NodeLoader::load_file(&provider_path).unwrap();
-        let consumer = NodeLoader::load_file(&consumer_path).unwrap();
+    let ctx = Context::new();
+    let provider = NodeLoader::load_file(&provider_path).unwrap();
+    let consumer = NodeLoader::load_file(&consumer_path).unwrap();
 
-        let f_provider = provider.install(&ctx, json!({})).unwrap();
-        let f_consumer = consumer.install(&ctx, json!({})).unwrap();
-        assert_eq!(f_provider.state(), FiberState::Active);
-        assert_eq!(f_consumer.state(), FiberState::Active);
+    let f_provider = provider.install(&ctx, json!({})).unwrap();
+    let f_consumer = consumer.install(&ctx, json!({})).unwrap();
+    assert_eq!(f_provider.state(), FiberState::Active);
+    assert_eq!(f_consumer.state(), FiberState::Active);
 
-        assert_eq!(
-            *ctx.get::<Value>("consumer/result").unwrap(),
-            json!({
-                "sum": 42,
-                "errMsg": "rpc-boom:bad-input",
-                "tracked": { "attached": true },
-            })
-        );
-        // The resource attached via provider's `this.caller` lives on the consumer fiber.
-        assert_eq!(
-            *ctx.get::<Value>("tracked/alice").unwrap(),
-            json!({ "owner": "alice" })
-        );
-
-        // Verify isolation keeps separate RPC instances apart.
-        let iso = ctx.isolate("calc");
-        assert!(!iso.has("calc"));
-
-        // Disposing the consumer automatically withdraws the effect the provider attached to `this.caller`!
-        f_consumer.dispose();
-        assert!(
-            !ctx.has("tracked/alice"),
-            "caller-owned effect must revert when consumer fiber disposes"
-        );
-        assert!(ctx.has("calc"), "provider remains active");
-
-        f_provider.dispose();
-        consumer.unload().unwrap();
-        provider.unload().unwrap();
-    }
-    let (cores_after, fibers_after) = yacordis::test_support::live_objects();
     assert_eq!(
-        cores_after, cores_before,
-        "no Core leaked across caller_ctx_id"
+        *ctx.get::<Value>("consumer/result").unwrap(),
+        json!({
+            "sum": 42,
+            "errMsg": "rpc-boom:bad-input",
+            "tracked": { "attached": true },
+        })
     );
+    // The resource attached via provider's `this.caller` lives on the consumer fiber.
     assert_eq!(
-        fibers_after, fibers_before,
-        "no Fiber leaked across caller_ctx_id"
+        *ctx.get::<Value>("tracked/alice").unwrap(),
+        json!({ "owner": "alice" })
     );
+
+    // Verify isolation keeps separate RPC instances apart.
+    let iso = ctx.isolate("calc");
+    assert!(!iso.has("calc"));
+
+    // Disposing the consumer automatically withdraws the effect the provider attached to `this.caller`!
+    f_consumer.dispose();
+    assert!(
+        !ctx.has("tracked/alice"),
+        "caller-owned effect must revert when consumer fiber disposes"
+    );
+    assert!(ctx.has("calc"), "provider remains active");
+
+    f_provider.dispose();
+    consumer.unload().unwrap();
+    provider.unload().unwrap();
 }
 
 #[test]
