@@ -281,6 +281,22 @@ struct ShutdownState {
     reader_done: bool,
 }
 
+const BLOB_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+fn blob_chunk_limit(max_frame_bytes: usize) -> usize {
+    BLOB_CHUNK_BYTES.min((max_frame_bytes / 2).max(1024))
+}
+
+struct PendingBlobUpload {
+    total_len: usize,
+    buf: Vec<u8>,
+}
+
+struct PendingBlobRead {
+    minted_id: u64,
+    data: Arc<blobs::BlobData>,
+}
+
 pub(crate) struct IpcSession {
     pub(crate) lease: Arc<SessionLease>,
     writer: Mutex<Box<dyn Write + Send>>,
@@ -288,10 +304,14 @@ pub(crate) struct IpcSession {
     next_frame_id: AtomicU64,
     /// Host mints odd ctx_ids (1, 3, 5, ...); guest mints even ctx_ids (2, 4, 6, ...).
     next_ctx_id: AtomicU64,
+    next_blob_transfer_id: AtomicU64,
+    max_frame_bytes: usize,
     dead: AtomicBool,
     active_frames: Arc<Mutex<HashMap<u64, FrameSink>>>,
     contexts: Mutex<HashMap<u64, ContextEntry>>,
     handles: Mutex<HashMap<u64, LifecycleHandle>>,
+    pending_blob_uploads: Mutex<HashMap<u64, PendingBlobUpload>>,
+    pending_blob_reads: Mutex<HashMap<u64, PendingBlobRead>>,
     log_sink: Option<LogSink>,
     shutdown_state: Mutex<ShutdownState>,
     shutdown_cv: Condvar,
@@ -320,10 +340,14 @@ impl IpcSession {
             closer,
             next_frame_id: AtomicU64::new(1),
             next_ctx_id: AtomicU64::new(1),
+            next_blob_transfer_id: AtomicU64::new(1),
+            max_frame_bytes,
             dead: AtomicBool::new(false),
             active_frames: Arc::new(Mutex::new(HashMap::new())),
             contexts: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
+            pending_blob_uploads: Mutex::new(HashMap::new()),
+            pending_blob_reads: Mutex::new(HashMap::new()),
             log_sink,
             shutdown_state: Mutex::new(ShutdownState {
                 bye_received: false,
@@ -1230,6 +1254,25 @@ impl IpcSession {
             return Ok((Value::Bool(blobs::release(handle)), Vec::new()));
         }
 
+        if op == "blob_write_abort" {
+            let upload_id = call.params["upload_id"]
+                .as_u64()
+                .ok_or_else(|| "blob_write_abort requires numeric `upload_id`".to_owned())?;
+            self.pending_blob_uploads.lock().unwrap().remove(&upload_id);
+            return Ok((Value::Null, Vec::new()));
+        }
+
+        if op == "blob_read_abort" {
+            let read_id = call.params["read_id"]
+                .as_u64()
+                .ok_or_else(|| "blob_read_abort requires numeric `read_id`".to_owned())?;
+            let removed = self.pending_blob_reads.lock().unwrap().remove(&read_id);
+            if let Some(entry) = removed {
+                blobs::release(entry.minted_id);
+            }
+            return Ok((Value::Null, Vec::new()));
+        }
+
         if op == "dispose_handle" {
             let handle_id = call.params["handle_id"]
                 .as_u64()
@@ -1689,6 +1732,67 @@ impl IpcSession {
                     .ok_or_else(|| "cannot mint blob on this context".to_owned())?;
                 Ok((reference, Vec::new()))
             }
+            "blob_write_begin" => {
+                let total_len_u64 = call.params["total_len"]
+                    .as_u64()
+                    .ok_or_else(|| "blob_write_begin requires numeric `total_len`".to_owned())?;
+                let total_len = usize::try_from(total_len_u64)
+                    .map_err(|_| "blob `total_len` exceeds platform address space".to_owned())?;
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(total_len).map_err(|_| {
+                    format!("failed to allocate {total_len} bytes for chunked blob upload")
+                })?;
+                let upload_id = self.next_blob_transfer_id.fetch_add(1, Ordering::Relaxed);
+                self.pending_blob_uploads
+                    .lock()
+                    .unwrap()
+                    .insert(upload_id, PendingBlobUpload { total_len, buf });
+                Ok((json!({ "upload_id": upload_id }), Vec::new()))
+            }
+            "blob_write_chunk" => {
+                let upload_id = call.params["upload_id"]
+                    .as_u64()
+                    .ok_or_else(|| "blob_write_chunk requires numeric `upload_id`".to_owned())?;
+                let mut uploads = self.pending_blob_uploads.lock().unwrap();
+                let upload = uploads
+                    .get_mut(&upload_id)
+                    .ok_or_else(|| format!("unknown blob upload `{upload_id}`"))?;
+                let next_len = upload
+                    .buf
+                    .len()
+                    .checked_add(call.binary.len())
+                    .ok_or_else(|| "blob upload size overflow".to_owned())?;
+                if next_len > upload.total_len {
+                    let total_len = upload.total_len;
+                    uploads.remove(&upload_id);
+                    return Err(format!(
+                        "blob upload `{upload_id}` exceeded declared length {total_len}"
+                    ));
+                }
+                upload.buf.extend_from_slice(&call.binary);
+                Ok((Value::Null, Vec::new()))
+            }
+            "blob_write_finish" => {
+                let upload_id = call.params["upload_id"]
+                    .as_u64()
+                    .ok_or_else(|| "blob_write_finish requires numeric `upload_id`".to_owned())?;
+                let upload = self
+                    .pending_blob_uploads
+                    .lock()
+                    .unwrap()
+                    .remove(&upload_id)
+                    .ok_or_else(|| format!("unknown blob upload `{upload_id}`"))?;
+                if upload.buf.len() != upload.total_len {
+                    return Err(format!(
+                        "blob upload `{upload_id}` incomplete: got {} of {} bytes",
+                        upload.buf.len(),
+                        upload.total_len
+                    ));
+                }
+                let reference = blobs::mint(&ctx, upload.buf)
+                    .ok_or_else(|| "cannot mint blob on this context".to_owned())?;
+                Ok((reference, Vec::new()))
+            }
             "blob_read" => {
                 let reference = call
                     .params
@@ -1696,13 +1800,81 @@ impl IpcSession {
                     .ok_or_else(|| "blob_read requires `reference`".to_owned())?;
                 match blobs::open(&ctx, reference) {
                     Some((minted_id, data)) => {
-                        let bytes = data.as_slice().to_vec();
-                        let len = bytes.len();
-                        blobs::release(minted_id);
-                        Ok((json!({ "found": true, "len": len }), bytes))
+                        let len = data.len();
+                        let chunk_limit = blob_chunk_limit(self.max_frame_bytes);
+                        if len <= chunk_limit {
+                            let bytes = data.as_slice().to_vec();
+                            blobs::release(minted_id);
+                            Ok((
+                                json!({ "found": true, "len": len, "complete": true }),
+                                bytes,
+                            ))
+                        } else {
+                            let first_chunk = data.as_slice()[..chunk_limit].to_vec();
+                            let read_id =
+                                self.next_blob_transfer_id.fetch_add(1, Ordering::Relaxed);
+                            self.pending_blob_reads
+                                .lock()
+                                .unwrap()
+                                .insert(read_id, PendingBlobRead { minted_id, data });
+                            Ok((
+                                json!({
+                                    "found": true,
+                                    "len": len,
+                                    "complete": false,
+                                    "read_id": read_id,
+                                }),
+                                first_chunk,
+                            ))
+                        }
                     }
                     None => Ok((json!({ "found": false }), Vec::new())),
                 }
+            }
+            "blob_read_chunk" => {
+                let read_id = call.params["read_id"]
+                    .as_u64()
+                    .ok_or_else(|| "blob_read_chunk requires numeric `read_id`".to_owned())?;
+                let offset_u64 = call.params["offset"]
+                    .as_u64()
+                    .ok_or_else(|| "blob_read_chunk requires numeric `offset`".to_owned())?;
+                let offset = usize::try_from(offset_u64)
+                    .map_err(|_| "blob read `offset` exceeds platform address space".to_owned())?;
+                let default_limit = blob_chunk_limit(self.max_frame_bytes);
+                let max_len = call
+                    .params
+                    .get("max_len")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .map(|v| v.min(default_limit))
+                    .unwrap_or(default_limit);
+
+                let (slice, complete, release_id) = {
+                    let mut reads = self.pending_blob_reads.lock().unwrap();
+                    let entry = reads
+                        .get(&read_id)
+                        .ok_or_else(|| format!("unknown blob read `{read_id}`"))?;
+                    let total_len = entry.data.len();
+                    if offset > total_len {
+                        return Err(format!(
+                            "blob read `{read_id}` offset {offset} out of range (len {total_len})"
+                        ));
+                    }
+                    let end = offset.saturating_add(max_len).min(total_len);
+                    let slice = entry.data.as_slice()[offset..end].to_vec();
+                    let complete = end >= total_len;
+                    let release_id = if complete {
+                        reads.remove(&read_id).map(|e| e.minted_id)
+                    } else {
+                        None
+                    };
+                    (slice, complete, release_id)
+                };
+                if let Some(minted_id) = release_id {
+                    blobs::release(minted_id);
+                }
+                Ok((json!({ "complete": complete }), slice))
             }
             other => Err(format!("unknown host_call op `{other}`")),
         }
@@ -1765,6 +1937,17 @@ impl IpcSession {
 
         self.contexts.lock().unwrap().clear();
         self.handles.lock().unwrap().clear();
+        self.pending_blob_uploads.lock().unwrap().clear();
+        let leaked_reads: Vec<PendingBlobRead> = self
+            .pending_blob_reads
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in leaked_reads {
+            blobs::release(entry.minted_id);
+        }
 
         let threads: Vec<JoinHandle<()>> = self.threads.lock().unwrap().drain(..).collect();
         let me = std::thread::current().id();

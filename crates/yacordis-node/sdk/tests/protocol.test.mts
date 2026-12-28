@@ -70,6 +70,14 @@ test('rejects oversized and inconsistent frame lengths', () => {
   const smallReader = new FrameReader(4)
   assert.throws(() => smallReader.push(wire), /exceeds limit/)
 
+  const dynamicReader = new FrameReader(4)
+  dynamicReader.setMaxBytes(1024)
+  assert.equal(dynamicReader.maxBytes, 1024)
+  const decoded = dynamicReader.push(wire)
+  assert.equal(decoded.length, 1)
+  assert.equal(decoded[0]?.binary.toString('utf8'), 'payload')
+  assert.throws(() => dynamicReader.setMaxBytes(0), /positive integer/)
+
   const badPrefix = Buffer.alloc(8)
   badPrefix.writeUInt32BE(4, 0)
   badPrefix.writeUInt32BE(8, 4)

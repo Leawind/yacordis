@@ -1552,3 +1552,70 @@ export async function apply(ctx) {
         provider.unload_async().await.expect("unload provider");
     });
 }
+
+#[test]
+fn chunked_blob_exceeding_max_frame_bytes_and_welcome_limit() {
+    let dir = TempPluginDir::new("chunked_blob");
+    let entry = dir.write(
+        "chunked_blob.mjs",
+        r#"
+export const name = 'chunked-blob-plugin'
+export function apply(ctx) {
+  ctx.on('transform', async (args) => {
+    const input = await ctx.readBlob(args.blob)
+    if (!input) return { ok: false }
+    // Emit a control event mid-operation to verify control frames interleave cleanly.
+    ctx.emit('transform/progress', { len: input.byteLength })
+    const out = new Uint8Array(input.byteLength)
+    for (let i = 0; i < input.byteLength; i++) {
+      out[i] = (input[i] ^ 0x5a) & 0xff
+    }
+    const ref = await ctx.writeBlob(out)
+    return { ok: true, blob: ref, len: out.byteLength }
+  })
+}
+"#,
+    );
+
+    // Deliberately set a tiny 256 KiB single-frame ceiling (synced to Node via
+    // `welcome`) and transfer a 2 MiB blob (8x larger than `max_frame_bytes`).
+    let mut opts = NodeOptions::default();
+    opts.ipc.max_frame_bytes = 256 * 1024;
+
+    let ctx = Context::new();
+    let progress = Arc::new(Mutex::new(0usize));
+    let progress_c = Arc::clone(&progress);
+    ctx.on("transform/progress", move |_, args| {
+        *progress_c.lock().unwrap() = args["len"].as_u64().unwrap_or(0) as usize;
+        None
+    })
+    .expect("on progress");
+
+    let host = NodeLoader::load_with_options(&entry, &opts).expect("load chunked blob plugin");
+    block_on(async {
+        let fiber = host.install_async(&ctx, json!({})).await.expect("install");
+
+        const SIZE: usize = 2 * 1024 * 1024;
+        let payload: Vec<u8> = (0..SIZE).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let expected: Vec<u8> = payload.iter().map(|&b| b ^ 0x5a).collect();
+
+        let host_blob = HostBlob::new(&ctx, payload).expect("publish 2 MiB host blob");
+        let reply = ctx
+            .serial("transform", &json!({ "blob": host_blob.reference() }))
+            .await
+            .expect("transform reply");
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(reply["len"], json!(SIZE));
+        assert_eq!(*progress.lock().unwrap(), SIZE);
+
+        let returned = blobs::take(&reply["blob"]).expect("adopt 2 MiB returned blob");
+        assert_eq!(returned.len(), SIZE);
+        assert_eq!(returned.as_slice(), expected.as_slice());
+
+        drop(returned);
+        drop(host_blob);
+        fiber.dispose_async().await;
+        host.unload_async().await.expect("unload chunked blob host");
+        assert_eq!(yacordis_loader::live_blobs(), 0);
+    });
+}

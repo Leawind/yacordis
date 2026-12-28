@@ -66,6 +66,17 @@ export class FrameReader {
     this.#maxBytes = maxBytes
   }
 
+  get maxBytes(): number {
+    return this.#maxBytes
+  }
+
+  setMaxBytes(maxBytes: number): void {
+    if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
+      throw new RangeError(`maxBytes must be a positive integer, got ${maxBytes}`)
+    }
+    this.#maxBytes = maxBytes
+  }
+
   push(chunk: Buffer | Uint8Array): WireFrame[] {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
     if (buf.byteLength === 0) return []

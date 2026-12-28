@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   connectEndpoint,
   FrameReader,
+  MAX_FRAME_BYTES,
   PROTOCOL_VERSION,
   type WireFrame,
   type WireHeader,
@@ -58,6 +59,7 @@ interface InvokeStore {
 interface WelcomeMessage extends WireHeader {
   type: 'welcome'
   protocol: number
+  max_frame_bytes?: number
 }
 
 interface HostReplyMessage extends WireHeader {
@@ -145,6 +147,7 @@ class GuestRuntime {
   #ctxToRoot = new Map<number, number>()
   #ownCtxIds = new Set<number>()
   #rootComponent: NormalizedComponent
+  #maxFrameBytes: number = MAX_FRAME_BYTES
   #shuttingDown = false
 
   constructor(
@@ -153,6 +156,16 @@ class GuestRuntime {
   ) {
     this.#socket = socket
     this.#rootComponent = rootComponent
+  }
+
+  maxFrameBytes(): number {
+    return this.#maxFrameBytes
+  }
+
+  setMaxFrameBytes(maxBytes: number): void {
+    if (Number.isInteger(maxBytes) && maxBytes > 0) {
+      this.#maxFrameBytes = maxBytes
+    }
   }
 
   nextHandleId(): number {
@@ -574,6 +587,14 @@ async function main(): Promise<void> {
           if (msg.protocol !== PROTOCOL_VERSION) {
             reject(new Error(`protocol mismatch in welcome: ${String(msg.protocol)}`))
             return
+          }
+          if (
+            typeof msg.max_frame_bytes === 'number'
+            && Number.isInteger(msg.max_frame_bytes)
+            && msg.max_frame_bytes > 0
+          ) {
+            reader.setMaxBytes(msg.max_frame_bytes)
+            runtime.setMaxFrameBytes(msg.max_frame_bytes)
           }
           welcomed = true
           resolve()

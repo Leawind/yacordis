@@ -174,7 +174,11 @@ impl IpcComponentHost {
 
         if let Err(err) = write_frame(
             &mut stream.writer,
-            &json!({ "type": "welcome", "protocol": PROTOCOL_VERSION }),
+            &json!({
+                "type": "welcome",
+                "protocol": PROTOCOL_VERSION,
+                "max_frame_bytes": options.max_frame_bytes,
+            }),
             &[],
         ) {
             cleanup_fail(child, stderr_thread);

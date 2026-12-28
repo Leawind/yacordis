@@ -360,6 +360,15 @@ export interface RuntimeBridge {
   updateFiber(handleId: number, config: unknown): Promise<void>
   setFiberInject(handleId: number, deps: InjectDeclaration): Promise<void>
   fiberState(handleId: number): Promise<FiberState>
+  maxFrameBytes?(): number
+}
+
+const DEFAULT_MAX_FRAME_BYTES = 64 * 1024 * 1024
+const DEFAULT_BLOB_CHUNK_BYTES = 4 * 1024 * 1024
+
+function blobChunkLimit(runtime: RuntimeBridge): number {
+  const maxFrame = runtime.maxFrameBytes?.() ?? DEFAULT_MAX_FRAME_BYTES
+  return Math.min(DEFAULT_BLOB_CHUNK_BYTES, Math.max(1024, Math.floor(maxFrame / 2)))
 }
 
 /** Numeric log level constants matching `yacordis-component-api::log_level`. */
@@ -1071,6 +1080,7 @@ export class Context {
   /**
    * Publish binary data into host-owned blob memory without JSON encoding,
    * returning a {@link BlobRef} that can be embedded in events or RPC payloads.
+   * Payloads larger than a single IPC chunk are transparently streamed in chunks.
    */
   async writeBlob(bytes: BlobInput): Promise<BlobRef> {
     let view: Uint8Array
@@ -1083,21 +1093,99 @@ export class Context {
     } else {
       throw new TypeError('writeBlob expects a Uint8Array, ArrayBufferView, or ArrayBuffer')
     }
-    return await this.#runtime.call('blob_write', {}, this.#ctxId, view) as BlobRef
+
+    const chunkLimit = blobChunkLimit(this.#runtime)
+    if (view.byteLength <= chunkLimit) {
+      return await this.#runtime.call('blob_write', {}, this.#ctxId, view) as BlobRef
+    }
+
+    const begin = await this.#runtime.call(
+      'blob_write_begin',
+      { total_len: view.byteLength },
+      this.#ctxId,
+    ) as { upload_id?: number } | undefined
+    const uploadId = begin?.upload_id
+    if (typeof uploadId !== 'number') {
+      throw new Error('host did not return a valid upload_id for chunked blob_write')
+    }
+    try {
+      for (let offset = 0; offset < view.byteLength; offset += chunkLimit) {
+        const end = Math.min(offset + chunkLimit, view.byteLength)
+        const slice = view.subarray(offset, end)
+        await this.#runtime.call('blob_write_chunk', { upload_id: uploadId }, this.#ctxId, slice)
+      }
+      return await this.#runtime.call(
+        'blob_write_finish',
+        { upload_id: uploadId },
+        this.#ctxId,
+      ) as BlobRef
+    } catch (err) {
+      void this.#runtime.call('blob_write_abort', { upload_id: uploadId }, this.#ctxId).catch(() => {})
+      throw err
+    }
   }
 
-  /** Read the bytes of a host-owned {@link BlobRef}, or `undefined` if not found. */
+  /**
+   * Read the bytes of a host-owned {@link BlobRef}, or `undefined` if not found.
+   * Large blobs are transparently reassembled across chunks.
+   */
   async readBlob(reference: BlobRef): Promise<Uint8Array | undefined> {
     const { header, binary } = await this.#runtime.callRaw(
       'blob_read',
       { reference },
       this.#ctxId,
     )
-    const value = header?.value as GetResult | undefined
+    const value = header?.value as
+      | (GetResult & { len?: number; complete?: boolean; read_id?: number })
+      | undefined
     if (!value || !value.found) {
       return undefined
     }
-    return new Uint8Array(binary.buffer, binary.byteOffset, binary.byteLength)
+    if (value.complete !== false) {
+      return new Uint8Array(binary.buffer, binary.byteOffset, binary.byteLength)
+    }
+
+    const totalLen = value.len
+    const readId = value.read_id
+    if (typeof totalLen !== 'number' || typeof readId !== 'number') {
+      throw new Error('host returned incomplete chunked blob_read metadata')
+    }
+
+    const out = new Uint8Array(totalLen)
+    let offset = binary.byteLength
+    if (offset > totalLen) {
+      void this.#runtime.call('blob_read_abort', { read_id: readId }, this.#ctxId).catch(() => {})
+      throw new Error(`blob_read chunk exceeded declared length ${totalLen}`)
+    }
+    out.set(binary, 0)
+
+    const chunkLimit = blobChunkLimit(this.#runtime)
+    try {
+      while (offset < totalLen) {
+        const next = await this.#runtime.callRaw(
+          'blob_read_chunk',
+          { read_id: readId, offset, max_len: chunkLimit },
+          this.#ctxId,
+        )
+        const chunk = next.binary
+        if (chunk.byteLength === 0) {
+          throw new Error(`blob_read_chunk returned empty slice at offset ${offset}/${totalLen}`)
+        }
+        if (offset + chunk.byteLength > totalLen) {
+          throw new Error(`blob_read_chunk exceeded declared length ${totalLen}`)
+        }
+        out.set(chunk, offset)
+        offset += chunk.byteLength
+        const meta = next.header?.value as { complete?: boolean } | undefined
+        if (meta?.complete) {
+          break
+        }
+      }
+      return out
+    } catch (err) {
+      void this.#runtime.call('blob_read_abort', { read_id: readId }, this.#ctxId).catch(() => {})
+      throw err
+    }
   }
 
   /** Explicitly release a blob reference handle earlier than fiber disposal. */
