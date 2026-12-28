@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/Leawind/yacordis/compare/yacordis-v0.4.0...yacordis-v0.4.1) - 2026-12-28
+
+### Added
+
+- *(core,node)* unify cross-language RPC and add ComponentError conversions
+
+### Fixed
+
+- *(core,ci)* preserve pending reload epoch during direct unload and bump GH Actions to v7
+
+### Other
+
+- *(soak)* add RSS, idle-CPU, and multi-cycle stability soak tests
+
 ## [0.4.0](https://github.com/Leawind/yacordis/compare/yacordis-v0.3.0...yacordis-v0.4.0) - 2026-12-27
 
 ### Added

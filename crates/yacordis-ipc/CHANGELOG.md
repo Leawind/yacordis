@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/Leawind/yacordis/compare/yacordis-ipc-v0.1.0...yacordis-ipc-v0.2.0) - 2026-12-28
+
+### Added
+
+- *(ipc,node)* add crash recovery, timeouts, env isolation, streaming blobs, and shared NodeWorker
+- *(ipc,node)* negotiate max_frame_bytes in welcome and chunk large $blob transfers
+
+### Fixed
+
+- *(ipc,node)* honor snapshotted ctx_override in sync host calls and serialize blob tests
+
+### Other
+
+- add crate READMEs and streamline @yacordis/sdk README
+
 ## [0.1.0](https://github.com/Leawind/yacordis/releases/tag/yacordis-ipc-v0.1.0) - 2026-12-27
 
 ### Added

@@ -1,6 +1,6 @@
 [package]
 name = "yacordis"
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 readme = "../../README.md"
@@ -12,7 +12,7 @@ description = "Rust implementation of the Cordis spatiotemporal composability fr
 arc-swap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-yacordis-macros = { path = "../yacordis-macros", version = "0.2.0" }
+yacordis-macros = { path = "../yacordis-macros", version = "0.2.1" }
 
 [dev-dependencies]
 criterion = { workspace = true }
