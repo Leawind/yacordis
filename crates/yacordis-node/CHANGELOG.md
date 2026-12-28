@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/Leawind/yacordis/compare/yacordis-node-v0.1.0...yacordis-node-v0.1.1) - 2026-12-28
+
+### Added
+
+- *(ipc,node)* add crash recovery, timeouts, env isolation, streaming blobs, and shared NodeWorker
+- *(ipc,node)* negotiate max_frame_bytes in welcome and chunk large $blob transfers
+- *(core,node)* unify cross-language RPC and add ComponentError conversions
+
+### Fixed
+
+- *(ipc,node)* honor snapshotted ctx_override in sync host calls and serialize blob tests
+
+### Other
+
+- *(ci,sdk)* add configurable platforms input to workflows and bump @yacordis/sdk to 0.3.0
+- *(soak)* add RSS, idle-CPU, and multi-cycle stability soak tests
+- add crate READMEs and streamline @yacordis/sdk README
+
 ## [0.1.0](https://github.com/Leawind/yacordis/releases/tag/yacordis-node-v0.1.0) - 2026-12-27
 
 ### Added
