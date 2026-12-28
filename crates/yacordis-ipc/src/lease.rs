@@ -70,6 +70,13 @@ impl SessionLease {
         fibers.push((handle, name.unwrap_or_else(|| "unnamed".to_owned())));
     }
 
+    /// Snapshot all tracked fibers that have not yet reached `Disposed`.
+    pub(crate) fn snapshot_live_fibers(&self) -> Vec<FiberHandle> {
+        let mut fibers = self.fibers.lock().unwrap();
+        fibers.retain(|(existing, _)| existing.state() != FiberState::Disposed);
+        fibers.iter().map(|(handle, _)| handle.clone()).collect()
+    }
+
     pub(crate) fn adopt_fibers_from(&self, source: &SessionLease, handles: &[FiberHandle]) {
         let fallback_names: Vec<String> = handles
             .iter()

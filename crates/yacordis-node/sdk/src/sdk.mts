@@ -111,8 +111,243 @@ export interface BlobRef {
   len: number
 }
 
-/** Binary payload accepted by {@link Context.writeBlob} (includes Node `Buffer`). */
+/** Binary payload accepted by {@link Context.writeBlob} and {@link BlobWriter.write} (includes Node `Buffer`). */
 export type BlobInput = Uint8Array | ArrayBufferView | ArrayBuffer
+
+/** Options for {@link Context.openBlobWriter}. */
+export interface BlobWriteOptions {
+  /**
+   * Optional expected total byte length. When provided, the host pre-allocates
+   * the destination buffer and validates the exact final size on {@link BlobWriter.finish}.
+   */
+  totalLen?: number
+}
+
+function toUint8Array(bytes: BlobInput): Uint8Array {
+  if (bytes instanceof Uint8Array) {
+    return bytes
+  }
+  if (ArrayBuffer.isView(bytes)) {
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  }
+  if (bytes instanceof ArrayBuffer) {
+    return new Uint8Array(bytes)
+  }
+  throw new TypeError('blob input must be a Uint8Array, ArrayBufferView, or ArrayBuffer')
+}
+
+/**
+ * Streaming writer for publishing large binary payloads into host-owned blob
+ * memory without buffering the entire payload in JavaScript heap.
+ */
+export class BlobWriter {
+  #runtime: RuntimeBridge
+  #ctxId: number
+  #uploadId: number
+  #chunkLimit: number
+  #written = 0
+  #finished = false
+  #aborted = false
+
+  /** @internal */
+  constructor(runtime: RuntimeBridge, ctxId: number, uploadId: number, chunkLimit: number) {
+    this.#runtime = runtime
+    this.#ctxId = ctxId
+    this.#uploadId = uploadId
+    this.#chunkLimit = chunkLimit
+  }
+
+  /** Number of bytes written to the host upload buffer so far. */
+  get bytesWritten(): number {
+    return this.#written
+  }
+
+  /** Append a chunk to the in-progress blob upload. */
+  async write(bytes: BlobInput): Promise<void> {
+    if (this.#finished) {
+      throw new Error('BlobWriter is already finished')
+    }
+    if (this.#aborted) {
+      throw new Error('BlobWriter has been aborted')
+    }
+    const view = toUint8Array(bytes)
+    if (view.byteLength === 0) {
+      return
+    }
+    for (let offset = 0; offset < view.byteLength; offset += this.#chunkLimit) {
+      const end = Math.min(offset + this.#chunkLimit, view.byteLength)
+      const slice = view.subarray(offset, end)
+      await this.#runtime.call('blob_write_chunk', { upload_id: this.#uploadId }, this.#ctxId, slice)
+      this.#written += slice.byteLength
+    }
+  }
+
+  /** Finalize the upload and return the host-owned {@link BlobRef}. */
+  async finish(): Promise<BlobRef> {
+    if (this.#finished) {
+      throw new Error('BlobWriter is already finished')
+    }
+    if (this.#aborted) {
+      throw new Error('BlobWriter has been aborted')
+    }
+    this.#finished = true
+    return await this.#runtime.call(
+      'blob_write_finish',
+      { upload_id: this.#uploadId },
+      this.#ctxId,
+    ) as BlobRef
+  }
+
+  /** Abort the upload and release the host-side staging buffer. */
+  async abort(): Promise<void> {
+    if (this.#finished || this.#aborted) {
+      return
+    }
+    this.#aborted = true
+    try {
+      await this.#runtime.call('blob_write_abort', { upload_id: this.#uploadId }, this.#ctxId)
+    } catch {
+      // Best-effort cleanup if the IPC link is already closing.
+    }
+  }
+}
+
+/**
+ * Streaming reader for consuming a host-owned {@link BlobRef} chunk by chunk
+ * without allocating a single contiguous `Uint8Array` for the whole payload.
+ */
+export class BlobReader implements AsyncIterable<Uint8Array> {
+  #runtime: RuntimeBridge
+  #ctxId: number
+  #totalLen: number
+  #readId: number | undefined
+  #chunkLimit: number
+  #initialChunk: Uint8Array | undefined
+  #offset = 0
+  #done = false
+  #closed = false
+
+  /** @internal */
+  constructor(
+    runtime: RuntimeBridge,
+    ctxId: number,
+    totalLen: number,
+    initialChunk: Uint8Array,
+    readId: number | undefined,
+    complete: boolean,
+    chunkLimit: number,
+  ) {
+    this.#runtime = runtime
+    this.#ctxId = ctxId
+    this.#totalLen = totalLen
+    this.#readId = readId
+    this.#chunkLimit = chunkLimit
+    this.#initialChunk = initialChunk.byteLength > 0 ? initialChunk : undefined
+    this.#done = complete && this.#initialChunk === undefined
+  }
+
+  /** Total byte length of the underlying host blob. */
+  get totalLength(): number {
+    return this.#totalLen
+  }
+
+  /** Number of bytes returned to the caller so far. */
+  get bytesRead(): number {
+    return this.#offset
+  }
+
+  /**
+   * Read the next chunk of bytes, or `undefined` when EOF is reached or the
+   * reader has been closed.
+   */
+  async read(maxLen?: number): Promise<Uint8Array | undefined> {
+    if (this.#closed || this.#done) {
+      return undefined
+    }
+    if (this.#initialChunk !== undefined) {
+      const chunk = this.#initialChunk
+      this.#initialChunk = undefined
+      this.#offset += chunk.byteLength
+      if (this.#readId === undefined || this.#offset >= this.#totalLen) {
+        this.#done = true
+      }
+      return chunk
+    }
+    if (this.#readId === undefined || this.#offset >= this.#totalLen) {
+      this.#done = true
+      return undefined
+    }
+    const requested = maxLen !== undefined && Number.isInteger(maxLen) && maxLen > 0
+      ? Math.min(maxLen, this.#chunkLimit)
+      : this.#chunkLimit
+    const next = await this.#runtime.callRaw(
+      'blob_read_chunk',
+      { read_id: this.#readId, offset: this.#offset, max_len: requested },
+      this.#ctxId,
+    )
+    const chunk = new Uint8Array(
+      next.binary.buffer,
+      next.binary.byteOffset,
+      next.binary.byteLength,
+    )
+    this.#offset += chunk.byteLength
+    const meta = next.header?.value as { complete?: boolean } | undefined
+    if (meta?.complete || chunk.byteLength === 0 || this.#offset >= this.#totalLen) {
+      this.#done = true
+    }
+    return chunk.byteLength > 0 ? chunk : undefined
+  }
+
+  /** Release any remaining host-side streaming read state early. */
+  async close(): Promise<void> {
+    if (this.#closed) {
+      return
+    }
+    this.#closed = true
+    this.#initialChunk = undefined
+    if (!this.#done && this.#readId !== undefined) {
+      const readId = this.#readId
+      this.#done = true
+      try {
+        await this.#runtime.call('blob_read_abort', { read_id: readId }, this.#ctxId)
+      } catch {
+        // Best-effort cleanup if the IPC link is already closing.
+      }
+    }
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<Uint8Array, void, undefined> {
+    try {
+      while (true) {
+        const chunk = await this.read()
+        if (chunk === undefined) {
+          break
+        }
+        yield chunk
+      }
+    } finally {
+      await this.close()
+    }
+  }
+}
+
+const ASYNC_DISPOSE = (Symbol as { readonly asyncDispose?: symbol }).asyncDispose
+if (typeof ASYNC_DISPOSE === 'symbol') {
+  Object.defineProperty(BlobWriter.prototype, ASYNC_DISPOSE, {
+    value(this: BlobWriter): Promise<void> {
+      return this.abort()
+    },
+    configurable: true,
+    writable: true,
+  })
+  Object.defineProperty(BlobReader.prototype, ASYNC_DISPOSE, {
+    value(this: BlobReader): Promise<void> {
+      return this.close()
+    },
+    configurable: true,
+    writable: true,
+  })
+}
 
 /** Options for {@link Context.on}. */
 export interface EventOptions {
@@ -1083,16 +1318,7 @@ export class Context {
    * Payloads larger than a single IPC chunk are transparently streamed in chunks.
    */
   async writeBlob(bytes: BlobInput): Promise<BlobRef> {
-    let view: Uint8Array
-    if (bytes instanceof Uint8Array) {
-      view = bytes
-    } else if (ArrayBuffer.isView(bytes)) {
-      view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    } else if (bytes instanceof ArrayBuffer) {
-      view = new Uint8Array(bytes)
-    } else {
-      throw new TypeError('writeBlob expects a Uint8Array, ArrayBufferView, or ArrayBuffer')
-    }
+    const view = toUint8Array(bytes)
 
     const chunkLimit = blobChunkLimit(this.#runtime)
     if (view.byteLength <= chunkLimit) {
@@ -1123,6 +1349,59 @@ export class Context {
       void this.#runtime.call('blob_write_abort', { upload_id: uploadId }, this.#ctxId).catch(() => {})
       throw err
     }
+  }
+
+  /**
+   * Open a streaming {@link BlobWriter} for writing large binary payloads into
+   * host-owned blob memory chunk by chunk without buffering the whole payload.
+   */
+  async openBlobWriter(options?: BlobWriteOptions): Promise<BlobWriter> {
+    const params: Record<string, unknown> = {}
+    if (options?.totalLen !== undefined) {
+      params.total_len = options.totalLen
+    }
+    const begin = await this.#runtime.call('blob_write_begin', params, this.#ctxId) as
+      | { upload_id?: number }
+      | undefined
+    const uploadId = begin?.upload_id
+    if (typeof uploadId !== 'number') {
+      throw new Error('host did not return a valid upload_id for streaming blob_write')
+    }
+    return new BlobWriter(this.#runtime, this.#ctxId, uploadId, blobChunkLimit(this.#runtime))
+  }
+
+  /**
+   * Open a streaming {@link BlobReader} for consuming a host-owned {@link BlobRef}
+   * chunk by chunk (`for await (const chunk of reader)`), or `undefined` if not found.
+   */
+  async openBlobReader(reference: BlobRef): Promise<BlobReader | undefined> {
+    const { header, binary } = await this.#runtime.callRaw(
+      'blob_read',
+      { reference },
+      this.#ctxId,
+    )
+    const value = header?.value as
+      | (GetResult & { len?: number; complete?: boolean; read_id?: number })
+      | undefined
+    if (!value || !value.found) {
+      return undefined
+    }
+    const initial = new Uint8Array(binary.buffer, binary.byteOffset, binary.byteLength)
+    const complete = value.complete !== false
+    const totalLen = typeof value.len === 'number' ? value.len : initial.byteLength
+    const readId = complete ? undefined : value.read_id
+    if (!complete && typeof readId !== 'number') {
+      throw new Error('host returned incomplete chunked blob_read metadata')
+    }
+    return new BlobReader(
+      this.#runtime,
+      this.#ctxId,
+      totalLen,
+      initial,
+      readId,
+      complete,
+      blobChunkLimit(this.#runtime),
+    )
   }
 
   /**

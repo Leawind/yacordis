@@ -1,14 +1,16 @@
 //! Full-duplex IPC session, non-blocking reader demux, call-stack tunneling,
 //! and host-operation dispatch.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::pin::Pin;
 use std::process::{Child, ChildStderr, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -18,15 +20,21 @@ use yacordis::{
     AsyncDisposer, AsyncNext, BoxFuture, ComponentError, Context, CordisError, Disposer,
     EffectHandle, EffectOutcome, FiberHandle, FiberState, Inject,
 };
+use yacordis_loader::ComponentManifest;
 use yacordis_loader::blobs::{self, BlobFrame};
 
 use crate::component::IpcComponent;
+use crate::error::IpcError;
 use crate::lease::SessionLease;
 use crate::protocol::{Frame, inject_of, parse_inject, parse_manifest, read_frame, write_frame};
 use crate::schema::parse_schema;
 
 /// Optional sink receiving guest `log` calls and forwarded stdout/stderr lines.
 pub type LogSink = Arc<dyn Fn(i32, &str, &str) + Send + Sync>;
+
+/// Optional callback invoked when a guest subprocess disconnects unexpectedly
+/// (for example on crash or OOM) rather than through an intentional `unload`.
+pub type DisconnectCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Log levels matching `yacordis-component-api::abi::log_level`.
 pub mod log_level {
@@ -75,6 +83,81 @@ enum FrameEvent {
     HostCall(HostCall),
     InvokeResult(InvokeResult),
     Disconnected(String),
+    TimedOut,
+}
+
+struct TimeoutWheelState {
+    heap: BinaryHeap<Reverse<(Instant, u64)>>,
+    entries: HashMap<u64, Weak<AsyncFrameChannel>>,
+}
+
+struct TimeoutWheel {
+    state: Mutex<TimeoutWheelState>,
+    cv: Condvar,
+    next_id: AtomicU64,
+}
+
+impl TimeoutWheel {
+    fn global() -> &'static Self {
+        static WHEEL: OnceLock<TimeoutWheel> = OnceLock::new();
+        WHEEL.get_or_init(|| {
+            let wheel = TimeoutWheel {
+                state: Mutex::new(TimeoutWheelState {
+                    heap: BinaryHeap::new(),
+                    entries: HashMap::new(),
+                }),
+                cv: Condvar::new(),
+                next_id: AtomicU64::new(1),
+            };
+            let _ = std::thread::Builder::new()
+                .name("yacordis-ipc-timeout".to_owned())
+                .spawn(timeout_wheel_loop);
+            wheel
+        })
+    }
+
+    fn schedule(deadline: Instant, channel: Weak<AsyncFrameChannel>) {
+        let wheel = Self::global();
+        let id = wheel.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut state = wheel.state.lock().unwrap();
+        state.entries.insert(id, channel);
+        state.heap.push(Reverse((deadline, id)));
+        wheel.cv.notify_one();
+    }
+}
+
+fn timeout_wheel_loop() {
+    let wheel = TimeoutWheel::global();
+    loop {
+        let mut expired = Vec::new();
+        {
+            let mut state = wheel.state.lock().unwrap();
+            loop {
+                let Some(&Reverse((deadline, id))) = state.heap.peek() else {
+                    state = wheel.cv.wait(state).unwrap();
+                    continue;
+                };
+                let now = Instant::now();
+                if deadline <= now {
+                    state.heap.pop();
+                    if let Some(weak) = state.entries.remove(&id) {
+                        expired.push(weak);
+                    }
+                } else {
+                    if !expired.is_empty() {
+                        break;
+                    }
+                    let (next_state, _) = wheel.cv.wait_timeout(state, deadline - now).unwrap();
+                    state = next_state;
+                }
+            }
+        }
+        for weak in expired {
+            if let Some(ch) = weak.upgrade() {
+                let _ = ch.send(FrameEvent::TimedOut);
+            }
+        }
+    }
 }
 
 pub(crate) enum Invocation {
@@ -288,7 +371,7 @@ fn blob_chunk_limit(max_frame_bytes: usize) -> usize {
 }
 
 struct PendingBlobUpload {
-    total_len: usize,
+    total_len: Option<usize>,
     buf: Vec<u8>,
 }
 
@@ -296,6 +379,8 @@ struct PendingBlobRead {
     minted_id: u64,
     data: Arc<blobs::BlobData>,
 }
+
+type LoadModuleReplySender = mpsc::Sender<Result<(u64, ComponentManifest), String>>;
 
 pub(crate) struct IpcSession {
     pub(crate) lease: Arc<SessionLease>,
@@ -305,14 +390,20 @@ pub(crate) struct IpcSession {
     /// Host mints odd ctx_ids (1, 3, 5, ...); guest mints even ctx_ids (2, 4, 6, ...).
     next_ctx_id: AtomicU64,
     next_blob_transfer_id: AtomicU64,
+    next_control_req_id: AtomicU64,
     max_frame_bytes: usize,
+    call_timeout: Option<Duration>,
+    disposer_timeout: Duration,
     dead: AtomicBool,
+    shutting_down: AtomicBool,
     active_frames: Arc<Mutex<HashMap<u64, FrameSink>>>,
     contexts: Mutex<HashMap<u64, ContextEntry>>,
     handles: Mutex<HashMap<u64, LifecycleHandle>>,
     pending_blob_uploads: Mutex<HashMap<u64, PendingBlobUpload>>,
     pending_blob_reads: Mutex<HashMap<u64, PendingBlobRead>>,
+    pending_load_modules: Mutex<HashMap<u64, LoadModuleReplySender>>,
     log_sink: Option<LogSink>,
+    on_disconnect: Option<DisconnectCallback>,
     shutdown_state: Mutex<ShutdownState>,
     shutdown_cv: Condvar,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -332,7 +423,10 @@ impl IpcSession {
         stderr: Option<ChildStderr>,
         stderr_tail: Arc<Mutex<String>>,
         max_frame_bytes: usize,
+        call_timeout: Option<Duration>,
+        disposer_timeout: Duration,
         log_sink: Option<LogSink>,
+        on_disconnect: Option<DisconnectCallback>,
     ) -> Arc<Self> {
         let session = Arc::new(Self {
             lease,
@@ -341,14 +435,20 @@ impl IpcSession {
             next_frame_id: AtomicU64::new(1),
             next_ctx_id: AtomicU64::new(1),
             next_blob_transfer_id: AtomicU64::new(1),
+            next_control_req_id: AtomicU64::new(1),
             max_frame_bytes,
+            call_timeout,
+            disposer_timeout,
             dead: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             active_frames: Arc::new(Mutex::new(HashMap::new())),
             contexts: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
             pending_blob_uploads: Mutex::new(HashMap::new()),
             pending_blob_reads: Mutex::new(HashMap::new()),
+            pending_load_modules: Mutex::new(HashMap::new()),
             log_sink,
+            on_disconnect,
             shutdown_state: Mutex::new(ShutdownState {
                 bye_received: false,
                 reader_done: false,
@@ -538,6 +638,56 @@ impl IpcSession {
         let _ = self.send_frame(&msg, &[]);
     }
 
+    pub(crate) fn is_alive(&self) -> bool {
+        !self.dead.load(Ordering::Acquire) && !self.lease.is_closed()
+    }
+
+    /// Ask a multi-module guest worker to dynamically import `entry_path` and
+    /// return its registered `(callback_id, ComponentManifest)`.
+    pub(crate) fn load_module(
+        &self,
+        entry_path: &Path,
+    ) -> Result<(u64, ComponentManifest), IpcError> {
+        let Some(_gate) = self.lease.enter("load_module") else {
+            return Err(IpcError::Protocol("component host is unloaded".to_owned()));
+        };
+        if self.dead.load(Ordering::Acquire) {
+            return Err(IpcError::Protocol(
+                "component process disconnected".to_owned(),
+            ));
+        }
+
+        let req_id = self.next_control_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.pending_load_modules.lock().unwrap().insert(req_id, tx);
+
+        let req = json!({
+            "type": "load_module",
+            "req_id": req_id,
+            "entry": entry_path.to_string_lossy(),
+        });
+        if let Err(err) = self.send_frame(&req, &[]) {
+            self.pending_load_modules.lock().unwrap().remove(&req_id);
+            return Err(IpcError::Transport(err));
+        }
+
+        let timeout = self.call_timeout.unwrap_or(Duration::from_secs(30));
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(pair)) => Ok(pair),
+            Ok(Err(message)) => Err(IpcError::Protocol(message)),
+            Err(RecvTimeoutError::Timeout) => {
+                self.pending_load_modules.lock().unwrap().remove(&req_id);
+                Err(IpcError::Protocol(format!(
+                    "load_module `{}` timed out after {timeout:?}",
+                    entry_path.display()
+                )))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(IpcError::Protocol(
+                "component process disconnected during load_module".to_owned(),
+            )),
+        }
+    }
+
     pub(crate) fn send_drop_callback(&self, callback_id: u64) {
         if self.dead.load(Ordering::Acquire) || self.lease.is_closed() {
             return;
@@ -596,8 +746,26 @@ impl IpcSession {
             return Invocation::Failed(format!("failed to send invoke frame: {err}"));
         }
 
+        let timeout = if kind == "disposer" {
+            Some(self.disposer_timeout)
+        } else {
+            self.call_timeout
+        };
+        let deadline = timeout.map(|t| Instant::now() + t);
+
         loop {
-            match rx.recv() {
+            let received = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        Err(RecvTimeoutError::Timeout)
+                    } else {
+                        rx.recv_timeout(rem)
+                    }
+                }
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match received {
                 Ok(FrameEvent::HostCall(call)) => {
                     self.handle_host_call(call);
                 }
@@ -639,7 +807,14 @@ impl IpcSession {
                 Ok(FrameEvent::Disconnected(reason)) => {
                     return Invocation::Failed(reason);
                 }
-                Err(_) => {
+                Ok(FrameEvent::TimedOut) | Err(RecvTimeoutError::Timeout) => {
+                    self.send_cancel_frame(frame_id);
+                    return Invocation::Failed(format!(
+                        "IPC {kind} timed out after {:?}",
+                        timeout.unwrap_or_default()
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
                     return Invocation::Failed("IPC frame channel closed".to_owned());
                 }
             }
@@ -700,6 +875,15 @@ impl IpcSession {
                 return AsyncInvocation::Failed(format!("failed to send invoke frame: {err}"));
             }
 
+            let timeout = if kind == "disposer" {
+                Some(session.disposer_timeout)
+            } else {
+                session.call_timeout
+            };
+            if let Some(t) = timeout {
+                TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch));
+            }
+
             loop {
                 match ch.recv().await {
                     Some(FrameEvent::HostCall(call)) => {
@@ -754,6 +938,14 @@ impl IpcSession {
                     Some(FrameEvent::Disconnected(reason)) => {
                         guard.disarm();
                         return AsyncInvocation::Failed(reason);
+                    }
+                    Some(FrameEvent::TimedOut) => {
+                        guard.disarm();
+                        session.send_cancel_frame(frame_id);
+                        return AsyncInvocation::Failed(format!(
+                            "IPC {kind} timed out after {:?}",
+                            timeout.unwrap_or_default()
+                        ));
                     }
                     None => {
                         guard.disarm();
@@ -816,6 +1008,10 @@ impl IpcSession {
                 ))));
             }
 
+            if let Some(t) = session.call_timeout {
+                TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch));
+            }
+
             let mut next_slot = Some(next);
             loop {
                 match ch.recv().await {
@@ -858,6 +1054,14 @@ impl IpcSession {
                     Some(FrameEvent::Disconnected(reason)) => {
                         guard.disarm();
                         return Err(CordisError::ComponentError(ComponentError::new(reason)));
+                    }
+                    Some(FrameEvent::TimedOut) => {
+                        guard.disarm();
+                        session.send_cancel_frame(frame_id);
+                        return Err(CordisError::ComponentError(ComponentError::new(format!(
+                            "IPC middleware timed out after {:?}",
+                            session.call_timeout.unwrap_or_default()
+                        ))));
                     }
                     None => {
                         guard.disarm();
@@ -921,9 +1125,21 @@ impl IpcSession {
             ))));
         }
 
+        let deadline = self.call_timeout.map(|t| Instant::now() + t);
         let mut next_slot = Some(next);
         loop {
-            match rx.recv() {
+            let received = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        Err(RecvTimeoutError::Timeout)
+                    } else {
+                        rx.recv_timeout(rem)
+                    }
+                }
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match received {
                 Ok(FrameEvent::HostCall(call)) if call.op == "middleware_next" => {
                     let req_id = call.req_id;
                     let next_val = call.params.get("value").cloned().unwrap_or(Value::Null);
@@ -959,7 +1175,14 @@ impl IpcSession {
                 Ok(FrameEvent::Disconnected(reason)) => {
                     return Err(CordisError::ComponentError(ComponentError::new(reason)));
                 }
-                Err(_) => {
+                Ok(FrameEvent::TimedOut) | Err(RecvTimeoutError::Timeout) => {
+                    self.send_cancel_frame(frame_id);
+                    return Err(CordisError::ComponentError(ComponentError::new(format!(
+                        "IPC middleware timed out after {:?}",
+                        self.call_timeout.unwrap_or_default()
+                    ))));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
                     return Err(CordisError::ComponentError(ComponentError::new(
                         "IPC frame channel closed",
                     )));
@@ -1733,15 +1956,23 @@ impl IpcSession {
                 Ok((reference, Vec::new()))
             }
             "blob_write_begin" => {
-                let total_len_u64 = call.params["total_len"]
-                    .as_u64()
-                    .ok_or_else(|| "blob_write_begin requires numeric `total_len`".to_owned())?;
-                let total_len = usize::try_from(total_len_u64)
-                    .map_err(|_| "blob `total_len` exceeds platform address space".to_owned())?;
+                let total_len = match call.params.get("total_len") {
+                    Some(Value::Null) | None => None,
+                    Some(v) => {
+                        let n = v.as_u64().ok_or_else(|| {
+                            "blob_write_begin `total_len` must be numeric".to_owned()
+                        })?;
+                        Some(usize::try_from(n).map_err(|_| {
+                            "blob `total_len` exceeds platform address space".to_owned()
+                        })?)
+                    }
+                };
                 let mut buf = Vec::new();
-                buf.try_reserve_exact(total_len).map_err(|_| {
-                    format!("failed to allocate {total_len} bytes for chunked blob upload")
-                })?;
+                if let Some(len) = total_len {
+                    buf.try_reserve_exact(len).map_err(|_| {
+                        format!("failed to allocate {len} bytes for chunked blob upload")
+                    })?;
+                }
                 let upload_id = self.next_blob_transfer_id.fetch_add(1, Ordering::Relaxed);
                 self.pending_blob_uploads
                     .lock()
@@ -1762,11 +1993,17 @@ impl IpcSession {
                     .len()
                     .checked_add(call.binary.len())
                     .ok_or_else(|| "blob upload size overflow".to_owned())?;
-                if next_len > upload.total_len {
-                    let total_len = upload.total_len;
+                if let Some(total_len) = upload.total_len {
+                    if next_len > total_len {
+                        uploads.remove(&upload_id);
+                        return Err(format!(
+                            "blob upload `{upload_id}` exceeded declared length {total_len}"
+                        ));
+                    }
+                } else if upload.buf.try_reserve(call.binary.len()).is_err() {
                     uploads.remove(&upload_id);
                     return Err(format!(
-                        "blob upload `{upload_id}` exceeded declared length {total_len}"
+                        "failed to grow streaming blob upload `{upload_id}` to {next_len} bytes"
                     ));
                 }
                 upload.buf.extend_from_slice(&call.binary);
@@ -1782,12 +2019,13 @@ impl IpcSession {
                     .unwrap()
                     .remove(&upload_id)
                     .ok_or_else(|| format!("unknown blob upload `{upload_id}`"))?;
-                if upload.buf.len() != upload.total_len {
-                    return Err(format!(
-                        "blob upload `{upload_id}` incomplete: got {} of {} bytes",
-                        upload.buf.len(),
-                        upload.total_len
-                    ));
+                if let Some(total_len) = upload.total_len {
+                    if upload.buf.len() != total_len {
+                        return Err(format!(
+                            "blob upload `{upload_id}` incomplete: got {} of {total_len} bytes",
+                            upload.buf.len()
+                        ));
+                    }
                 }
                 let reference = blobs::mint(&ctx, upload.buf)
                     .ok_or_else(|| "cannot mint blob on this context".to_owned())?;
@@ -1881,7 +2119,7 @@ impl IpcSession {
     }
 
     fn mark_disconnected(&self, reason: String) {
-        self.dead.store(true, Ordering::Release);
+        let was_dead = self.dead.swap(true, Ordering::AcqRel);
         let senders: Vec<FrameSink> = {
             let mut active = self.active_frames.lock().unwrap();
             active.drain().map(|(_, tx)| tx).collect()
@@ -1889,14 +2127,42 @@ impl IpcSession {
         for tx in senders {
             let _ = tx.send(FrameEvent::Disconnected(reason.clone()));
         }
+        let load_waiters: Vec<LoadModuleReplySender> = {
+            let mut pending = self.pending_load_modules.lock().unwrap();
+            pending.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in load_waiters {
+            let _ = tx.send(Err(reason.clone()));
+        }
         let mut state = self.shutdown_state.lock().unwrap();
         state.reader_done = true;
         self.shutdown_cv.notify_all();
+        drop(state);
+
+        // Unexpected crash/OOM: immediately dispose live fibers so zombie
+        // services vanish from `Context`, then notify `on_disconnect`.
+        if !was_dead && !self.shutting_down.load(Ordering::Acquire) {
+            let live_fibers = self.lease.snapshot_live_fibers();
+            let cb = self.on_disconnect.clone();
+            if !live_fibers.is_empty() || cb.is_some() {
+                let _ = std::thread::Builder::new()
+                    .name("yacordis-ipc-crash-cleanup".to_owned())
+                    .spawn(move || {
+                        for fiber in live_fibers {
+                            fiber.dispose();
+                        }
+                        if let Some(cb) = cb {
+                            cb(&reason);
+                        }
+                    });
+            }
+        }
     }
 
     /// Gracefully shut down the guest process, waiting up to `timeout` for
     /// `bye` and process exit before force-killing.
     pub(crate) fn shutdown(&self, timeout: Duration) {
+        self.shutting_down.store(true, Ordering::Release);
         if !self.dead.load(Ordering::Acquire) {
             let _ = self.send_frame(&json!({ "type": "shutdown" }), &[]);
             let deadline = Instant::now() + timeout;
@@ -2082,6 +2348,35 @@ fn dispatch_frame(
                 .cloned();
             if let Some(tx) = maybe_tx {
                 let _ = tx.send(FrameEvent::InvokeResult(result));
+            }
+            None
+        }
+        "load_module_reply" => {
+            let req_id = frame.header["req_id"].as_u64().unwrap_or(0);
+            let maybe_tx = session.pending_load_modules.lock().unwrap().remove(&req_id);
+            if let Some(tx) = maybe_tx {
+                if frame.header["ok"].as_bool().unwrap_or(false) {
+                    let callback_id = frame.header["callback_id"].as_u64().unwrap_or(0);
+                    let manifest_val = frame
+                        .header
+                        .get("manifest")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    match parse_manifest(&manifest_val) {
+                        Ok(manifest) => {
+                            let _ = tx.send(Ok((callback_id, manifest)));
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err.to_string()));
+                        }
+                    }
+                } else {
+                    let err = frame.header["error"]
+                        .as_str()
+                        .unwrap_or("guest load_module failed")
+                        .to_owned();
+                    let _ = tx.send(Err(err));
+                }
             }
             None
         }

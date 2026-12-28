@@ -8,16 +8,25 @@
 
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
-pub use yacordis_ipc::{IpcComponentHost, IpcError, IpcOptions, LogSink, TransportKind, log_level};
+pub use yacordis_ipc::{
+    DisconnectCallback, IpcComponentHost, IpcError, IpcModuleComponent, IpcOptions, LogSink,
+    TransportKind, log_level,
+};
 pub use yacordis_loader::{ComponentManifest, UnloadError};
 
 const PROTOCOL_MJS: &str = include_str!("../sdk/dist/protocol.mjs");
 const SDK_MJS: &str = include_str!("../sdk/dist/sdk.mjs");
 const RUNNER_MJS: &str = include_str!("../sdk/dist/runner.mjs");
+
+/// Default minimum Node.js major version required for native TypeScript type
+/// stripping and modern ESM features.
+pub const DEFAULT_MIN_NODE_MAJOR: u32 = 22;
 
 /// Metadata returned by [`NodeLoader::detect_node`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,13 +35,18 @@ pub struct NodeInfo {
     pub binary: PathBuf,
     /// Version string printed by `node --version` (for example `"v24.21.0"`).
     pub version: String,
+    /// Parsed major version number (for example `Some(24)`).
+    pub major: Option<u32>,
 }
 
-/// Options for spawning a Node.js component subprocess.
-#[derive(Clone, Default)]
+/// Options for spawning a Node.js component subprocess or shared [`NodeWorker`].
+#[derive(Clone)]
 pub struct NodeOptions {
     /// Explicit path to the `node` executable; defaults to `"node"` on `PATH`.
     pub node_binary: Option<PathBuf>,
+    /// Minimum required Node.js major version (`Some(22)` by default; `None`
+    /// disables version probing).
+    pub min_node_major: Option<u32>,
     /// Working directory override for the component subprocess.
     pub cwd: Option<PathBuf>,
     /// Additional environment variables passed to the subprocess.
@@ -43,11 +57,62 @@ pub struct NodeOptions {
     pub ipc: IpcOptions,
 }
 
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            node_binary: None,
+            min_node_major: Some(DEFAULT_MIN_NODE_MAJOR),
+            cwd: None,
+            env: Vec::new(),
+            node_args: Vec::new(),
+            ipc: IpcOptions::default(),
+        }
+    }
+}
+
 impl NodeOptions {
     /// Override the `node` executable path.
     #[must_use]
     pub fn with_node_binary(mut self, binary: impl Into<PathBuf>) -> Self {
         self.node_binary = Some(binary.into());
+        self
+    }
+
+    /// Override the minimum required Node.js major version (`None` disables the
+    /// version check).
+    #[must_use]
+    pub fn with_min_node_major(mut self, major: Option<u32>) -> Self {
+        self.min_node_major = major;
+        self
+    }
+
+    /// Enable isolated subprocess environment (clears inherited parent secrets
+    /// such as API keys while preserving essential OS variables).
+    #[must_use]
+    pub fn with_isolated_env(mut self) -> Self {
+        self.ipc.env_clear = true;
+        self
+    }
+
+    /// Set a per-call timeout for guest invocations.
+    #[must_use]
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.ipc.call_timeout = Some(timeout);
+        self
+    }
+
+    /// Override the maximum time allowed for each guest disposer on teardown.
+    #[must_use]
+    pub fn with_disposer_timeout(mut self, timeout: Duration) -> Self {
+        self.ipc.disposer_timeout = timeout;
+        self
+    }
+
+    /// Register a callback invoked if the Node.js subprocess crashes or
+    /// disconnects unexpectedly.
+    #[must_use]
+    pub fn with_on_disconnect(mut self, callback: DisconnectCallback) -> Self {
+        self.ipc.on_disconnect = Some(callback);
         self
     }
 
@@ -115,9 +180,11 @@ impl NodeLoader {
                 message: "returned an empty version string".to_owned(),
             });
         }
+        let major = parse_node_major(&version);
         Ok(NodeInfo {
             binary: program,
             version,
+            major,
         })
     }
 
@@ -131,33 +198,150 @@ impl NodeLoader {
         entry: impl AsRef<Path>,
         options: &NodeOptions,
     ) -> Result<IpcComponentHost, IpcError> {
-        let entry_path = entry.as_ref();
-        let entry_abs = if entry_path.is_absolute() {
-            entry_path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(IpcError::Transport)?
-                .join(entry_path)
-        };
+        if let Some(min_major) = options.min_node_major {
+            ensure_node_version(options.node_binary.as_deref(), min_major)?;
+        }
+        let entry_abs = absolutize(entry.as_ref())?;
         let runner_path = materialize_runtime()?;
-        let node = match &options.node_binary {
-            Some(path) => path.as_path(),
-            None => Path::new("node"),
-        };
-        let mut command = Command::new(node);
-        for arg in &options.node_args {
-            command.arg(arg);
-        }
-        command.arg(&runner_path).arg(&entry_abs);
+        let mut command = build_node_command(options, &runner_path);
+        command.arg(&entry_abs);
 
-        let mut ipc = options.ipc.clone();
-        if let Some(cwd) = &options.cwd {
-            ipc.cwd = Some(cwd.clone());
-        }
-        if !options.env.is_empty() {
-            ipc.env.extend(options.env.iter().cloned());
-        }
+        let ipc = build_ipc_options(options);
         IpcComponentHost::spawn(&mut command, &ipc)
+    }
+}
+
+/// A shared Node.js worker subprocess capable of hosting multiple independent
+/// JavaScript / TypeScript component modules in one OS process.
+///
+/// Use [`NodeWorker`] when hosting many lightweight plugins (such as importers
+/// or utility tools) to amortize Node.js startup time and baseline RSS memory,
+/// while preserving independent fiber lifecycles, cache-busted hot reloads,
+/// and verified unloading.
+pub struct NodeWorker {
+    host: IpcComponentHost,
+}
+
+impl NodeWorker {
+    /// Spawn a shared Node.js worker using default [`NodeOptions`].
+    pub fn spawn() -> Result<Self, IpcError> {
+        Self::spawn_with_options(&NodeOptions::default())
+    }
+
+    /// Spawn a shared Node.js worker with custom [`NodeOptions`].
+    pub fn spawn_with_options(options: &NodeOptions) -> Result<Self, IpcError> {
+        if let Some(min_major) = options.min_node_major {
+            ensure_node_version(options.node_binary.as_deref(), min_major)?;
+        }
+        let runner_path = materialize_runtime()?;
+        let mut command = build_node_command(options, &runner_path);
+        command.arg("--worker");
+
+        let ipc = build_ipc_options(options);
+        let host = IpcComponentHost::spawn(&mut command, &ipc)?;
+        Ok(Self { host })
+    }
+
+    /// Dynamically import `entry` inside this shared Node.js worker process.
+    ///
+    /// Each call appends a cache-busting query token to the module URL so
+    /// re-loading a modified file on disk picks up fresh code cleanly.
+    pub fn load_file(&self, entry: impl AsRef<Path>) -> Result<IpcModuleComponent, IpcError> {
+        let entry_abs = absolutize(entry.as_ref())?;
+        self.host.load_module(&entry_abs)
+    }
+
+    /// Whether the worker subprocess is still connected and not unloaded.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.host.is_alive()
+    }
+
+    /// Whether this worker has already been unloaded.
+    #[must_use]
+    pub fn is_unloaded(&self) -> bool {
+        self.host.is_unloaded()
+    }
+
+    /// Prove quiet state and shut down the shared worker subprocess.
+    pub fn unload(&self) -> Result<(), UnloadError> {
+        self.host.unload()
+    }
+
+    /// Async counterpart of [`NodeWorker::unload`].
+    pub async fn unload_async(&self) -> Result<(), UnloadError> {
+        self.host.unload_async().await
+    }
+}
+
+fn absolutize(entry_path: &Path) -> Result<PathBuf, IpcError> {
+    if entry_path.is_absolute() {
+        Ok(entry_path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(IpcError::Transport)?
+            .join(entry_path))
+    }
+}
+
+fn build_node_command(options: &NodeOptions, runner_path: &Path) -> Command {
+    let node = match &options.node_binary {
+        Some(path) => path.as_path(),
+        None => Path::new("node"),
+    };
+    let mut command = Command::new(node);
+    for arg in &options.node_args {
+        command.arg(arg);
+    }
+    command.arg(runner_path);
+    command
+}
+
+fn build_ipc_options(options: &NodeOptions) -> IpcOptions {
+    let mut ipc = options.ipc.clone();
+    if let Some(cwd) = &options.cwd {
+        ipc.cwd = Some(cwd.clone());
+    }
+    if !options.env.is_empty() {
+        ipc.env.extend(options.env.iter().cloned());
+    }
+    ipc
+}
+
+fn parse_node_major(version: &str) -> Option<u32> {
+    let trimmed = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    trimmed.split('.').next()?.parse::<u32>().ok()
+}
+
+fn ensure_node_version(binary: Option<&Path>, min_major: u32) -> Result<NodeInfo, IpcError> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, NodeInfo>>> = OnceLock::new();
+    let key = binary
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("node"));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let info = if let Some(cached) = cache.lock().unwrap().get(&key).cloned() {
+        cached
+    } else {
+        let probed = NodeLoader::detect_node(binary)?;
+        cache.lock().unwrap().insert(key, probed.clone());
+        probed
+    };
+    match info.major {
+        Some(major) if major >= min_major => Ok(info),
+        Some(_) => Err(IpcError::RuntimeNotFound {
+            program: info.binary.display().to_string(),
+            message: format!(
+                "Node.js {} is too old (requires >= v{min_major}); upgrade Node.js or configure NodeOptions::node_binary",
+                info.version
+            ),
+        }),
+        None => Err(IpcError::RuntimeNotFound {
+            program: info.binary.display().to_string(),
+            message: format!(
+                "could not parse Node.js major version from `{}` (requires >= v{min_major})",
+                info.version
+            ),
+        }),
     }
 }
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use yacordis::{ComponentError, Context, FiberState, Schema};
 use yacordis_loader::blobs::{self, HostBlob};
-use yacordis_node::{IpcError, IpcOptions, NodeLoader, NodeOptions, UnloadError};
+use yacordis_node::{IpcError, IpcOptions, NodeLoader, NodeOptions, NodeWorker, UnloadError};
 
 struct ThreadWaker(std::thread::Thread);
 impl Wake for ThreadWaker {
@@ -1617,5 +1617,386 @@ export function apply(ctx) {
         fiber.dispose_async().await;
         host.unload_async().await.expect("unload chunked blob host");
         assert_eq!(yacordis_loader::live_blobs(), 0);
+    });
+}
+
+#[test]
+fn subprocess_crash_disposes_live_fibers_and_fires_on_disconnect() {
+    let dir = TempPluginDir::new("crash_recovery");
+    let entry = dir.write(
+        "crasher.mjs",
+        r#"
+export const name = 'crasher-plugin'
+export function apply(ctx) {
+  ctx.provide('crash/svc', { alive: true })
+  ctx.on('crash/now', () => {
+    setTimeout(() => process.exit(1), 15)
+    return { exiting: true }
+  })
+}
+"#,
+    );
+
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let disconnected_c = Arc::clone(&disconnected);
+    let opts = NodeOptions::default().with_on_disconnect(Arc::new(move |_reason| {
+        disconnected_c.store(true, Ordering::SeqCst);
+    }));
+
+    let ctx = Context::new();
+    let host = NodeLoader::load_with_options(&entry, &opts).expect("load crasher");
+    block_on(async {
+        let fiber = host.install_async(&ctx, json!({})).await.expect("install");
+        assert!(host.is_alive());
+        assert!(ctx.has("crash/svc"));
+
+        let reply = ctx.serial("crash/now", &json!({})).await;
+        assert_eq!(reply, Some(json!({ "exiting": true })));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if disconnected.load(Ordering::SeqCst)
+                && !host.is_alive()
+                && !ctx.has("crash/svc")
+                && fiber.state() == FiberState::Disposed
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            disconnected.load(Ordering::SeqCst),
+            "on_disconnect callback must fire on unexpected crash"
+        );
+        assert!(!host.is_alive(), "host must report not alive after crash");
+        assert!(
+            !ctx.has("crash/svc"),
+            "crashed subprocess services must be auto-disposed"
+        );
+        assert_eq!(fiber.state(), FiberState::Disposed);
+
+        host.unload_async()
+            .await
+            .expect("unload_async after crash must succeed");
+    });
+}
+
+#[test]
+fn call_timeout_and_disposer_timeout_prevent_hung_plugin_deadlock() {
+    let dir = TempPluginDir::new("timeouts");
+    let entry = dir.write(
+        "hanger.mjs",
+        r#"
+export const name = 'hanger-plugin'
+export function apply(ctx) {
+  ctx.on('hang/sync', async () => {
+    await new Promise(() => {})
+    return { never: true }
+  })
+  ctx.on('hang/async', async () => {
+    await new Promise(() => {})
+    return { never: true }
+  })
+  return async () => {
+    await new Promise(() => {})
+  }
+}
+"#,
+    );
+
+    let opts = NodeOptions::default()
+        .with_call_timeout(Duration::from_millis(200))
+        .with_disposer_timeout(Duration::from_millis(200));
+
+    let ctx = Context::new();
+    let host = NodeLoader::load_with_options(&entry, &opts).expect("load hanger");
+    block_on(async {
+        let fiber = host.install_async(&ctx, json!({})).await.expect("install");
+        assert_eq!(fiber.state(), FiberState::Active);
+
+        let t0 = Instant::now();
+        let sync_res = ctx.bail("hang/sync", &json!({}));
+        assert_eq!(sync_res, None, "hung sync call must time out");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "sync call timeout took too long: {:?}",
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        let async_res = ctx.serial("hang/async", &json!({})).await;
+        assert_eq!(async_res, None, "hung async call must time out");
+        assert!(
+            t1.elapsed() < Duration::from_secs(3),
+            "async call timeout took too long: {:?}",
+            t1.elapsed()
+        );
+
+        let t2 = Instant::now();
+        fiber.dispose_async().await;
+        host.unload_async().await.expect("unload after timeout");
+        assert!(
+            t2.elapsed() < Duration::from_secs(3),
+            "disposer timeout + unload took too long: {:?}",
+            t2.elapsed()
+        );
+    });
+}
+
+#[test]
+fn isolated_env_hides_host_secrets_from_subprocess() {
+    assert!(
+        std::env::var_os("CARGO_PKG_NAME").is_some(),
+        "CARGO_PKG_NAME should be set in cargo test environment"
+    );
+
+    let dir = TempPluginDir::new("env_isolation");
+    let entry = dir.write(
+        "env_probe.mjs",
+        r#"
+export const name = 'env-probe'
+export function apply(ctx) {
+  ctx.provide('env/snapshot', {
+    cargoPkg: process.env.CARGO_PKG_NAME ?? null,
+    allowed: process.env.YACORDIS_ALLOWED_KEY ?? null,
+  })
+}
+"#,
+    );
+
+    let opts = NodeOptions::default()
+        .with_isolated_env()
+        .with_env("YACORDIS_ALLOWED_KEY", "secret-ok");
+
+    let ctx = Context::new();
+    let host = NodeLoader::load_with_options(&entry, &opts).expect("load env probe");
+    let fiber = host.install(&ctx, json!({})).expect("install env probe");
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(
+        *ctx.get::<Value>("env/snapshot").unwrap(),
+        json!({
+            "cargoPkg": null,
+            "allowed": "secret-ok",
+        })
+    );
+    fiber.dispose();
+    host.unload().expect("unload env probe");
+}
+
+#[test]
+fn streaming_blob_reader_and_writer_with_early_close_zero_leak() {
+    let dir = TempPluginDir::new("streaming_blob");
+    let entry = dir.write(
+        "streaming_blob.mjs",
+        r#"
+export const name = 'streaming-blob-plugin'
+export function apply(ctx) {
+  ctx.on('stream/transform', async (args) => {
+    const reader = await ctx.openBlobReader(args.blob)
+    if (!reader) return { ok: false }
+    const writer = await ctx.openBlobWriter()
+    let chunks = 0
+    for await (const chunk of reader) {
+      chunks++
+      const out = new Uint8Array(chunk.byteLength)
+      for (let i = 0; i < chunk.byteLength; i++) {
+        out[i] = (chunk[i] ^ 0xa5) & 0xff
+      }
+      await writer.write(out)
+    }
+    const ref = await writer.finish()
+    return {
+      ok: true,
+      blob: ref,
+      chunks,
+      bytesWritten: writer.bytesWritten,
+      bytesRead: reader.bytesRead,
+      totalLength: reader.totalLength,
+    }
+  })
+
+  ctx.on('stream/abort', async (args) => {
+    const reader = await ctx.openBlobReader(args.blob)
+    const first = await reader.read()
+    await reader.close()
+
+    const writer = await ctx.openBlobWriter()
+    await writer.write(new Uint8Array(200 * 1024))
+    await writer.abort()
+    return { ok: true, firstLen: first ? first.byteLength : 0 }
+  })
+}
+"#,
+    );
+
+    let mut opts = NodeOptions::default();
+    opts.ipc.max_frame_bytes = 128 * 1024;
+
+    let ctx = Context::new();
+    let host = NodeLoader::load_with_options(&entry, &opts).expect("load streaming blob plugin");
+    block_on(async {
+        let fiber = host.install_async(&ctx, json!({})).await.expect("install");
+
+        const SIZE: usize = 1024 * 1024;
+        let payload: Vec<u8> = (0..SIZE).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let expected: Vec<u8> = payload.iter().map(|&b| b ^ 0xa5).collect();
+
+        let host_blob = HostBlob::new(&ctx, payload).expect("publish 1 MiB blob");
+        let reply = ctx
+            .serial(
+                "stream/transform",
+                &json!({ "blob": host_blob.reference() }),
+            )
+            .await
+            .expect("stream/transform reply");
+        assert_eq!(reply["ok"], json!(true));
+        assert!(reply["chunks"].as_u64().unwrap_or(0) > 1);
+        assert_eq!(reply["bytesWritten"], json!(SIZE));
+        assert_eq!(reply["bytesRead"], json!(SIZE));
+        assert_eq!(reply["totalLength"], json!(SIZE));
+
+        let returned = blobs::take(&reply["blob"]).expect("adopt streamed blob");
+        assert_eq!(returned.as_slice(), expected.as_slice());
+
+        let abort_reply = ctx
+            .serial("stream/abort", &json!({ "blob": host_blob.reference() }))
+            .await
+            .expect("stream/abort reply");
+        assert_eq!(abort_reply["ok"], json!(true));
+        assert!(abort_reply["firstLen"].as_u64().unwrap_or(0) > 0);
+
+        drop(returned);
+        drop(host_blob);
+        fiber.dispose_async().await;
+        host.unload_async().await.expect("unload streaming host");
+        assert_eq!(yacordis_loader::live_blobs(), 0);
+    });
+}
+
+#[test]
+fn node_min_version_check_rejects_too_old_requirement() {
+    let info = NodeLoader::detect_node(None).expect("detect node");
+    assert!(
+        info.major >= Some(22),
+        "expected Node >= 22 in test environment, got {}",
+        info.version
+    );
+
+    let dir = TempPluginDir::new("min_node_ver");
+    let entry = dir.write("noop.mjs", "export function apply() {}\n");
+    let opts = NodeOptions::default().with_min_node_major(Some(999));
+    let err = match NodeLoader::load_with_options(&entry, &opts) {
+        Ok(_) => panic!("expected RuntimeNotFound"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, IpcError::RuntimeNotFound { .. }),
+        "expected RuntimeNotFound, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("999"),
+        "error should mention required major version: {err}"
+    );
+}
+
+#[test]
+fn shared_node_worker_hosts_multiple_modules_and_hot_reloads() {
+    let dir = TempPluginDir::new("shared_worker");
+    let mod_a_path = dir.write(
+        "mod_a.mjs",
+        r#"
+export const name = 'worker-mod-a'
+export const provides = ['worker-math']
+export function apply(ctx) {
+  ctx.provideService('worker-math', {
+    add(a, b) {
+      return a + b
+    },
+    pid() {
+      return process.pid
+    },
+  })
+}
+"#,
+    );
+    let mod_b_path = dir.write(
+        "mod_b.mjs",
+        r#"
+export const name = 'worker-mod-b'
+export const inject = ['worker-math']
+export async function apply(ctx) {
+  const math = ctx.service('worker-math')
+  const sum = await math.add(20, 22)
+  const pidA = await math.pid()
+  ctx.provide('worker/report', { sum, pidA, pidB: process.pid, version: 1 })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let worker = NodeWorker::spawn().expect("spawn shared NodeWorker");
+    assert!(worker.is_alive());
+
+    block_on(async {
+        let mod_a = worker.load_file(&mod_a_path).expect("load mod_a");
+        let mod_b_v1 = worker.load_file(&mod_b_path).expect("load mod_b v1");
+
+        let f_a = mod_a
+            .install_async(&ctx, json!({}))
+            .await
+            .expect("install mod_a");
+        let f_b = mod_b_v1
+            .install_async(&ctx, json!({}))
+            .await
+            .expect("install mod_b v1");
+
+        let report_v1 = ctx.get::<Value>("worker/report").unwrap();
+        assert_eq!(report_v1["sum"], json!(42));
+        assert_eq!(report_v1["version"], json!(1));
+        assert_eq!(
+            report_v1["pidA"], report_v1["pidB"],
+            "both modules must run inside the same Node.js worker process"
+        );
+        let worker_pid = report_v1["pidA"].clone();
+        drop(report_v1);
+
+        // Hot-reload mod_b in place inside the same worker process.
+        std::fs::write(
+            &mod_b_path,
+            r#"
+export const name = 'worker-mod-b'
+export const inject = ['worker-math']
+export async function apply(ctx) {
+  const math = ctx.service('worker-math')
+  const sum = await math.add(100, 23)
+  const pidA = await math.pid()
+  ctx.provide('worker/report', { sum, pidA, pidB: process.pid, version: 2 })
+}
+"#,
+        )
+        .expect("overwrite mod_b");
+
+        let mod_b_v2 = worker.load_file(&mod_b_path).expect("load mod_b v2");
+        let replaced = mod_b_v1
+            .replace_in_async(&ctx, &mod_b_v2)
+            .await
+            .expect("hot-reload mod_b");
+        assert_eq!(replaced.len(), 1);
+
+        let report_v2 = ctx.get::<Value>("worker/report").unwrap();
+        assert_eq!(report_v2["sum"], json!(123));
+        assert_eq!(report_v2["version"], json!(2));
+        assert_eq!(report_v2["pidA"], worker_pid);
+        assert_eq!(report_v2["pidB"], worker_pid);
+        drop(report_v2);
+
+        f_b.dispose_async().await;
+        f_a.dispose_async().await;
+        drop(mod_b_v2);
+        drop(mod_b_v1);
+        drop(mod_a);
+        worker.unload_async().await.expect("unload shared worker");
+        assert!(worker.is_unloaded());
     });
 }

@@ -1,7 +1,7 @@
 //! Public host API for spawning, installing, replacing, and unloading
 //! out-of-process components.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,7 +17,7 @@ use crate::protocol::{
     ENV_ENDPOINT, ENV_PROTOCOL, ENV_TOKEN, MAX_FRAME_BYTES, PROTOCOL_VERSION, constant_time_eq,
     generate_token, inject_of, parse_manifest, read_frame, write_frame,
 };
-use crate::session::{IpcSession, LogSink};
+use crate::session::{DisconnectCallback, IpcSession, LogSink};
 use crate::transport::{Listener, TransportKind};
 
 /// Options controlling how an [`IpcComponentHost`] spawns and supervises a
@@ -30,10 +30,25 @@ pub struct IpcOptions {
     pub startup_timeout: Duration,
     /// Maximum time to wait for graceful shutdown after sending `shutdown`.
     pub shutdown_timeout: Duration,
+    /// Optional per-call timeout applied to guest `apply`, listener, and
+    /// middleware invocations (`None` disables the timeout).
+    pub call_timeout: Option<Duration>,
+    /// Maximum time to wait for each guest disposer during fiber teardown.
+    pub disposer_timeout: Duration,
     /// Maximum payload size in bytes for a single wire frame.
     pub max_frame_bytes: usize,
+    /// When `true`, clears inherited parent environment variables before
+    /// spawning the subprocess (re-applying only essential OS variables and
+    /// [`env_passthrough`](Self::env_passthrough) / [`env`](Self::env)).
+    pub env_clear: bool,
+    /// Additional parent environment variable names forwarded when
+    /// [`env_clear`](Self::env_clear) is `true`.
+    pub env_passthrough: Vec<String>,
     /// Optional sink for guest `log` calls and stdout/stderr lines.
     pub log_sink: Option<LogSink>,
+    /// Optional callback invoked when the guest process disconnects
+    /// unexpectedly (crash/OOM) rather than via `unload`.
+    pub on_disconnect: Option<DisconnectCallback>,
     /// Optional working directory override for the subprocess.
     pub cwd: Option<PathBuf>,
     /// Extra environment variables appended to the subprocess command.
@@ -46,11 +61,56 @@ impl Default for IpcOptions {
             transport: TransportKind::Auto,
             startup_timeout: Duration::from_secs(15),
             shutdown_timeout: Duration::from_secs(5),
+            call_timeout: None,
+            disposer_timeout: Duration::from_secs(5),
             max_frame_bytes: MAX_FRAME_BYTES,
+            env_clear: false,
+            env_passthrough: Vec::new(),
             log_sink: None,
+            on_disconnect: None,
             cwd: None,
             env: Vec::new(),
         }
+    }
+}
+
+impl IpcOptions {
+    /// Enable isolated subprocess environment (clears inherited parent secrets
+    /// such as API keys while preserving essential OS variables).
+    #[must_use]
+    pub fn with_isolated_env(mut self) -> Self {
+        self.env_clear = true;
+        self
+    }
+
+    /// Forward an additional parent environment variable when
+    /// [`env_clear`](Self::env_clear) is enabled.
+    #[must_use]
+    pub fn with_env_passthrough(mut self, key: impl Into<String>) -> Self {
+        self.env_passthrough.push(key.into());
+        self
+    }
+
+    /// Set a per-call timeout for guest invocations.
+    #[must_use]
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = Some(timeout);
+        self
+    }
+
+    /// Override the maximum time allowed for each guest disposer on teardown.
+    #[must_use]
+    pub fn with_disposer_timeout(mut self, timeout: Duration) -> Self {
+        self.disposer_timeout = timeout;
+        self
+    }
+
+    /// Register a callback invoked if the guest process crashes or disconnects
+    /// unexpectedly.
+    #[must_use]
+    pub fn with_on_disconnect(mut self, callback: DisconnectCallback) -> Self {
+        self.on_disconnect = Some(callback);
+        self
     }
 }
 
@@ -76,13 +136,19 @@ impl IpcComponentHost {
         let listener = Listener::bind(options.transport).map_err(IpcError::Transport)?;
         let token = generate_token()?;
 
-        command
-            .env(ENV_ENDPOINT, listener.endpoint())
-            .env(ENV_TOKEN, &token)
-            .env(ENV_PROTOCOL, PROTOCOL_VERSION.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        if options.env_clear {
+            command.env_clear();
+            for key in essential_os_env_keys() {
+                if let Some(val) = std::env::var_os(key) {
+                    command.env(key, val);
+                }
+            }
+            for key in &options.env_passthrough {
+                if let Some(val) = std::env::var_os(key) {
+                    command.env(key, val);
+                }
+            }
+        }
 
         if let Some(cwd) = &options.cwd {
             command.current_dir(cwd);
@@ -91,7 +157,24 @@ impl IpcComponentHost {
             command.env(key, value);
         }
 
+        command
+            .env(ENV_ENDPOINT, listener.endpoint())
+            .env(ENV_TOKEN, &token)
+            .env(ENV_PROTOCOL, PROTOCOL_VERSION.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
         let mut child = command.spawn().map_err(IpcError::Spawn)?;
+        #[cfg(windows)]
+        attach_to_kill_on_close_job(&child);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stderr_tail = Arc::new(Mutex::new(String::new()));
@@ -196,7 +279,10 @@ impl IpcComponentHost {
             None,
             stderr_tail,
             options.max_frame_bytes,
+            options.call_timeout,
+            options.disposer_timeout,
             options.log_sink.clone(),
+            options.on_disconnect.clone(),
         );
         if let Some(t) = stderr_thread {
             session.adopt_thread(t);
@@ -395,6 +481,271 @@ impl IpcComponentHost {
     #[must_use]
     pub fn is_unloaded(&self) -> bool {
         self.lease.is_closed()
+    }
+
+    /// Whether the underlying subprocess is still connected and not unloaded.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|session| session.is_alive())
+    }
+
+    /// Dynamically load an additional component module inside this running
+    /// subprocess (used by shared multi-component workers such as `NodeWorker`).
+    pub fn load_module(&self, entry: impl AsRef<Path>) -> Result<IpcModuleComponent, IpcError> {
+        let session = self
+            .session
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| IpcError::Protocol("component host is unloaded".to_owned()))?;
+        let (callback_id, manifest) = session.load_module(entry.as_ref())?;
+        let adapter = IpcComponent::create_child(
+            manifest.name.clone(),
+            inject_of(&manifest),
+            manifest.provides.clone(),
+            session,
+            callback_id,
+            Arc::clone(&self.lease),
+        );
+        Ok(IpcModuleComponent {
+            lease: Arc::clone(&self.lease),
+            manifest,
+            adapter,
+        })
+    }
+}
+
+/// One component module loaded dynamically inside a shared [`IpcComponentHost`]
+/// worker process.
+pub struct IpcModuleComponent {
+    lease: Arc<SessionLease>,
+    /// Parsed manifest reported by the loaded module.
+    pub manifest: ComponentManifest,
+    adapter: Arc<IpcComponent>,
+}
+
+impl IpcModuleComponent {
+    /// Return the erased component adapter for passing to `ctx.component_dyn`.
+    #[must_use]
+    pub fn component(&self) -> Arc<dyn Component> {
+        self.adapter.clone()
+    }
+
+    /// Install this loaded module into `ctx`.
+    pub fn install(
+        &self,
+        ctx: &Context,
+        config: impl Into<Value>,
+    ) -> Result<FiberHandle, CordisError> {
+        if self.lease.is_closed() {
+            return Err(CordisError::InactiveContext {
+                action: "install a component from an unloaded IPC host",
+                fiber: self.manifest.name.clone(),
+            });
+        }
+        let handle = ctx.component_dyn(self.component(), config)?;
+        self.lease.register_fiber(
+            handle.clone(),
+            handle.name().or_else(|| self.manifest.name.clone()),
+        );
+        if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
+            let _ = handle.settle(Duration::from_secs(30));
+            ctx.quiesce();
+        }
+        Ok(handle)
+    }
+
+    /// Async counterpart of [`IpcModuleComponent::install`].
+    pub async fn install_async(
+        &self,
+        ctx: &Context,
+        config: impl Into<Value>,
+    ) -> Result<FiberHandle, CordisError> {
+        if self.lease.is_closed() {
+            return Err(CordisError::InactiveContext {
+                action: "install a component from an unloaded IPC host",
+                fiber: self.manifest.name.clone(),
+            });
+        }
+        let handle = ctx.component_dyn(self.component(), config)?;
+        self.lease.register_fiber(
+            handle.clone(),
+            handle.name().or_else(|| self.manifest.name.clone()),
+        );
+        let _ = handle.settled().await;
+        Ok(handle)
+    }
+
+    /// Replace every fiber installed from this module with `replacement` in place.
+    pub fn replace_in(
+        &self,
+        ctx: &Context,
+        replacement: &IpcModuleComponent,
+    ) -> Result<Vec<FiberHandle>, CordisError> {
+        if self.lease.is_closed() || replacement.lease.is_closed() {
+            return Err(CordisError::InactiveContext {
+                action: "replace a component from an unloaded IPC host",
+                fiber: self.manifest.name.clone(),
+            });
+        }
+        let handles = ctx.replace_component(self.component(), replacement.component())?;
+        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
+            replacement.lease.adopt_fibers_from(&self.lease, &handles);
+        }
+        if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
+            for handle in &handles {
+                let _ = handle.settle(Duration::from_secs(30));
+            }
+            ctx.quiesce();
+        }
+        Ok(handles)
+    }
+
+    /// Async counterpart of [`IpcModuleComponent::replace_in`].
+    pub async fn replace_in_async(
+        &self,
+        ctx: &Context,
+        replacement: &IpcModuleComponent,
+    ) -> Result<Vec<FiberHandle>, CordisError> {
+        if self.lease.is_closed() || replacement.lease.is_closed() {
+            return Err(CordisError::InactiveContext {
+                action: "replace a component from an unloaded IPC host",
+                fiber: self.manifest.name.clone(),
+            });
+        }
+        let handles = ctx.replace_component(self.component(), replacement.component())?;
+        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
+            replacement.lease.adopt_fibers_from(&self.lease, &handles);
+        }
+        for handle in &handles {
+            let _ = handle.settled().await;
+        }
+        Ok(handles)
+    }
+}
+
+fn essential_os_env_keys() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &[
+            "PATH",
+            "Path",
+            "SYSTEMROOT",
+            "SystemRoot",
+            "WINDIR",
+            "COMSPEC",
+            "ComSpec",
+            "PATHEXT",
+            "USERPROFILE",
+            "TEMP",
+            "TMP",
+            "APPDATA",
+            "LOCALAPPDATA",
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER"]
+    }
+}
+
+#[cfg(windows)]
+fn attach_to_kill_on_close_job(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(
+            attributes: *mut core::ffi::c_void,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn SetInformationJobObject(
+            job: *mut core::ffi::c_void,
+            class: u32,
+            info: *const core::ffi::c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            job: *mut core::ffi::c_void,
+            process: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    struct JobHandle(*mut core::ffi::c_void);
+    // SAFETY: Win32 kernel Job Object handles are process-wide and thread-safe
+    // to share for `AssignProcessToJobObject`.
+    unsafe impl Send for JobHandle {}
+    unsafe impl Sync for JobHandle {}
+
+    static JOB: OnceLock<Option<JobHandle>> = OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if handle.is_null() {
+            return None;
+        }
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            handle,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            (&raw const info).cast(),
+            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+        );
+        if ok == 0 {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(JobHandle(handle))
+    });
+
+    if let Some(job) = job {
+        unsafe {
+            let _ = AssignProcessToJobObject(job.0, child.as_raw_handle().cast());
+        }
     }
 }
 

@@ -91,6 +91,12 @@ interface DropCallbackMessage extends WireHeader {
   callback_id: number
 }
 
+interface LoadModuleMessage extends WireHeader {
+  type: 'load_module'
+  req_id: number
+  entry: string
+}
+
 interface ShutdownMessage extends WireHeader {
   type: 'shutdown'
 }
@@ -100,6 +106,7 @@ type IncomingMessage =
   | InvokeMessage
   | CancelMessage
   | DropCallbackMessage
+  | LoadModuleMessage
   | ShutdownMessage
   | WireHeader
 
@@ -148,6 +155,7 @@ class GuestRuntime {
   #ownCtxIds = new Set<number>()
   #rootComponent: NormalizedComponent
   #maxFrameBytes: number = MAX_FRAME_BYTES
+  #loadSeq = 0
   #shuttingDown = false
 
   constructor(
@@ -348,6 +356,10 @@ class GuestRuntime {
         }
         break
       }
+      case 'load_module': {
+        void this.#handleLoadModule(header as LoadModuleMessage)
+        break
+      }
       case 'shutdown': {
         this.#shutdown()
         break
@@ -481,6 +493,38 @@ class GuestRuntime {
     }
   }
 
+  async #handleLoadModule(msg: LoadModuleMessage): Promise<void> {
+    try {
+      const absoluteEntry = path.resolve(msg.entry)
+      const url = `${pathToFileURL(absoluteEntry).href}?yacordis_v=${++this.#loadSeq}`
+      const mod: unknown = await import(url)
+      const normalized = normalizeComponent(mod)
+      const entry: RegisteredComponent = {
+        apply: normalized.apply,
+        configSchema: normalized.configSchema,
+      }
+      const callbackId = this.registerCallback(entry)
+      if (!this.#shuttingDown) {
+        writeFrame(this.#socket, {
+          type: 'load_module_reply',
+          req_id: msg.req_id,
+          ok: true,
+          callback_id: callbackId,
+          manifest: normalized.manifest,
+        })
+      }
+    } catch (err) {
+      if (!this.#shuttingDown) {
+        writeFrame(this.#socket, {
+          type: 'load_module_reply',
+          req_id: msg.req_id,
+          ok: false,
+          error: formatError(err),
+        })
+      }
+    }
+  }
+
   #normalizeApplyReturn(ret: unknown): Record<string, unknown> {
     const disposers = this.#collectDisposers(ret)
     if (disposers.length > 0) {
@@ -545,9 +589,22 @@ async function main(): Promise<void> {
     throw new Error(`protocol version mismatch: host=${envProto}, sdk=${PROTOCOL_VERSION}`)
   }
 
-  const absoluteEntry = path.resolve(entryPath)
-  const mod: unknown = await import(pathToFileURL(absoluteEntry).href)
-  const rootComponent = normalizeComponent(mod)
+  let rootComponent: NormalizedComponent
+  if (entryPath === '--worker') {
+    rootComponent = {
+      manifest: {
+        name: 'yacordis-node-worker',
+        inject: { required: [], optional: [] },
+        provides: [],
+      },
+      configSchema: undefined,
+      apply: () => undefined,
+    }
+  } else {
+    const absoluteEntry = path.resolve(entryPath)
+    const mod: unknown = await import(pathToFileURL(absoluteEntry).href)
+    rootComponent = normalizeComponent(mod)
+  }
 
   const socket = await connectEndpoint(endpoint)
   const runtime = new GuestRuntime(socket, rootComponent)

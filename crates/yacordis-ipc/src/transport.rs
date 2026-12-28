@@ -105,7 +105,15 @@ impl Listener {
                 static SEQ: AtomicU64 = AtomicU64::new(1);
                 let seq = SEQ.fetch_add(1, Ordering::Relaxed);
                 let pid = std::process::id();
-                let dir_path = std::env::temp_dir().join(format!("yacordis-ipc-{pid}-{seq}"));
+                let dir_name = format!("yc-{pid}-{seq}");
+                let candidate = std::env::temp_dir().join(&dir_name);
+                // Keep socket paths safely below macOS SUN_LEN (104 bytes) and
+                // Linux SUN_LEN (108 bytes) even when TMPDIR is deeply nested.
+                let dir_path = if candidate.join("s.sock").as_os_str().len() > 96 {
+                    PathBuf::from("/tmp").join(&dir_name)
+                } else {
+                    candidate
+                };
                 std::fs::create_dir_all(&dir_path)?;
                 let _ = std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o700));
                 let socket_path = dir_path.join("s.sock");
