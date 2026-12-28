@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v4
@@ -98,3 +98,18 @@ jobs:
         if: steps.check-version.outputs.published != 'true'
         working-directory: crates/yacordis-node/sdk
         run: npm publish --provenance --access public
+      - name: Create tag and GitHub Release for @yacordis/sdk
+        if: steps.check-version.outputs.published != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SDK_VERSION: ${{ steps.check-version.outputs.version }}
+        run: |
+          tag="@yacordis/sdk@${SDK_VERSION}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; skipping."
+          else
+            gh release create "$tag" \
+              --target "$GITHUB_SHA" \
+              --title "$tag" \
+              --notes "Published \`$tag\` to npm."
+          fi
