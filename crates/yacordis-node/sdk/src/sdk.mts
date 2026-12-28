@@ -732,7 +732,9 @@ export class Context {
       if (typeof fn !== 'function') {
         return { ok: false, error: `unknown method "${call.method}" on service "${serviceName}"` }
       }
-      const args = Array.isArray(call.args) ? call.args : []
+      const args = Array.isArray(call.args)
+        ? call.args
+        : (call.args === undefined || call.args === null ? [] : [call.args])
       try {
         const value: unknown = await fn.apply(
           { ctx: this, caller, signal: this.#fiber.signal },
@@ -772,17 +774,21 @@ export class Context {
         }
         return async (...args: unknown[]) => {
           const meta = await this.get<RpcMeta>(serviceName)
-          if (!meta || !meta.$rpc || typeof meta.$rpc.event !== 'string') {
-            throw new Error(`service "${serviceName}" is not available or does not expose RPC`)
+          if (meta && meta.$rpc && typeof meta.$rpc.event === 'string') {
+            const reply = await this.serial<RpcReply>(meta.$rpc.event, { method: prop, args })
+            if (!reply || typeof reply !== 'object') {
+              throw new Error(`service "${serviceName}" did not respond to "${prop}"`)
+            }
+            if (!reply.ok) {
+              throw new Error(reply.error || `RPC call "${serviceName}.${prop}" failed`)
+            }
+            return reply.value
           }
-          const reply = await this.serial<RpcReply>(meta.$rpc.event, { method: prop, args })
-          if (!reply || typeof reply !== 'object') {
-            throw new Error(`service "${serviceName}" did not respond to "${prop}"`)
+          if (await this.has(serviceName)) {
+            const payload = args.length === 0 ? null : args.length === 1 ? args[0] : args
+            return this.callRpc(serviceName, prop, payload)
           }
-          if (!reply.ok) {
-            throw new Error(reply.error || `RPC call "${serviceName}.${prop}" failed`)
-          }
-          return reply.value
+          throw new Error(`service "${serviceName}" is not available or does not expose RPC`)
         }
       },
     })

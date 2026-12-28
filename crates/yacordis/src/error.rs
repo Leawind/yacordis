@@ -104,6 +104,12 @@ impl ComponentError {
         &*self.0
     }
 
+    /// Unwrap into the underlying boxed error.
+    #[must_use]
+    pub fn into_boxed_error(self) -> Box<dyn std::error::Error + Send + Sync> {
+        self.0
+    }
+
     /// Attach a formatted component installation stack to this error message.
     #[must_use]
     pub fn with_stack(self, stack: &[ComponentFrame]) -> Self {
@@ -137,6 +143,24 @@ impl fmt::Display for ComponentError {
 impl<E: std::error::Error + Send + Sync + 'static> From<E> for ComponentError {
     fn from(e: E) -> Self {
         ComponentError(Box::new(e))
+    }
+}
+
+impl From<ComponentError> for Box<dyn std::error::Error + Send + Sync> {
+    fn from(err: ComponentError) -> Self {
+        err.0
+    }
+}
+
+impl From<ComponentError> for Box<dyn std::error::Error> {
+    fn from(err: ComponentError) -> Self {
+        err.0
+    }
+}
+
+impl From<ComponentError> for CordisError {
+    fn from(err: ComponentError) -> Self {
+        CordisError::ComponentError(err)
     }
 }
 

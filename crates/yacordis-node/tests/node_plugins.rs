@@ -1443,3 +1443,112 @@ export async function apply(ctx) {
             .expect("unload_async after cancel");
     });
 }
+
+#[test]
+fn unified_cross_language_rpc_between_rust_and_node() {
+    let dir = TempPluginDir::new("unified_rpc");
+    let provider_path = dir.write(
+        "node_rpc.mjs",
+        r#"
+export const name = 'node-rpc-provider'
+export const provides = ['calc']
+export function apply(ctx) {
+  ctx.provideService('calc', {
+    async add(a, b) {
+      return a + b
+    },
+    async greet(who) {
+      return `hello, ${who}`
+    },
+    async track(tag) {
+      this.caller.provide(`node-tracked/${tag}`, { owner: tag })
+      return { tracked: tag }
+    },
+    async fail(msg) {
+      throw new Error(`node-boom:${msg}`)
+    },
+  })
+}
+"#,
+    );
+    let consumer_path = dir.write(
+        "node_calls_rust.mjs",
+        r#"
+export const name = 'node-calls-rust'
+export const inject = ['host-math']
+export async function apply(ctx) {
+  const math = ctx.service('host-math')
+  const tripled = await math.triple(14)
+  ctx.provide('node/tripled', { value: tripled })
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    ctx.provide_rpc(
+        "host-math",
+        Arc::new(|_caller, method, args: Value| {
+            Box::pin(async move {
+                if method == "triple" {
+                    Ok(json!(args.as_i64().unwrap_or(0) * 3))
+                } else {
+                    Err(ComponentError::new("unknown method"))
+                }
+            })
+        }),
+    )
+    .expect("provide_rpc");
+
+    let provider = NodeLoader::load_file(&provider_path).expect("load node rpc provider");
+    let consumer = NodeLoader::load_file(&consumer_path).expect("load node consumer");
+
+    block_on(async {
+        let f_provider = provider
+            .install_async(&ctx, json!({}))
+            .await
+            .expect("install provider");
+        let f_consumer = consumer
+            .install_async(&ctx, json!({}))
+            .await
+            .expect("install consumer");
+        assert_eq!(f_provider.state(), FiberState::Active);
+        assert_eq!(f_consumer.state(), FiberState::Active);
+
+        // Node ctx.service('host-math').triple(14) -> Rust provide_rpc("host-math")
+        assert_eq!(
+            *ctx.get::<Value>("node/tripled").unwrap(),
+            json!({ "value": 42 })
+        );
+
+        // Rust ctx.call_rpc -> Node provideService (multi-arg, single-arg, error, caller tracking)
+        let sum = ctx
+            .call_rpc("calc", "add", json!([19, 23]))
+            .await
+            .expect("rust -> node multi-arg rpc");
+        assert_eq!(sum, json!(42));
+
+        let greeting = ctx
+            .call_rpc("calc", "greet", json!("rust"))
+            .await
+            .expect("rust -> node single-arg rpc");
+        assert_eq!(greeting, json!("hello, rust"));
+
+        let err = ctx
+            .call_rpc("calc", "fail", json!("bad"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("node-boom:bad"));
+
+        let tracked = ctx
+            .call_rpc("calc", "track", json!("rust-caller"))
+            .await
+            .expect("rust -> node caller tracking");
+        assert_eq!(tracked, json!({ "tracked": "rust-caller" }));
+        assert!(ctx.has("node-tracked/rust-caller"));
+
+        f_consumer.dispose_async().await;
+        f_provider.dispose_async().await;
+        consumer.unload_async().await.expect("unload consumer");
+        provider.unload_async().await.expect("unload provider");
+    });
+}

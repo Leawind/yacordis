@@ -503,3 +503,34 @@ fn config_merge_deep_intercepts_and_track_caller_stack() {
     parent.dispose();
     let _ = Duration::from_millis(1);
 }
+
+#[test]
+fn component_error_converts_into_boxed_error_and_cordis_error() {
+    fn as_dyn_error() -> Result<(), Box<dyn std::error::Error>> {
+        Err(ComponentError::new("dyn-err"))?
+    }
+    fn as_send_sync_error() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err(ComponentError::new("send-sync-err"))?
+    }
+    fn as_cordis_error() -> Result<(), CordisError> {
+        Err(ComponentError::new("cordis-err"))?
+    }
+
+    assert_eq!(as_dyn_error().unwrap_err().to_string(), "dyn-err");
+    assert_eq!(
+        as_send_sync_error().unwrap_err().to_string(),
+        "send-sync-err"
+    );
+    assert!(
+        as_cordis_error()
+            .unwrap_err()
+            .to_string()
+            .contains("cordis-err")
+    );
+    assert_eq!(
+        ComponentError::new("unwrapped")
+            .into_boxed_error()
+            .to_string(),
+        "unwrapped"
+    );
+}

@@ -820,18 +820,47 @@ impl Context {
         self.provide(name, rpc)
     }
 
-    /// Invoke a method on a dynamic async RPC service registered via
-    /// [`Context::provide_rpc`], passing this context as the `caller`.
+    /// Invoke a method on a dynamic async RPC service, passing this context as
+    /// the `caller`.
+    ///
+    /// Resolves both native [`Context::provide_rpc`] services and `$rpc`-backed
+    /// cross-language services (such as `@yacordis/sdk`'s `provideService`).
     pub async fn call_rpc(
         &self,
         service: &str,
         method: impl Into<String>,
         args: Value,
     ) -> Result<Value, ComponentError> {
-        let rpc = self
-            .get::<RpcService>(service)
-            .ok_or_else(|| ComponentError::new(format!("rpc service `{service}` not available")))?;
-        rpc.call(self.clone(), method, args).await
+        let method = method.into();
+        if let Some(rpc) = self.get::<RpcService>(service) {
+            return rpc.call(self.clone(), method, args).await;
+        }
+        if let Some(meta) = self.get::<Value>(service) {
+            if let Some(event) = meta
+                .get("$rpc")
+                .and_then(|r| r.get("event"))
+                .and_then(Value::as_str)
+            {
+                let payload = serde_json::json!({ "method": method, "args": args });
+                let reply = self.serial(event, &payload).await.ok_or_else(|| {
+                    ComponentError::new(format!(
+                        "rpc service `{service}` did not respond to `{method}`"
+                    ))
+                })?;
+                if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                    return Ok(reply.get("value").cloned().unwrap_or(Value::Null));
+                }
+                let message = reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("rpc call `{service}.{method}` failed"));
+                return Err(ComponentError::new(message));
+            }
+        }
+        Err(ComponentError::new(format!(
+            "rpc service `{service}` not available"
+        )))
     }
 
     /// Whether a service is currently resolvable from this context.
