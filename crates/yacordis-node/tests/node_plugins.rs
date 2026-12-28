@@ -10,6 +10,10 @@ use yacordis::{ComponentError, Context, FiberState, Schema};
 use yacordis_loader::blobs::{self, HostBlob};
 use yacordis_node::{IpcError, IpcOptions, NodeLoader, NodeOptions, NodeWorker, UnloadError};
 
+// `yacordis_loader::live_blobs()` is a process-global counter; serialize tests
+// that mint or assert zero live blobs so parallel test threads do not race.
+static BLOB_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 struct ThreadWaker(std::thread::Thread);
 impl Wake for ThreadWaker {
     fn wake(self: Arc<Self>) {
@@ -548,6 +552,7 @@ export function apply(ctx) {
 
 #[test]
 fn cross_language_blob_interop_and_zero_leak() {
+    let _blob_guard = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempPluginDir::new("blob");
     let entry = dir.write(
         "blob.mjs",
@@ -736,6 +741,7 @@ export function apply(ctx, config) {
 
 #[test]
 fn wold_style_tool_plugin_end_to_end() {
+    let _blob_guard = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempPluginDir::new("wold_style");
     let plugin_path = dir.write(
         "echo_tool.mjs",
@@ -1555,6 +1561,7 @@ export async function apply(ctx) {
 
 #[test]
 fn chunked_blob_exceeding_max_frame_bytes_and_welcome_limit() {
+    let _blob_guard = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempPluginDir::new("chunked_blob");
     let entry = dir.write(
         "chunked_blob.mjs",
@@ -1786,6 +1793,7 @@ export function apply(ctx) {
 
 #[test]
 fn streaming_blob_reader_and_writer_with_early_close_zero_leak() {
+    let _blob_guard = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempPluginDir::new("streaming_blob");
     let entry = dir.write(
         "streaming_blob.mjs",

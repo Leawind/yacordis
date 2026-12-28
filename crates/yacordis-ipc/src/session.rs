@@ -1578,12 +1578,7 @@ impl IpcSession {
                         _ => return Err(format!("unknown fiber handle `{id}`")),
                     }
                 }
-                _ => {
-                    let entry = self.context_entry(call.ctx_id).ok_or_else(|| {
-                        format!("unknown or disposed context id `{}`", call.ctx_id)
-                    })?;
-                    entry.ctx.fiber()
-                }
+                _ => self.resolve_ctx(call.ctx_id, ctx_override)?.fiber(),
             };
             fiber.set_inject(inject).map_err(|err| err.to_string())?;
             return Ok((Value::Null, Vec::new()));
@@ -1595,15 +1590,7 @@ impl IpcSession {
             );
         }
 
-        let entry = self
-            .context_entry(call.ctx_id)
-            .ok_or_else(|| format!("unknown or disposed context id `{}`", call.ctx_id))?;
-        let ctx = match ctx_override {
-            Some((override_id, override_ctx)) if *override_id == call.ctx_id => {
-                override_ctx.clone()
-            }
-            _ => entry.ctx,
-        };
+        let ctx = self.resolve_ctx(call.ctx_id, ctx_override)?;
 
         match op {
             "provide" => {
@@ -1645,6 +1632,9 @@ impl IpcSession {
                 let new_ctx_id = call.params["new_ctx_id"]
                     .as_u64()
                     .ok_or_else(|| "isolate requires numeric `new_ctx_id`".to_owned())?;
+                let entry = self
+                    .context_entry(call.ctx_id)
+                    .ok_or_else(|| format!("unknown or disposed context id `{}`", call.ctx_id))?;
                 let derived = ctx.isolate(&name);
                 entry.exec_ctx_ids.lock().unwrap().push(new_ctx_id);
                 self.contexts.lock().unwrap().insert(
