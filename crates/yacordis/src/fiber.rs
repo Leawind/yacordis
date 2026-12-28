@@ -1983,17 +1983,26 @@ impl Fiber {
             if new_epoch == inner.epoch {
                 return Vec::new();
             }
-            let old_epoch = inner.epoch.clone();
-            inner.epoch = new_epoch.clone();
-            lifecycle_trace::trace(
-                &format!("refresh(unloading) {old_epoch:?} -> {new_epoch:?}"),
-                self,
-            );
             if let Some(epoch) = new_epoch {
-                if self.scheduling.load(Ordering::Acquire) {
-                    return vec![(self.strong(), Op::Reload { epoch: Some(epoch) })];
+                // Only advance `inner.epoch` to `Some(epoch)` when we actually
+                // queue a matching `Op::Reload` into an active `schedule()` loop.
+                // When unloading directly (e.g. `restart` / `restart_async`),
+                // leaving `inner.epoch` unset lets the post-unload `refresh()`
+                // observe the pending transition and trigger reload.
+                if !self.scheduling.load(Ordering::Acquire) {
+                    return Vec::new();
                 }
+                let old_epoch = inner.epoch.clone();
+                inner.epoch = Some(epoch.clone());
+                lifecycle_trace::trace(
+                    &format!("refresh(unloading) {old_epoch:?} -> Some({epoch:?})"),
+                    self,
+                );
+                return vec![(self.strong(), Op::Reload { epoch: Some(epoch) })];
             }
+            let old_epoch = inner.epoch.clone();
+            inner.epoch = None;
+            lifecycle_trace::trace(&format!("refresh(unloading) {old_epoch:?} -> None"), self);
             return Vec::new();
         }
         if inner.deps.committed.is_some() {

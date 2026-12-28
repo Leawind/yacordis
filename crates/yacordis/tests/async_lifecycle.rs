@@ -534,3 +534,68 @@ fn component_error_converts_into_boxed_error_and_cordis_error() {
         "unwrapped"
     );
 }
+
+#[test]
+fn async_update_restarts_cleanly_when_unload_disposes_own_intercept() {
+    struct InterceptingConsumer;
+
+    impl AsyncComponent for InterceptingConsumer {
+        fn name(&self) -> Option<&str> {
+            Some("intercepting-consumer")
+        }
+
+        fn inject(&self) -> Inject {
+            Inject::required(&["cfg"])
+        }
+
+        fn apply(&self, ctx: Context, config: Value) -> BoxFuture<'static, ComponentResult> {
+            Box::pin(async move {
+                let round = config["round"].as_u64().unwrap_or(0);
+                ctx.intercept("cfg", json!({ "round": round }))?;
+                ctx.provide("seen", Arc::new(json!({ "round": round })))?;
+                Ok(())
+            })
+        }
+    }
+
+    block_on(async {
+        let ctx = Context::new();
+        let provider = ctx
+            .component(
+                |c: &Context, _: &Value| -> ComponentResult {
+                    c.provide("cfg", Arc::new(json!({ "base": true })))?;
+                    Ok(())
+                },
+                json!(null),
+            )
+            .expect("install provider");
+
+        let handle = ctx
+            .component_async(
+                AsyncAdapter::new(InterceptingConsumer),
+                json!({ "round": 0 }),
+            )
+            .await
+            .expect("install consumer");
+        assert_eq!(handle.state(), FiberState::Active);
+
+        for round in 1..=25u64 {
+            handle
+                .update_async(json!({ "round": round }))
+                .await
+                .expect("update_async");
+            assert_eq!(
+                handle.state(),
+                FiberState::Active,
+                "consumer must return to Active on round {round}"
+            );
+            assert_eq!(
+                *ctx.get::<Value>("seen").expect("seen service"),
+                json!({ "round": round })
+            );
+        }
+
+        assert!(handle.dispose_async().await);
+        assert!(provider.dispose_async().await);
+    });
+}
