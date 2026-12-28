@@ -1,4 +1,6 @@
 [[package]]
 name = "yacordis-node"
-# sdk/dist/*.mjs are built in CI before release and intentionally kept out of git.
+# sdk/dist/*.mjs are built in CI before release and intentionally kept out of git,
+# so release-plz's isolated git clone cannot build yacordis-node for semver_check.
 publish_allow_dirty = true
+semver_check = false
