@@ -1,6 +1,6 @@
 {
   "name": "@yacordis/sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Node.js and TypeScript SDK for out-of-process yacordis components",
   "keywords": [
     "yacordis",
@@ -57,7 +57,7 @@
     "typescript": "^7.1.2"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "publishConfig": {
     "access": "public"

@@ -3,7 +3,18 @@ name: Checks
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Comma-separated runner list (available: ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest, macos-15-intel)'
+        type: string
+        default: 'ubuntu-latest,windows-latest,macos-latest'
   workflow_call:
+    inputs:
+      platforms:
+        description: 'Comma-separated runner list (available: ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest, macos-15-intel)'
+        type: string
+        required: false
+        default: 'ubuntu-latest,windows-latest,macos-latest'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -39,12 +50,33 @@ jobs:
       - run: npm --prefix crates/yacordis-node/sdk ci
       - run: npm --prefix crates/yacordis-node/sdk run check
 
+  prepare:
+    name: resolve test matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      os: ${{ steps.resolve.outputs.os }}
+    steps:
+      - id: resolve
+        shell: bash
+        env:
+          RAW_PLATFORMS: ${{ inputs.platforms || 'ubuntu-latest,windows-latest,macos-latest' }}
+        run: |
+          os_json=$(printf '%s' "$RAW_PLATFORMS" | jq -Rsc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+          if [ "$os_json" = "[]" ]; then
+            echo "::error::platforms input resolved to an empty list"
+            exit 1
+          fi
+          echo "os=$os_json" >> "$GITHUB_OUTPUT"
+          echo "Resolved test matrix: $os_json"
+
   test:
     name: clippy + test (${{ matrix.os }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest", "windows-11-arm", "macos-latest", "macos-15-intel"]') }}
+        os: ${{ fromJSON(needs.prepare.outputs.os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

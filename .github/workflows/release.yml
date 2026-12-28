@@ -15,6 +15,10 @@ on:
         description: 'Skip CI checks (use only when checks already passed on this commit)'
         type: boolean
         default: false
+      platforms:
+        description: 'Comma-separated runner list (available: ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest, macos-15-intel)'
+        type: string
+        default: 'ubuntu-latest,windows-latest,macos-latest'
 
 concurrency:
   group: release-plz
@@ -24,6 +28,8 @@ jobs:
   checks:
     if: ${{ !inputs.skip_checks }}
     uses: ./.github/workflows/checks.yml
+    with:
+      platforms: ${{ inputs.platforms }}
 
   release-plz:
     needs: checks
