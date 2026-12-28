@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest", "windows-11-arm", "macos-latest", "macos-15-intel"]') }}
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest", "windows-11-arm", "macos-latest", "macos-15-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -55,7 +55,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: crates/yacordis-node/sdk/package-lock.json
       - run: npm --prefix crates/yacordis-node/sdk ci
-      - run: npm --prefix crates/yacordis-node/sdk run build
+      - run: npm --prefix crates/yacordis-node/sdk run check
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -64,6 +64,30 @@ jobs:
       - run: npm install --global @ast-grep/cli
       - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked -- --include-ignored
+      - name: Unix long TMPDIR socket regression check
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LONG_TMPDIR="$RUNNER_TEMP/deeply-nested/unix-socket-sun-len-regression/exceeding-104-bytes-on-macos-and-linux"
+          mkdir -p "$LONG_TMPDIR"
+          TMPDIR="$LONG_TMPDIR" cargo test -p yacordis-node --test node_plugins --locked shared_node_worker_hosts_multiple_modules_and_hot_reloads
+
+  node-22:
+    name: node 22 compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: crates/yacordis-node/sdk/package-lock.json
+      - run: npm --prefix crates/yacordis-node/sdk ci
+      - run: npm --prefix crates/yacordis-node/sdk run check
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p yacordis-node --test node_plugins --locked
 
   msrv:
     name: check (msrv 1.85)
