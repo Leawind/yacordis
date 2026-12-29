@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/Leawind/yacordis/compare/yacordis-v0.4.1...yacordis-v0.5.0) - 2026-12-29
+
+### Added
+
+- *(core)* [**breaking**] share service labels and align execution visibility with Cordis
+- *(core)* unify fiber transitions and reserve declared service names
+
+### Fixed
+
+- *(core)* preserve dispatch views across emitters and work completion
+
+### Other
+
+- [**breaking**] require fiber-owned service declarations across all runtimes
+
 ## [0.4.1](https://github.com/Leawind/yacordis/compare/yacordis-v0.4.0...yacordis-v0.4.1) - 2026-12-28
 
 ### Added
