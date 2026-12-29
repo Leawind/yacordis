@@ -23,13 +23,12 @@ use serde_json::{Value, json};
 
 use crate::async_rt::{AsyncSignal, BoxFuture, MaybeAsync};
 use crate::component::{Component, Inject};
-use crate::context::{
-    Context, Core, IsolateLabel, IsolateMap, ServiceKey, ServiceKeyRef, ServiceLookup,
-};
+use crate::context::{Context, Core};
 use crate::deps::{CommittedMap, DependencyState};
 use crate::effect::{EffectHandle, ScopeGuard, panic_message};
 use crate::error::{ComponentError, ComponentFrame, CordisError};
 use crate::events;
+use crate::isolate::{IsolateLabel, IsolateMap, ServiceKey, ServiceKeyRef, ServiceLookup};
 use crate::work::{CancellationToken, WorkExecutor};
 
 /// Lifecycle state of a fiber (Cordis v4 eight-state model).
@@ -192,7 +191,7 @@ pub(crate) mod lifecycle_trace {
 pub(crate) struct ServiceImpl {
     pub uid: u64,
     pub name: String,
-    pub value: ArcSwap<crate::reflect::Publication>,
+    pub value: ArcSwapOption<crate::reflect::Publication>,
     pub check: OnceLock<crate::service::ServiceCheck>,
     /// Invalidates an in-flight readiness check when a value or its
     /// readiness changes during a user callback.
@@ -212,8 +211,11 @@ pub(crate) fn next_service_uid() -> u64 {
 }
 
 impl ServiceImpl {
-    pub fn get_value(&self) -> Arc<dyn Any + Send + Sync> {
-        self.value.load().data.clone()
+    pub fn get_value(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.value
+            .load()
+            .as_ref()
+            .map(|publication| publication.data.clone())
     }
 
     pub(crate) fn add_dependent(&self, fiber_id: u64) {
@@ -1647,40 +1649,37 @@ impl Fiber {
         }
     }
 
-    /// Resolve a service from this fiber's own views: its live provisions
-    /// first (so a provider keeps reading itself after withdrawal), then the
-    /// required bindings committed by its execution.
+    /// A provider can still read its own publication after withdrawal.
+    /// Explicitly rejoining its label keeps access to this publication.
     pub(crate) fn resolve_own_impl(
         &self,
         name: &str,
         label: IsolateLabel,
     ) -> Option<Arc<ServiceImpl>> {
-        if self.has_provisions() {
-            let inner = self.inner.lock().unwrap();
-            if let Some(impl_) = inner
-                .provisions
-                .iter()
-                .rev()
-                .find(|impl_| impl_.name == name && impl_.label == label)
-            {
-                return Some(impl_.clone());
-            }
-        }
-        self.resolve_committed_impl(name, label)
+        self.inner
+            .lock()
+            .unwrap()
+            .provisions
+            .iter()
+            .rev()
+            .find(|impl_| impl_.name == name && impl_.label == label)
+            .cloned()
     }
 
-    /// Resolve a required binding inherited from an ancestor execution. Only
-    /// the ancestor's committed view is inherited; its own provisions are not
-    /// visible to children until the ancestor is ready through the store.
+    /// An explicit isolation boundary cuts off the inherited execution view,
+    /// even when the derived context rejoins the same service label.
     pub(crate) fn resolve_committed_impl(
         &self,
         name: &str,
-        label: IsolateLabel,
+        scope: &IsolateMap,
     ) -> Option<Arc<ServiceImpl>> {
+        if self.state_bits.load(Ordering::Acquire) & BIT_HAS_COMMITTED == 0 {
+            return None;
+        }
         let committed = self.committed.load();
         let map = committed.as_ref()?;
         let impl_ = map.get(name)?;
-        (impl_.label == label).then(|| impl_.clone())
+        scope.same_scope(&self.isolate, name).then(|| impl_.clone())
     }
 
     pub(crate) fn refresh_ops(&self) -> Vec<(Arc<Fiber>, Op)> {
@@ -2157,6 +2156,7 @@ impl Fiber {
     fn reload(&self, core: &Arc<Core>) {
         self.revalidate(core);
         lifecycle_trace::trace("reload-enter", self);
+        let fiber_arc = self.strong();
         let (component, config, parsed, old_state, stamp) = {
             let mut inner = self.lock_inner();
             if inner.is_disposing()
@@ -2182,6 +2182,8 @@ impl Fiber {
             }
             let old = inner.effective_state();
             inner.loading = true;
+            inner.provisions =
+                crate::reflect::install_slots(core, &fiber_arc, inner.claims.granted_keys());
             inner.load_generation = inner.load_generation.wrapping_add(1);
             let stamp = LoadStamp {
                 generation: inner.load_generation,
@@ -2194,7 +2196,6 @@ impl Fiber {
         }
         let _activity = FiberActivityGuard::enter(self.id);
 
-        let fiber_arc = self.strong();
         let batch = EffectHandle::new_open("component body", &fiber_arc);
         let body_ctx = self.ctx().with_scope(batch.clone());
         let apply_result = ScopeGuard::collect_into(&fiber_arc, &batch, || {
@@ -2346,7 +2347,7 @@ impl Fiber {
                 self.settle_signal.notify_all();
                 events::emit_status(core, self, FiberState::Loading);
                 if !provided.is_empty() {
-                    crate::reflect::notify(core, &provided);
+                    crate::reflect::notify(core, &self.isolate, &provided);
                 }
                 drive_ops(self.refresh());
                 return;
@@ -2483,7 +2484,7 @@ impl Fiber {
         crate::work::drain_fiber_works_async(self).await;
         let touched = crate::reflect::withdraw_provisions(core, &provisions);
         if !touched.is_empty() {
-            crate::reflect::notify(core, &touched);
+            crate::reflect::notify(core, &self.isolate, &touched);
         }
         for provision in &provisions {
             provision.wait_for_dependents_async().await;
@@ -2505,7 +2506,7 @@ impl Fiber {
         // views, and the provider's disposers run only after that cleanup.
         let touched = crate::reflect::withdraw_provisions(core, &provisions);
         if !touched.is_empty() {
-            crate::reflect::notify(core, &touched);
+            crate::reflect::notify(core, &self.isolate, &touched);
         }
         // Wait until every execution that committed one of these provisions
         // has finished its cleanup, including consumers that have already

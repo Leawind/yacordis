@@ -21,11 +21,12 @@ use std::task::{Context as TaskContext, Poll};
 use serde_json::{Value, json};
 
 use crate::async_rt::{BoxFuture, JoinAll, MaybeAsync};
-use crate::context::{Context, Core, IsolateLabel, IsolateMap};
+use crate::context::{Context, Core};
 use crate::cow_map::CowMap;
 use crate::effect::{EffectHandle, WeakEffectHandle, attach_effect, attach_effect_ctx};
 use crate::error::CordisError;
 use crate::fiber::Fiber;
+use crate::isolate::{IsolateMap, ServiceKey};
 
 const HOOK_LIVE: u8 = 0;
 const HOOK_ONCE_ARMED: u8 = 1;
@@ -362,7 +363,21 @@ where
     F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Option<Value>> + Send + 'static,
 {
+    wrap_async_json_listener_if(listener, |_| true)
+}
+
+fn wrap_async_json_listener_if<F, Fut>(
+    listener: F,
+    accepts: impl Fn(&Context) -> bool + Send + Sync + 'static,
+) -> AsyncListener
+where
+    F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<Value>> + Send + 'static,
+{
     Arc::new(move |ctx, payload| {
+        if !accepts(&ctx) {
+            return Box::pin(async { None });
+        }
         let Some(args) = payload.as_json(&ctx.core, &ctx).cloned() else {
             return Box::pin(async { None });
         };
@@ -1386,6 +1401,28 @@ pub(crate) struct Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.bus.remove_hook(&self.name, self.id);
+    }
+}
+
+// Custom event names may be identical across isolation groups. Check the
+// caller before cloning the payload or invoking a guest callback.
+pub(crate) fn rpc_handler<FS, FA, Fut>(key: ServiceKey, sync: FS, asynchronous: FA) -> HookFn
+where
+    FS: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+    FA: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<Value>> + Send + 'static,
+{
+    let accepts = move |ctx: &Context| ctx.isolate_label(&key.name) == key.label;
+    let sync_accepts = accepts.clone();
+    HookFn::Dual {
+        sync: wrap_json_listener(move |ctx, args| {
+            if sync_accepts(ctx) {
+                sync(ctx, args)
+            } else {
+                None
+            }
+        }),
+        async_fn: wrap_async_json_listener_if(asynchronous, accepts),
     }
 }
 
@@ -2745,21 +2782,24 @@ pub(crate) fn emit_status(core: &Arc<Core>, fiber: &Fiber, old: crate::fiber::Fi
 /// whose registering context shares the touched service's isolation group
 /// observe the event — the same per-group visibility as resolution
 /// itself (upstream dispatches with an equivalent filter).
-pub(crate) fn emit_service(core: &Arc<Core>, name: &str, label: IsolateLabel) {
+pub(crate) fn emit_service(core: &Arc<Core>, isolate: &IsolateMap, name: &str) {
     let Some(hooks) = core.service_events.snapshot(HOST_SERVICE) else {
         return;
     };
+    let label = isolate.label(name);
     if !hooks.iter().any(|hook| hook.isolate.label(name) == label) {
         return;
     }
     // Only JSON services surface on the event bus; clone only when at least
     // one listener in this isolation group exists.
-    let value = core
-        .store_impl(name, label)
-        .map(|impl_| impl_.get_value())
+    let ctx = Context {
+        isolate: isolate.clone(),
+        ..root_ctx(core)
+    };
+    let value = crate::reflect::resolve(core, &ctx, name)
+        .and_then(|impl_| impl_.get_value())
         .and_then(|v| v.downcast::<Value>().ok())
         .map(|boxed| (*boxed).clone());
-    let ctx = root_ctx(core);
     let args = json!([name, value]);
     let payload = EventPayload::from_json(&args);
     for hook in hooks.iter() {

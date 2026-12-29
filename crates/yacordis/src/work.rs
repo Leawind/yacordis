@@ -39,10 +39,11 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::async_rt::{AsyncSignal, MaybeAsync};
-use crate::context::{Context, Core, IsolateMap};
+use crate::context::{Context, Core};
 use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::{ComponentError, CordisError};
 use crate::fiber::Fiber;
+use crate::isolate::IsolateMap;
 
 /// A work-completion callback: invoked by the framework with the
 /// outcome once the unit finished (or was cancelled).

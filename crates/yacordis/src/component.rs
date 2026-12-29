@@ -53,7 +53,9 @@ impl Inject {
         Self::default()
     }
 
-    /// All of `names` are required (they gate activation).
+    /// Wait for the provider of each name to become active. An active
+    /// provider can leave its value unset. Use [`Self::req_service`] to
+    /// require a value of a specific Rust type.
     pub fn required(names: &[&str]) -> Self {
         Self {
             entries: names

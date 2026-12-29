@@ -16,6 +16,8 @@
 //! - **Spatial composability** (reactive coeffects): components declare the
 //!   services they require; the runtime activates them when the services
 //!   appear and deactivates them when the services disappear.
+//!   [`Context::isolate`] creates a private group for one service.
+//!   [`Context::isolate_with`] lets independent branches share that service.
 //!
 //! # A tour
 //!
@@ -146,6 +148,7 @@ mod effect;
 mod error;
 mod events;
 mod fiber;
+mod isolate;
 mod lifecycle;
 mod provision;
 mod reflect;
@@ -164,6 +167,7 @@ pub use effect::{AsyncDisposer, Disposer, EffectHandle, EffectOutcome};
 pub use error::{ComponentError, ComponentFrame, ComponentResult, CordisError};
 pub use events::{AsyncNext, Cascade, Event, EventEmitter, NativeEvent, Next};
 pub use fiber::{FiberSnapshot, FiberState, FiberTransition};
+pub use isolate::{IsolateLabel, IsolateNamespace};
 pub use schema::{Diagnostic, Schema, SchemaBuilder, merge_config};
 pub use serde_json;
 pub use service::{
@@ -264,6 +268,7 @@ pub mod prelude {
     pub use crate::events::{AsyncNext, Cascade, Event, EventEmitter, NativeEvent, Next};
     pub use crate::executing_lifecycle_op;
     pub use crate::fiber::{FiberSnapshot, FiberState, FiberTransition};
+    pub use crate::isolate::IsolateLabel;
     pub use crate::schema::{Diagnostic, Schema, SchemaBuilder, merge_config};
     pub use crate::serde_json;
     pub use crate::service::{

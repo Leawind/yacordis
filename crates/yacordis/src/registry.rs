@@ -8,12 +8,11 @@ use std::sync::{Arc, Weak};
 use std::thread::{self, ThreadId};
 
 use crate::component::{Component, ComponentIdentity};
-use crate::context::{
-    Context, Core, FiberHandle, IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup,
-};
+use crate::context::{Context, Core, FiberHandle};
 use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::format_component_stack;
 use crate::fiber::{Fiber, FiberInner, FiberState};
+use crate::isolate::{IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup};
 
 /// Listener for errors that cannot be returned to the caller.
 pub(crate) type ErrorListener = Arc<dyn Fn(&Context, &FiberHandle, &str) + Send + Sync>;

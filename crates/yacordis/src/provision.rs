@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use crate::component::Inject;
-use crate::context::{Core, IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup};
+use crate::context::Core;
 use crate::error::{ComponentError, CordisError};
 use crate::fiber::{Fiber, drive_ops};
+use crate::isolate::{IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup};
 
 pub(crate) fn validate(inject: &Inject, provides: &[String]) -> Result<(), CordisError> {
     for (i, (name, _, expected)) in inject.entries.iter().enumerate() {
@@ -51,20 +52,14 @@ impl Table {
         self.owner(key).is_some_and(|owner| owner != id)
     }
 
-    pub(crate) fn owned_key(
-        &self,
-        name: &str,
-        label: IsolateLabel,
-        id: u64,
-    ) -> Result<ServiceKey, CordisError> {
+    pub(crate) fn missing_slot(&self, name: &str, label: IsolateLabel) -> CordisError {
         let lookup = ServiceLookup(name, label);
-        match self.owners.get_key_value(&lookup as &dyn ServiceKeyRef) {
-            Some((key, (owner, _))) if *owner == id => Ok(key.clone()),
-            Some((_, (_, owner))) => Err(CordisError::ForeignService {
+        match self.owners.get(&lookup as &dyn ServiceKeyRef) {
+            Some((_, owner)) => CordisError::ForeignService {
                 name: name.into(),
                 owner: owner.to_string(),
-            }),
-            None => Err(CordisError::NotProvided { name: name.into() }),
+            },
+            None => CordisError::NotProvided { name: name.into() },
         }
     }
 
@@ -98,6 +93,11 @@ impl Claims {
 
     pub(crate) fn granted(&self) -> bool {
         self.granted && !self.dirty
+    }
+
+    pub(crate) fn granted_keys(&self) -> &[ServiceKey] {
+        debug_assert!(self.granted());
+        &self.keys
     }
 
     pub(crate) fn conflicts(&self, fiber: &Fiber) -> Vec<String> {

@@ -14,6 +14,118 @@ fn db_provider(uri: &'static str) -> Arc<dyn Component> {
 }
 
 #[test]
+fn shared_labels_connect_only_the_selected_name_across_branches() {
+    let root = Context::new();
+    let label = IsolateLabel::new();
+    let left = root.isolate("cache").isolate_with("database", label);
+    let right = root.isolate("cache").isolate_with("database", label);
+    let other = root.isolate("database");
+    let consumer = right
+        .inject(Inject::required(&["database"]), |_| Ok(()))
+        .unwrap();
+    let global = root
+        .component_dyn(db_provider("global"), Value::Null)
+        .unwrap();
+    assert_eq!(consumer.state(), FiberState::Pending);
+    let first = left
+        .provide(&["database", "cache"], |ctx| {
+            ctx.set("database", Arc::new(json!({"uri": "left"})))?;
+            ctx.set("cache", Arc::new(1u32))?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(consumer.is_active());
+    assert_eq!(right.get::<Value>("database").unwrap()["uri"], "left");
+    assert!(!right.has("cache"));
+    assert!(!other.has("database"));
+    assert!(
+        !Context::new()
+            .isolate_with("database", label)
+            .has("database")
+    );
+    let second = right
+        .component_dyn(db_provider("right"), Value::Null)
+        .unwrap();
+    assert_eq!(second.snapshot().conflicts, ["database"]);
+    first.dispose();
+    assert!(second.is_active());
+    assert!(consumer.is_active());
+    assert_eq!(left.get::<Value>("database").unwrap()["uri"], "right");
+    second.dispose();
+    assert_eq!(consumer.state(), FiberState::Pending);
+    assert!(!left.has("database"));
+    assert_eq!(root.get::<Value>("database").unwrap()["uri"], "global");
+    global.dispose();
+    consumer.dispose();
+}
+
+#[test]
+fn bridge_label_spaces_do_not_alias_native_or_sibling_labels() {
+    let before = IsolateLabel::new();
+    let first = yacordis::IsolateNamespace::new();
+    let second = yacordis::IsolateNamespace::new();
+    let after = IsolateLabel::default();
+    assert_eq!(first.label(42), first.label(42));
+    let labels = [
+        before,
+        first.label(0),
+        first.label(u32::MAX),
+        second.label(0),
+        second.label(u32::MAX),
+        after,
+    ];
+    assert_eq!(
+        labels
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        labels.len()
+    );
+}
+
+#[test]
+fn service_notification_reads_the_announced_group_and_only_ready_values() {
+    let root = Context::new();
+    let global = root
+        .component_dyn(db_provider("global"), Value::Null)
+        .unwrap();
+    let label = IsolateLabel::new();
+    let local = root.isolate_with("database", label);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    root.isolate("other")
+        .isolate_with("database", label)
+        .service_events()
+        .on("service", {
+            let seen = seen.clone();
+            move |ctx, args| {
+                let current = ctx.get::<Value>("database").map(|v| (*v).clone());
+                seen.lock().unwrap().push((args[1].clone(), current));
+                None
+            }
+        })
+        .unwrap();
+    let provider = local
+        .provide(&["database"], |ctx| {
+            ctx.set("database", Arc::new(json!("loading")))?;
+            ctx.notify_service("database");
+            ctx.set("database", Arc::new(json!("ready")))?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(provider.is_active());
+    provider.dispose();
+    global.dispose();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (Value::Null, None),
+            (json!("ready"), Some(json!("ready"))),
+            (Value::Null, None),
+        ]
+    );
+}
+
+#[test]
 fn isolated_subtrees_get_their_own_service_instances() {
     let ctx = Context::new();
 

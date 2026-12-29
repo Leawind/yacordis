@@ -9,15 +9,16 @@ use std::any::Any;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use serde_json::Value;
 
 use crate::async_rt::AsyncSignal;
-use crate::context::{Context, Core, IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup};
+use crate::context::{Context, Core};
 use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::CordisError;
 use crate::events;
 use crate::fiber::{Fiber, InterceptValue, ServiceImpl, drive_ops};
+use crate::isolate::{IsolateLabel, IsolateMap, ServiceKey, ServiceKeyRef, ServiceLookup};
 use crate::service::InterceptableService;
 
 pub(crate) struct Publication {
@@ -33,9 +34,43 @@ pub(crate) enum Write {
     Rpc(String, events::HookFn),
 }
 
-/// A value belongs to the execution of the fiber that reserved its name.
-/// The fiber lock serializes first writes with each other and with withdrawal.
-/// Once that lock is released the value destructor and consumers can re-enter.
+/// A name-only dependency tracks the execution, even before its first
+/// assignment. Install the entire set in one store update.
+pub(crate) fn install_slots(
+    core: &Arc<Core>,
+    fiber: &Arc<Fiber>,
+    keys: &[ServiceKey],
+) -> Vec<Arc<ServiceImpl>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let slots: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            Arc::new(ServiceImpl {
+                uid: crate::fiber::next_service_uid(),
+                name: key.name.to_string(),
+                value: ArcSwapOption::empty(),
+                check: Default::default(),
+                check_revision: Default::default(),
+                owner: Arc::downgrade(fiber),
+                owner_id: fiber.id,
+                owner_name: fiber.name.clone(),
+                label: key.label,
+                dependents: Mutex::new(std::collections::HashSet::new()),
+                dependents_signal: AsyncSignal::new(),
+            })
+        })
+        .collect();
+    core.store.update(|store| {
+        for (key, slot) in keys.iter().zip(&slots) {
+            let previous = store.insert(key.clone(), slot.clone());
+            debug_assert!(previous.is_none());
+        }
+    });
+    slots
+}
+
 pub(crate) fn set(
     ctx: &Context,
     name: &str,
@@ -49,81 +84,47 @@ pub(crate) fn set(
         fiber: None,
     })?;
     check_service_value(core, name, label, &value)?;
-    let publish = || {
-        let (check, endpoint) = match write {
-            Write::Plain => (None, None),
-            Write::Checked(check) => (Some(check), None),
-            Write::Rpc(event, handler) => (
-                None,
-                Some(Box::new(events::rpc_subscription(
-                    ctx, &fiber, &event, handler,
-                ))),
-            ),
-        };
-        (
-            Arc::new(Publication {
-                data: value,
-                _endpoint: endpoint,
-            }),
-            check,
-        )
-    };
-    let mut inner = fiber.lock_inner();
+    let inner = fiber.lock_inner();
     if !inner.is_live() || !inner.claims.granted() {
         return Err(CordisError::InactiveContext {
             action: "set a service",
             fiber: Some(fiber.name.clone()),
         });
     }
-    let ready = inner.is_ready();
-    if let Some(binding) = core.store_impl(name, label) {
-        if binding.owner_id != fiber.id {
-            drop(inner);
-            return Err(CordisError::ForeignService {
-                name: name.into(),
-                owner: binding.owner_name.clone(),
-            });
-        }
-        let (publication, check) = publish();
-        if let Some(check) = check {
-            let _ = binding.check.set(check);
-        }
-        let ty = publication.data.as_ref().type_id();
-        let previous = binding.value.swap(publication);
-        let recheck = binding.check.get().is_some() || previous.data.as_ref().type_id() != ty;
+    let Some(binding) = core.store_impl(name, label) else {
+        return Err(core.claims.lock().unwrap().missing_slot(name, label));
+    };
+    if binding.owner_id != fiber.id {
         drop(inner);
-        drop(previous);
-        if ready && recheck {
-            ctx.notify_service(name);
-        }
-        return Ok(());
+        return Err(CordisError::ForeignService {
+            name: name.into(),
+            owner: binding.owner_name.clone(),
+        });
     }
-
-    let key = core
-        .claims
-        .lock()
-        .unwrap()
-        .owned_key(name, label, fiber.id)?;
-    let (publication, check) = publish();
-    let binding = Arc::new(ServiceImpl {
-        uid: crate::fiber::next_service_uid(),
-        name: name.to_owned(),
-        value: ArcSwap::from(publication),
-        check: check.map(Into::into).unwrap_or_default(),
-        check_revision: Default::default(),
-        owner: Arc::downgrade(&fiber),
-        owner_id: fiber.id,
-        owner_name: fiber.name.clone(),
-        label,
-        dependents: Mutex::new(std::collections::HashSet::new()),
-        dependents_signal: AsyncSignal::new(),
-    });
-    inner.provisions.push(binding.clone());
-    core.store.update(|store| {
-        store.insert(key, binding);
-    });
+    let endpoint = match write {
+        Write::Plain => None,
+        Write::Checked(check) => {
+            let _ = binding.check.set(check);
+            None
+        }
+        Write::Rpc(event, handler) => Some(Box::new(events::rpc_subscription(
+            ctx, &fiber, &event, handler,
+        ))),
+    };
+    let ty = value.as_ref().type_id();
+    let previous = binding.value.swap(Some(Arc::new(Publication {
+        data: value,
+        _endpoint: endpoint,
+    })));
+    let recheck = inner.is_ready()
+        && (binding.check.get().is_some()
+            || previous
+                .as_ref()
+                .is_none_or(|old| old.data.as_ref().type_id() != ty));
+    // Both the previous value's destructor and the consumers can re-enter.
     drop(inner);
-    if ready {
+    drop(previous);
+    if recheck {
         ctx.notify_service(name);
     }
     Ok(())
@@ -156,15 +157,14 @@ pub(crate) fn withdraw_provisions(
     touched
 }
 
-fn resolve_declared(ctx: &Context, name: &str, label: IsolateLabel) -> Option<Arc<ServiceImpl>> {
-    let own = ctx.fiber.upgrade()?;
-    if let Some(impl_) = own.resolve_own_impl(name, label) {
+fn resolve_declared(ctx: &Context, own: &Fiber, name: &str) -> Option<Arc<ServiceImpl>> {
+    if let Some(impl_) = own.resolve_committed_impl(name, &ctx.isolate) {
         return Some(impl_);
     }
     let mut current = own.parent.as_ref().and_then(Weak::upgrade);
     let mut hops = 0;
     while let Some(fiber) = current {
-        if let Some(impl_) = fiber.resolve_committed_impl(name, label) {
+        if let Some(impl_) = fiber.resolve_committed_impl(name, &ctx.isolate) {
             return Some(impl_);
         }
         current = fiber.parent.as_ref().and_then(Weak::upgrade);
@@ -176,30 +176,43 @@ fn resolve_declared(ctx: &Context, name: &str, label: IsolateLabel) -> Option<Ar
     None
 }
 
-/// Resolve a service: declared/provided bindings retained by the requesting
-/// fiber chain win (so an unloading execution still reads its old declared
-/// dependencies); otherwise the store entry under the context's isolation
-/// label must belong to a ready provider or to the requesting fiber itself.
+/// Keep a provider's own and a consumer's committed bindings readable during
+/// teardown. A loading publication also admits direct reads by descendants
+/// in its service realm. Dependency staging still requires a ready provider.
 pub(crate) fn resolve(core: &Arc<Core>, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> {
+    let own = ctx.fiber.upgrade()?;
     let label = ctx.isolate_label(name);
-    if core.active_committed_fibers.load(Ordering::Acquire) > 0 {
-        if let Some(impl_) = resolve_declared(ctx, name, label) {
+    if own.has_provisions() {
+        if let Some(impl_) = own.resolve_own_impl(name, label) {
             return Some(impl_);
         }
-    } else if let Some(own) = ctx.fiber.upgrade() {
-        if own.has_provisions() {
-            if let Some(impl_) = own.resolve_own_impl(name, label) {
-                return Some(impl_);
-            }
+    }
+    if core.active_committed_fibers.load(Ordering::Acquire) > 0 {
+        if let Some(impl_) = resolve_declared(ctx, &own, name) {
+            return Some(impl_);
         }
     }
     let impl_ = core.store_impl(name, label)?;
-    let owner = impl_.owner.upgrade()?;
-    if owner.is_ready() || (ctx.fiber_id == owner.id && ctx.fiber_alive()) {
-        Some(impl_)
-    } else {
-        None
+    if own.state() == crate::fiber::FiberState::Disposed {
+        return None;
     }
+    let owner = impl_.owner.upgrade()?;
+    if owner.is_ready() || own.id == owner.id {
+        return Some(impl_);
+    }
+    // Only a still-loading provider needs this extra walk. The store lookup
+    // already matched the label, so no ancestor provision locks are needed.
+    if owner.state() != crate::fiber::FiberState::Loading {
+        return None;
+    }
+    let mut parent = own.parent.as_ref().and_then(Weak::upgrade);
+    while let Some(fiber) = parent {
+        if fiber.id == owner.id {
+            return Some(impl_);
+        }
+        parent = fiber.parent.as_ref().and_then(Weak::upgrade);
+    }
+    None
 }
 
 pub(crate) fn resolve_value(
@@ -207,7 +220,7 @@ pub(crate) fn resolve_value(
     ctx: &Context,
     name: &str,
 ) -> Option<Arc<dyn Any + Send + Sync>> {
-    let base = resolve(core, ctx, name).map(|impl_| impl_.get_value())?;
+    let base = resolve(core, ctx, name)?.get_value()?;
     if core.active_intercept_entries.load(Ordering::Acquire) == 0 || !base.is::<Value>() {
         return Some(base);
     }
@@ -446,7 +459,7 @@ fn apply_intercepts(
 /// `(name, label)` services, drive their activation transitions, and
 /// announce each change on `internal/service`. Fibers in other isolation
 /// groups are never disturbed.
-pub(crate) fn notify(core: &Arc<Core>, touched: &[(String, IsolateLabel)]) {
+pub(crate) fn notify(core: &Arc<Core>, isolate: &IsolateMap, touched: &[(String, IsolateLabel)]) {
     // Activation changes readiness without replacing the implementation.
     // Invalidate observations made before that transition, including those
     // suspended in a user-supplied check on another dependency.
@@ -482,8 +495,8 @@ pub(crate) fn notify(core: &Arc<Core>, touched: &[(String, IsolateLabel)]) {
     drop(targets);
     drive_ops(ops);
 
-    for (name, label) in touched {
-        events::emit_service(core, name, *label);
+    for (name, _) in touched {
+        events::emit_service(core, isolate, name);
     }
 
     // Service availability changed: pending fibers may now form (or

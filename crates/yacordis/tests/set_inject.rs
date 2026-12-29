@@ -787,7 +787,7 @@ fn restoring_one_of_two_requirements_does_not_lose_the_other() {
 }
 
 #[test]
-fn child_sees_parent_committed_deps_but_not_loading_provisions() {
+fn child_sees_parent_committed_deps_and_loading_provisions() {
     let ctx = Context::new();
     ctx.provide(&["svc"], |c| {
         c.set("svc", Arc::new(json!(5)))?;
@@ -816,8 +816,8 @@ fn child_sees_parent_committed_deps_but_not_loading_provisions() {
                     },
                     json!(null),
                 )?;
-                // Provided by the still-loading parent: not visible to the
-                // child through the parent's own provisions.
+                // Children can also read a value the parent has just set
+                // before the parent finishes loading.
                 ctx.set("late", Arc::new(json!(7)))?;
                 ctx.component(
                     {
@@ -855,10 +855,131 @@ fn child_sees_parent_committed_deps_but_not_loading_provisions() {
         *seen.lock().unwrap(),
         [
             "committed:Some(Number(5))",
-            "loading:None",
+            "loading:Some(Number(7))",
             "ready:Some(Number(7))",
         ]
     );
+}
+
+#[test]
+fn loading_service_is_visible_to_descendants_but_does_not_admit_injectors() {
+    let label = IsolateLabel::new();
+    let group = Context::new().isolate_with("svc", label);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let provider = group
+        .provide(&["svc"], move |owner| {
+            owner.set("svc", Arc::new(7u32))?;
+            assert_eq!(owner.fiber().state(), FiberState::Loading);
+            let read = |ctx: &Context| ctx.get::<u32>("svc").map(|v| *v);
+            assert_eq!(read(owner), Some(7));
+            assert_eq!(read(&owner.isolate_with("svc", label)), Some(7));
+            assert_eq!(read(&owner.isolate("svc")), None);
+            let parent = owner.inject(Inject::none(), move |child| {
+                assert_eq!(read(child), Some(7));
+                let same =
+                    child
+                        .isolate_with("svc", label)
+                        .inject(Inject::none(), move |grandchild| {
+                            assert_eq!(read(grandchild), Some(7));
+                            Ok(())
+                        })?;
+                let other = child
+                    .isolate("svc")
+                    .inject(Inject::none(), move |grandchild| {
+                        assert_eq!(read(grandchild), None);
+                        Ok(())
+                    })?;
+                assert!(same.is_active() && other.is_active());
+                Ok(())
+            })?;
+            assert!(parent.is_active(), "{:?}", parent.error());
+            let peer = owner.root().isolate_with("svc", label);
+            assert_eq!(read(&peer), None);
+            let sibling = peer.inject(Inject::none(), move |ctx| {
+                assert_eq!(read(ctx), None);
+                Ok(())
+            })?;
+            assert!(sibling.is_active(), "{:?}", sibling.error());
+
+            let required = owner.inject(Inject::required(&["svc"]), move |ctx| {
+                assert_eq!(read(ctx), Some(7));
+                Ok(())
+            })?;
+            assert_eq!(required.state(), FiberState::Pending);
+            tx.send(required).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(provider.is_active(), "{:?}", provider.error());
+    assert!(rx.try_recv().unwrap().is_active());
+    assert_eq!(*group.get::<u32>("svc").unwrap(), 7);
+}
+
+#[test]
+fn rejoining_the_same_label_cuts_off_inherited_bindings_during_cleanup() {
+    let label = IsolateLabel::new();
+    let group = Context::new().isolate_with("svc", label);
+    let provider = group
+        .component_dyn(value_provider("svc", json!(9)), Value::Null)
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let consumer = group
+        .inject(Inject::required(&["svc"]), move |c| {
+            let tx = tx.clone();
+            let child = c.inject(Inject::none(), move |child| {
+                let inherited = child.isolate("unrelated");
+                let rejoined = child.isolate_with("svc", label);
+                // Both can read the ready provider directly from the store.
+                assert_eq!(value_of(&inherited, "svc"), Some(json!(9)));
+                assert_eq!(value_of(&rejoined, "svc"), Some(json!(9)));
+                let tx = tx.clone();
+                child.effect("observe inherited bindings", move |_| {
+                    Ok(Some(Box::new(move || {
+                        tx.send((value_of(&inherited, "svc"), value_of(&rejoined, "svc")))
+                            .unwrap();
+                    }) as Disposer))
+                })?;
+                Ok(())
+            })?;
+            assert!(child.is_active(), "{:?}", child.error());
+            Ok(())
+        })
+        .unwrap();
+    assert!(consumer.is_active(), "{:?}", consumer.error());
+    assert!(provider.dispose());
+    assert_eq!(consumer.state(), FiberState::Pending);
+    assert_eq!(rx.try_recv().unwrap(), (Some(json!(9)), None));
+}
+
+#[test]
+fn expired_owner_context_cannot_read_the_next_providers_value() {
+    let group = Context::new().isolate("svc");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let first = group
+        .provide(&["svc"], move |owner| {
+            owner.set("svc", Arc::new(json!(1)))?;
+            tx.send(owner.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let expired = rx.try_recv().unwrap();
+    let next = group
+        .component_dyn(value_provider("svc", json!(2)), Value::Null)
+        .unwrap();
+    assert_eq!(next.state(), FiberState::Pending);
+    assert!(first.dispose());
+    assert!(!expired.fiber_alive());
+    assert_eq!(value_of(&group, "svc"), Some(json!(2)));
+    assert_eq!(value_of(&expired, "svc"), None);
+    assert!(!expired.has("svc"));
+
+    // Repeat with a committed view in the runtime.
+    let consumer = group
+        .inject(Inject::required(&["svc"]), |_| Ok(()))
+        .unwrap();
+    assert!(consumer.is_active());
+    assert_eq!(value_of(&expired, "svc"), None);
+    assert!(!expired.has("svc"));
 }
 
 #[test]

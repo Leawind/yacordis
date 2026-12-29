@@ -1,16 +1,13 @@
 //! The context: a single intermediary for effects and coeffects.
 //!
 //! A `Context` is a cheap handle (clone it freely) pairing the shared
-//! [`Core`] with the fiber whose scope it belongs to. Service resolution
-//! is one rule: look up the name under this context's isolation label,
-//! and accept it when the provider is active or is the requesting fiber
-//! itself.
+//! [`Core`] with the fiber whose scope it belongs to. Each service resolves
+//! within its own isolation group. Direct reads can see a loading ancestor
+//! and preserve the execution's committed dependencies during cleanup.
 
 use std::any::Any;
-use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
-use std::hash::{Hash, Hasher};
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -30,129 +27,13 @@ use crate::events;
 use crate::fiber::{
     Fiber, FiberSnapshot, FiberState, LifecycleMailbox, ServiceImpl, disposal_disposer,
 };
+use crate::isolate::{IsolateLabel, IsolateMap, ServiceKey, ServiceKeyRef, ServiceLookup};
 use crate::registry::{Registry, component_key};
 use crate::service::{
     AsyncRpcHandler, InterceptableService, RpcService, Service, ServiceComponent, ServiceRef,
     ServiceSpec,
 };
 use crate::work::WorkExecutor;
-
-/// Identity of one isolation group for a service name. Every
-/// [`Context::isolate`] derivation mints a fresh non-zero id; `0` is the
-/// shared default group across the process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct IsolateLabel(u64);
-
-impl IsolateLabel {
-    pub(crate) const SHARED: Self = Self(0);
-
-    pub(crate) fn fresh() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
-    }
-}
-
-/// Name → label map, carried by contexts and captured by fibers at
-/// install time. Un-isolated contexts allocate nothing.
-#[derive(Clone, Default)]
-pub(crate) struct IsolateMap(Option<Arc<HashMap<Arc<str>, IsolateLabel>>>);
-
-impl IsolateMap {
-    pub(crate) fn label(&self, name: &str) -> IsolateLabel {
-        match &self.0 {
-            None => IsolateLabel::SHARED,
-            Some(map) => map.get(name).copied().unwrap_or(IsolateLabel::SHARED),
-        }
-    }
-
-    pub(crate) fn isolated(&self, name: &str) -> Self {
-        let mut labels = match &self.0 {
-            Some(existing) => (**existing).clone(),
-            None => HashMap::with_capacity(1),
-        };
-        labels.insert(Arc::from(name), IsolateLabel::fresh());
-        Self(Some(Arc::new(labels)))
-    }
-}
-
-/// Borrowed view over a `(name, label)` store key so lookups never allocate.
-pub(crate) trait ServiceKeyRef {
-    fn name(&self) -> &str;
-    fn label(&self) -> IsolateLabel;
-}
-
-impl PartialEq for dyn ServiceKeyRef + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.label() == other.label() && self.name() == other.name()
-    }
-}
-
-impl Eq for dyn ServiceKeyRef + '_ {}
-
-impl Hash for dyn ServiceKeyRef + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.label().hash(state);
-        self.name().hash(state);
-    }
-}
-
-/// Store key: a service name **within one isolation group**.
-#[derive(Clone, Debug)]
-pub(crate) struct ServiceKey {
-    pub name: Arc<str>,
-    pub label: IsolateLabel,
-}
-
-impl ServiceKey {
-    pub(crate) fn new(name: impl Into<Arc<str>>, label: IsolateLabel) -> Self {
-        Self {
-            name: name.into(),
-            label,
-        }
-    }
-}
-
-impl ServiceKeyRef for ServiceKey {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn label(&self) -> IsolateLabel {
-        self.label
-    }
-}
-
-impl PartialEq for ServiceKey {
-    fn eq(&self, other: &Self) -> bool {
-        (self as &dyn ServiceKeyRef) == (other as &dyn ServiceKeyRef)
-    }
-}
-
-impl Eq for ServiceKey {}
-
-impl Hash for ServiceKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (self as &dyn ServiceKeyRef).hash(state);
-    }
-}
-
-impl<'a> Borrow<dyn ServiceKeyRef + 'a> for ServiceKey {
-    fn borrow(&self) -> &(dyn ServiceKeyRef + 'a) {
-        self
-    }
-}
-
-pub(crate) struct ServiceLookup<'a>(pub(crate) &'a str, pub(crate) IsolateLabel);
-
-impl ServiceKeyRef for ServiceLookup<'_> {
-    fn name(&self) -> &str {
-        self.0
-    }
-
-    fn label(&self) -> IsolateLabel {
-        self.1
-    }
-}
 
 pub(crate) struct Core {
     hook_sn: AtomicU64,
@@ -331,14 +212,45 @@ impl Context {
     /// through the derived context see a **different** instance of that
     /// service than the rest of the runtime (cordis `ctx.isolate`).
     ///
-    /// The same component can therefore be installed several times, each
-    /// instance wired to its own instance of the isolated service.
+    /// Each call creates a fresh group. To join an existing group across
+    /// different branches, use [`Self::isolate_with`].
     pub fn isolate(&self, name: impl AsRef<str>) -> Context {
+        self.isolated(name.as_ref(), None)
+    }
+
+    /// Resolve one service using an explicit label, preserving all other
+    /// bindings. A new isolation boundary cuts off the parent's committed
+    /// dependency for this name even when reusing the same label. There is
+    /// no fallback to the original group if the service is absent.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use yacordis::prelude::*;
+    ///
+    /// let root = Context::new();
+    /// let db = IsolateLabel::new();
+    /// let a = root.isolate("cache").isolate_with("database", db);
+    /// let b = root.isolate("cache").isolate_with("database", db);
+    /// let owner = a.provide(&["database", "cache"], |ctx| {
+    ///     ctx.set("database", Arc::new(42u32))?;
+    ///     ctx.set("cache", Arc::new(1u32))?;
+    ///     Ok(())
+    /// }).unwrap();
+    /// assert_eq!(*b.get::<u32>("database").unwrap(), 42);
+    /// assert!(!b.has("cache"));
+    /// assert!(!root.has("database"));
+    /// owner.dispose();
+    /// ```
+    pub fn isolate_with(&self, name: impl AsRef<str>, label: IsolateLabel) -> Context {
+        self.isolated(name.as_ref(), Some(label))
+    }
+
+    fn isolated(&self, name: &str, label: Option<IsolateLabel>) -> Context {
         Context {
             core: self.core.clone(),
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
-            isolate: self.isolate.isolated(name.as_ref()),
+            isolate: self.isolate.isolated(name, label),
             scope: self.scope.clone(),
             caller: self.caller.clone(),
         }
@@ -822,7 +734,11 @@ impl Context {
     /// internal readiness change (for example, a connection recovering).
     /// A changed [`Service::check`] result can start or stop consumers.
     pub fn notify_service(&self, name: &str) {
-        crate::reflect::notify(&self.core, &[(name.to_owned(), self.isolate_label(name))]);
+        crate::reflect::notify(
+            &self.core,
+            &self.isolate,
+            &[(name.to_owned(), self.isolate_label(name))],
+        );
     }
 
     /// Set a declared async RPC service whose methods receive
@@ -856,10 +772,8 @@ impl Context {
             .filter(|event| !event.is_empty())
             .ok_or_else(|| ComponentError::new("missing RPC event name"))?
             .to_owned();
-        let handler = events::HookFn::Dual {
-            sync: events::wrap_json_listener(sync_listener),
-            async_fn: events::wrap_async_json_listener(async_listener),
-        };
+        let key = ServiceKey::new(name, self.isolate_label(name));
+        let handler = events::rpc_handler(key, sync_listener, async_listener);
         crate::reflect::set(
             self,
             name,
@@ -911,15 +825,23 @@ impl Context {
         )))
     }
 
-    /// Whether a service is currently resolvable from this context.
+    /// Whether a value is currently available. A provider may satisfy a
+    /// name-only injection before it publishes the first value.
     pub fn has(&self, name: &str) -> bool {
-        crate::reflect::resolve(&self.core, self, name).is_some()
+        crate::reflect::resolve(&self.core, self, name)
+            .is_some_and(|binding| binding.value.load().is_some())
     }
 
     /// Whether a strongly-typed service is currently resolvable from this context.
     #[must_use]
     pub fn has_service<S: ServiceSpec>(&self) -> bool {
-        self.has(S::NAME)
+        crate::reflect::resolve(&self.core, self, S::NAME).is_some_and(|binding| {
+            binding
+                .value
+                .load()
+                .as_ref()
+                .is_some_and(|v| v.data.is::<S::Value>())
+        })
     }
 
     // -----------------------------------------------------------------
@@ -1826,29 +1748,5 @@ impl std::fmt::Debug for FiberHandle {
             Some(name) => write!(f, "FiberHandle <{}#{}>", name, self.id),
             None => write!(f, "FiberHandle <disposed#{}>", self.id),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::hash_map::DefaultHasher;
-
-    #[test]
-    fn service_key_and_lookup_hash_identically() {
-        let label = IsolateLabel::fresh();
-        let owned = ServiceKey::new("database", label);
-        let lookup = ServiceLookup("database", label);
-        let mut h1 = DefaultHasher::new();
-        owned.hash(&mut h1);
-        let mut h2 = DefaultHasher::new();
-        (&lookup as &dyn ServiceKeyRef).hash(&mut h2);
-        assert_eq!(h1.finish(), h2.finish());
-
-        let mut map = HashMap::new();
-        map.insert(owned, 42usize);
-        assert_eq!(map.get(&lookup as &dyn ServiceKeyRef), Some(&42));
-        let other_label = ServiceLookup("database", IsolateLabel::SHARED);
-        assert_eq!(map.get(&other_label as &dyn ServiceKeyRef), None);
     }
 }

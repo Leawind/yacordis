@@ -19,8 +19,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::context::{Core, ServiceKey};
+use crate::context::Core;
 use crate::fiber::{Fiber, FiberState};
+use crate::isolate::ServiceKey;
 
 fn can_have_cycles(core: &Core) -> bool {
     core.declared_provides_fibers.load(Ordering::Acquire) > 0

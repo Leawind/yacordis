@@ -1,10 +1,10 @@
-//! `Component::provides` crosses the C ABI manifest and feeds the host's
-//! dependency-cycle diagnostics for cdylib components, both root
-//! installs and child installs from component code.
+//! The host resolves cdylib service declarations in the installing context,
+//! including ownership, dependency cycles and children installed by guests.
 
 mod common;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
@@ -14,6 +14,118 @@ use yacordis_loader::Loader;
 /// test's own mapping can be unloaded without touching sibling mappings.
 fn unique_artifact(test: &str, fixture_name: &str) -> PathBuf {
     common::unique_fixture_copy("provides", test, fixture_name)
+}
+
+#[test]
+fn cdylib_providers_compete_only_within_the_shared_label() {
+    let demo =
+        Loader::load_file(unique_artifact("shared-owner", "demo-component")).expect("load demo");
+    let root = Context::new();
+    common::provide_database(&root, "pg://host/test");
+    let branch = |label| root.isolate("greeter/child").isolate_with("greeter", label);
+    let shared = IsolateLabel::new();
+    let left = branch(shared);
+    let right = branch(shared);
+    let other = branch(IsolateLabel::new());
+    let install = |ctx: &Context, greeting: &str| {
+        demo.install(ctx, json!({ "greeting": greeting, "child": true }))
+            .expect("install demo")
+    };
+
+    let first = install(&left, "first");
+    let next = install(&right, "next");
+    let separate = install(&other, "separate");
+    assert!(first.is_active());
+    assert_eq!(next.state(), FiberState::Pending);
+    assert_eq!(next.snapshot().conflicts, ["greeter"]);
+    assert!(separate.is_active());
+    assert_eq!(right.get::<Value>("greeter").unwrap()["greeting"], "first");
+    assert_eq!(
+        other.get::<Value>("greeter").unwrap()["greeting"],
+        "separate"
+    );
+    assert!(left.has("greeter/child"));
+    assert!(!right.has("greeter/child"));
+    assert!(other.has("greeter/child"));
+    assert!(!root.has("greeter"));
+    assert!(!root.has("greeter/child"));
+
+    first.dispose();
+    assert!(next.is_active());
+    assert_eq!(left.get::<Value>("greeter").unwrap()["greeting"], "next");
+    assert!(!left.has("greeter/child"));
+    assert!(right.has("greeter/child"));
+    next.dispose();
+    assert!(!left.has("greeter"));
+    assert!(separate.is_active());
+    assert_eq!(
+        other.get::<Value>("greeter").unwrap()["greeting"],
+        "separate"
+    );
+    separate.dispose();
+    demo.unload()
+        .expect("unload all providers and their children");
+}
+
+#[test]
+fn cdylib_dependencies_join_other_branches_only_for_the_selected_service() {
+    let demo =
+        Loader::load_file(unique_artifact("shared-consumer", "demo-component")).expect("load demo");
+    let database = Loader::load_file(unique_artifact("shared-database", "database-component"))
+        .expect("load database");
+    let root = Context::new();
+    common::provide_database(&root, "pg://unrelated");
+    let db = IsolateLabel::new();
+    let producer = root.isolate("greeter").isolate_with("database", db);
+    let consumer = root.isolate("greeter").isolate_with("database", db);
+
+    // The manifests would form a cycle if the two greeters shared a label.
+    let source = database
+        .install(&producer, json!({}))
+        .expect("install database");
+    let sink = demo
+        .install(&consumer, json!({ "greeting": "hi" }))
+        .expect("install demo");
+    assert!(root.dependency_cycles().is_empty());
+    assert_eq!(source.snapshot().missing, ["greeter"]);
+    assert_eq!(sink.snapshot().missing, ["database"]);
+    assert!(
+        !consumer.has("database"),
+        "no fallback to the root database"
+    );
+
+    let seed = producer
+        .provide(&["greeter"], |c| {
+            c.set("greeter", Arc::new(json!({ "greeting": "seed" })))?;
+            Ok(())
+        })
+        .expect("satisfy the database dependency");
+    assert!(source.is_active());
+    assert!(sink.is_active());
+    assert_eq!(
+        producer.get::<Value>("greeter").unwrap()["greeting"],
+        "seed"
+    );
+    assert_eq!(consumer.get::<Value>("greeter").unwrap()["greeting"], "hi");
+    assert_eq!(
+        root.bail("greet", &json!({ "who": "Ada" })),
+        Some(json!({ "text": "hi, Ada (db: pg://component/cycle)" })),
+        "the guest listener reads the database from its installation branch"
+    );
+
+    seed.dispose();
+    assert_eq!(source.state(), FiberState::Pending);
+    assert_eq!(sink.state(), FiberState::Pending);
+    assert!(!consumer.has("database"));
+    assert!(!consumer.has("greeter"));
+    assert_eq!(
+        root.get::<Value>("database").unwrap()["uri"],
+        "pg://unrelated"
+    );
+    sink.dispose();
+    source.dispose();
+    demo.unload().expect("unload demo");
+    database.unload().expect("unload database");
 }
 
 #[test]

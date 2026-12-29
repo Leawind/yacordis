@@ -112,14 +112,15 @@ fn declared_cycle_is_reported_once_and_clears_when_broken() {
     );
     assert_eq!(warnings(&capture), 1);
 
-    // A stays pending on B's declared-but-never-fulfilled provide — still not a cycle.
+    // B's active declaration now admits A even though B has not assigned a value.
     ctx.provide(&["c"], |c| {
         c.set("c", Arc::new(json!({})))?;
         Ok(())
     })
     .expect("provide c");
     assert!(b.wait_for(FiberState::Active, std::time::Duration::from_secs(5)));
-    assert_eq!(a.state(), FiberState::Pending);
+    assert_eq!(a.state(), FiberState::Active);
+    assert!(!ctx.has("b"));
     assert!(ctx.dependency_cycles().is_empty());
     assert_eq!(warnings(&capture), 1);
 
@@ -240,13 +241,12 @@ fn healthy_and_merely_missing_dependencies_are_not_cycles() {
             json!(null),
         )
         .expect("install third");
-    assert_eq!(
-        third.state(),
-        FiberState::Pending,
-        "declared but never provided"
-    );
+    assert_eq!(third.state(), FiberState::Active);
+    assert!(!ctx.has("a"));
     assert!(ctx.dependency_cycles().is_empty());
     provider.dispose();
+    assert_eq!(third.state(), FiberState::Pending);
+    assert!(ctx.dependency_cycles().is_empty());
 }
 
 #[test]

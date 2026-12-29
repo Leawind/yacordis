@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::component::Inject;
-use crate::context::{Core, ServiceKeyRef, ServiceLookup};
+use crate::context::Core;
 use crate::effect::panic_message;
 use crate::fiber::{Fiber, ServiceImpl};
+use crate::isolate::{ServiceKeyRef, ServiceLookup};
 
 /// Borrow just the requested names. The callback can re-enter the runtime,
 /// so retain the exact publication and readiness revision it examined.
@@ -41,7 +42,9 @@ impl Candidate<'_> {
             return;
         }
         if self.expected.is_some() || binding.check.get().is_some() {
-            let value = binding.get_value();
+            let Some(value) = binding.get_value() else {
+                return;
+            };
             if self
                 .expected
                 .is_some_and(|ty| value.as_ref().type_id() != ty)

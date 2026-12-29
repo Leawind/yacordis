@@ -411,6 +411,48 @@ impl ServiceSpec for Count {
 }
 
 #[test]
+fn a_live_declaration_admits_untyped_consumers_before_assignment() {
+    let root = Context::new();
+    let context = root.isolate("count");
+    let (tx, rx) = mpsc::channel();
+    let provider = context
+        .provide(&["count"], move |owner| {
+            tx.send(owner.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let owner = rx.try_recv().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let untyped = context
+        .inject(Inject::required(&["count"]), move |ctx| {
+            tx.send(ctx.service::<Count>().map(|v| *v)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let typed = context
+        .inject(Inject::new().req_service::<Count>(), |_| Ok(()))
+        .unwrap();
+    assert!(untyped.is_active());
+    assert_eq!(rx.try_recv().unwrap(), None);
+    assert!(!context.has("count"));
+    assert_eq!(typed.snapshot().missing, ["count"]);
+    owner.set_service::<Count>(Arc::new(42)).unwrap();
+    assert!(typed.is_active());
+    assert!(
+        rx.try_recv().is_err(),
+        "assignment does not reinstall an untyped consumer"
+    );
+    assert!(!root.has("count"));
+    provider.restart().unwrap();
+    assert!(untyped.is_active());
+    assert_eq!(rx.try_recv().unwrap(), None);
+    assert_eq!(typed.state(), FiberState::Pending);
+    assert!(!context.has("count"));
+    provider.dispose();
+    assert_eq!(untyped.state(), FiberState::Pending);
+}
+
+#[test]
 fn typed_requirements_track_type_changes_while_dynamic_consumers_remain_compatible() {
     let ctx = Context::new();
     let (tx, rx) = mpsc::channel();
@@ -431,10 +473,14 @@ fn typed_requirements_track_type_changes_while_dynamic_consumers_remain_compatib
         .inject(Inject::required(&["count"]), |_| Ok(()))
         .unwrap();
     assert_eq!(typed.snapshot().missing, ["count"]);
+    assert!(ctx.has("count"));
+    assert!(!ctx.has_service::<Count>());
     assert!(dynamic.is_active());
     owner.set_service::<Count>(Arc::new(10)).unwrap();
+    assert!(ctx.has_service::<Count>());
     assert!(typed.is_active());
     owner.set("count", Arc::new(10u64)).unwrap();
+    assert!(!ctx.has_service::<Count>());
     assert_eq!(typed.state(), FiberState::Pending);
     assert!(dynamic.is_active());
 }

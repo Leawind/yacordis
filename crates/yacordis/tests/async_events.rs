@@ -34,6 +34,41 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 #[test]
+fn rpc_listeners_using_the_same_event_are_filtered_by_the_service_label() {
+    let root = Context::new();
+    let label = IsolateLabel::new();
+    let branch = root.isolate_with("rpc", label);
+    let peer = root.isolate("other").isolate_with("rpc", label);
+    let install = |ctx: &Context, tag: &'static str| {
+        ctx.provide(&["rpc"], move |ctx| {
+            ctx.set_rpc_event(
+                "rpc",
+                json!({"$rpc": {"event": "dispatch"}}),
+                move |_, _| Some(json!(tag)),
+                move |_, _| async move { Some(json!({"ok": true, "value": tag})) },
+            )?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    let global = install(&root, "global");
+    let local = install(&branch, "local");
+    assert_eq!(peer.bail("dispatch", &Value::Null), Some(json!("local")));
+    assert_eq!(
+        block_on(peer.call_rpc("rpc", "get", Value::Null)).unwrap(),
+        "local"
+    );
+    assert_eq!(
+        block_on(root.call_rpc("rpc", "get", Value::Null)).unwrap(),
+        "global"
+    );
+    local.dispose();
+    assert!(peer.bail("dispatch", &Value::Null).is_none());
+    assert!(block_on(peer.serial("dispatch", &Value::Null)).is_none());
+    global.dispose();
+}
+
+#[test]
 fn serial_runs_mixed_sync_and_async_listeners_in_order_and_short_circuits() {
     let ctx = Context::new();
     let trace: Arc<Mutex<Vec<&'static str>>> = Arc::default();
