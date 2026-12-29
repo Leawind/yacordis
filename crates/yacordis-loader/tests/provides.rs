@@ -5,9 +5,8 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use yacordis::prelude::*;
 use yacordis_loader::Loader;
 
@@ -65,12 +64,47 @@ fn declared_provides_close_a_cycle_across_cdylib_components() {
 }
 
 #[test]
+fn cdylib_can_only_set_services_in_its_manifest() {
+    let component =
+        Loader::load_file(unique_artifact("ownership", "demo-component")).expect("load demo");
+    let ctx = Context::new();
+    common::provide_database(&ctx, "pg://host/test");
+    let handle = component
+        .install(&ctx, json!({ "undeclared": true }))
+        .expect("install");
+    assert_eq!(handle.state(), FiberState::Failed);
+    let error = handle.error().expect("failure message");
+    assert!(error.contains("undeclared"), "{error}");
+    assert!(!ctx.has("undeclared"));
+    assert!(
+        !ctx.has("greeter"),
+        "failed execution rolls back earlier writes"
+    );
+
+    // Reserve the child's name before retrying. Its body must wait for release.
+    let owner = ctx
+        .provide(&["greeter/child"], |_| Ok(()))
+        .expect("reserve");
+    handle
+        .update(json!({ "greeting": "hi", "child": true }))
+        .expect("retry");
+    assert!(handle.is_active());
+    assert_eq!(ctx.get::<Value>("greeter").unwrap()["greeting"], "hi");
+    assert!(!ctx.has("greeter/child"));
+    owner.dispose();
+    assert_eq!(ctx.get::<Value>("greeter/child").unwrap()["from"], "child");
+    handle.dispose();
+    assert!(!ctx.has("greeter"));
+    assert!(!ctx.has("greeter/child"));
+    component.unload().expect("release both adapters");
+}
+
+#[test]
 fn child_component_provides_surface_cycles_through_the_abi() {
     let component =
         Loader::load_file(unique_artifact("child", "demo-component")).expect("load demo component");
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide database");
+    common::provide_database(&ctx, "pg://host/test");
     let handle = component
         .install(&ctx, json!({ "greeting": "hi", "child_cycle": true }))
         .expect("install component");

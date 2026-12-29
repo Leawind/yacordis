@@ -35,11 +35,11 @@ fn withdraw_waits_for_a_disposing_consumer_that_left_the_registry() {
         .clone()
         .expect("provider context");
     let withdraw = provider_ctx
-        .effect("provide foo", |ctx: &Context| {
-            ctx.provide("foo", Arc::new(json!({ "version": 1 })))?;
+        .provide(&["foo"], |ctx: &Context| {
+            ctx.set("foo", Arc::new(json!({ "version": 1 })))?;
             Ok(())
         })
-        .expect("provide effect");
+        .expect("provide foo");
 
     let timeline: Arc<Mutex<Vec<&'static str>>> = Arc::default();
     let (cleanup_tx, cleanup_rx) = mpsc::channel::<()>();
@@ -109,7 +109,7 @@ fn withdraw_waits_for_a_disposing_consumer_that_left_the_registry() {
     assert!(completed, "withdraw did not finish after release");
     assert!(
         provider.is_active(),
-        "withdrawal does not dispose the provider"
+        "disposing the child provider keeps its parent active"
     );
     assert!(!ctx.has("foo"), "withdrawn binding is gone");
     assert_eq!(
@@ -128,29 +128,26 @@ fn provider_dispose_retains_resources_until_the_consumer_finishes() {
     let closed = Arc::new(AtomicBool::new(false));
     let timeline: Arc<Mutex<Vec<&'static str>>> = Arc::default();
     let provider = ctx
-        .component(
-            {
-                let closed = closed.clone();
-                let timeline = timeline.clone();
-                move |ctx: &Context, _: &Value| -> ComponentResult {
-                    ctx.effect("provider resource", {
+        .provide(&["foo"], {
+            let closed = closed.clone();
+            let timeline = timeline.clone();
+            move |ctx| {
+                ctx.effect("provider resource", {
+                    let closed = closed.clone();
+                    let timeline = timeline.clone();
+                    move |_| {
                         let closed = closed.clone();
                         let timeline = timeline.clone();
-                        move |_| {
-                            let closed = closed.clone();
-                            let timeline = timeline.clone();
-                            Ok(Some(Box::new(move || {
-                                closed.store(true, Ordering::SeqCst);
-                                timeline.lock().unwrap().push("provider closed");
-                            }) as Disposer))
-                        }
-                    })?;
-                    ctx.provide("foo", Arc::new(json!({ "open": true })))?;
-                    Ok(())
-                }
-            },
-            json!(null),
-        )
+                        Ok(Some(Box::new(move || {
+                            closed.store(true, Ordering::SeqCst);
+                            timeline.lock().unwrap().push("provider closed");
+                        }) as Disposer))
+                    }
+                })?;
+                ctx.set("foo", Arc::new(json!({ "open": true })))?;
+                Ok(())
+            }
+        })
         .expect("provider");
 
     let (cleanup_tx, cleanup_rx) = mpsc::channel::<()>();
@@ -225,7 +222,7 @@ fn provider_dispose_retains_resources_until_the_consumer_finishes() {
 }
 
 #[test]
-fn withdraw_does_not_wait_for_an_unrelated_binding_of_the_same_provider() {
+fn withdraw_does_not_wait_for_an_unrelated_binding_under_the_same_parent() {
     let ctx = Context::new();
     let provider_slot: Arc<Mutex<Option<Context>>> = Arc::default();
     ctx.component(
@@ -245,14 +242,14 @@ fn withdraw_does_not_wait_for_an_unrelated_binding_of_the_same_provider() {
         .clone()
         .expect("provider context");
     let withdraw_foo = provider_ctx
-        .effect("provide foo", |ctx: &Context| {
-            ctx.provide("foo", Arc::new(json!(1)))?;
+        .provide(&["foo"], |ctx: &Context| {
+            ctx.set("foo", Arc::new(json!(1)))?;
             Ok(())
         })
         .expect("foo");
     provider_ctx
-        .effect("provide bar", |ctx: &Context| {
-            ctx.provide("bar", Arc::new(json!(2)))?;
+        .provide(&["bar"], |ctx: &Context| {
+            ctx.set("bar", Arc::new(json!(2)))?;
             Ok(())
         })
         .expect("bar");
@@ -300,7 +297,7 @@ fn withdraw_does_not_wait_for_an_unrelated_binding_of_the_same_provider() {
 
     assert!(
         completed,
-        "withdrawing foo must not wait for a consumer of bar from the same provider"
+        "withdrawing foo must not wait for a consumer of its sibling service bar"
     );
 }
 
@@ -308,13 +305,10 @@ fn withdraw_does_not_wait_for_an_unrelated_binding_of_the_same_provider() {
 fn provider_dispose_from_another_threads_consumer_cleanup_does_not_wait_on_its_gate() {
     let ctx = Context::new();
     let provider = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("foo", Arc::new(json!(1)))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["foo"], |ctx| {
+            ctx.set("foo", Arc::new(json!(1)))?;
+            Ok(())
+        })
         .expect("provider");
     let (cleanup_tx, cleanup_rx) = mpsc::channel::<()>();
     let (gate_tx, gate_rx) = mpsc::channel::<()>();
@@ -388,13 +382,10 @@ fn provider_dispose_from_another_threads_consumer_cleanup_does_not_wait_on_its_g
 fn provider_dispose_from_consumer_cleanup_does_not_self_wait() {
     let ctx = Context::new();
     let provider = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("foo", Arc::new(json!(1)))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["foo"], |ctx| {
+            ctx.set("foo", Arc::new(json!(1)))?;
+            Ok(())
+        })
         .expect("provider");
     let provider_for_cleanup = provider.clone();
     let consumer = ctx

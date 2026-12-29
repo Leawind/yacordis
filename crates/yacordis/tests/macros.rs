@@ -9,7 +9,7 @@ use yacordis::prelude::*;
     provides = ["db"]
 )]
 fn database_component(ctx: &Context, _config: &Value) -> ComponentResult {
-    ctx.provide("db", Arc::new(json!({ "connected": true })))?;
+    ctx.set("db", Arc::new(json!({ "connected": true })))?;
     Ok(())
 }
 
@@ -23,8 +23,11 @@ fn component_macro_declarations_gate_and_provide() {
     assert_eq!(handle.state(), FiberState::Pending);
     assert!(!ctx.has("db"));
 
-    ctx.provide("config", Arc::new(json!({ "uri": "pg://x" })))
-        .expect("provide config");
+    ctx.provide(&["config"], |c| {
+        c.set("config", Arc::new(json!({ "uri": "pg://x" })))?;
+        Ok(())
+    })
+    .expect("provide config");
     assert_eq!(handle.state(), FiberState::Active);
     assert_eq!(
         ctx.get::<Value>("db").map(|v| v.as_ref().clone()),
@@ -43,9 +46,9 @@ fn component_macro_declarations_gate_and_provide() {
 fn component_macro_defaults_name_and_generates_pascal_struct() {
     let ctx = Context::new();
 
-    #[component]
+    #[component(provides = ["echo"])]
     fn echo_tube(ctx: &Context, _config: &Value) -> ComponentResult {
-        ctx.provide("echo", Arc::new(json!("on")))?;
+        ctx.set("echo", Arc::new(json!("on")))?;
         Ok(())
     }
 
@@ -91,13 +94,14 @@ fn component_macro_schema_gates_install_and_update() {
 
     #[component(
         name = "validated",
+provides = ["db"],
         schema = Schema::object()
             .req("uri", Schema::string())
             .opt_default("port", Schema::integer().at_least(1.0).at_most(65535.0), json!(5432))
             .build()
     )]
     fn validated_component(ctx: &Context, config: &Value) -> ComponentResult {
-        ctx.provide("db", Arc::new(config.clone()))?;
+        ctx.set("db", Arc::new(config.clone()))?;
         Ok(())
     }
 
@@ -111,6 +115,7 @@ fn component_macro_schema_gates_install_and_update() {
         handle.error().unwrap()
     );
     assert!(!ctx.has("db"), "zero side effects: the body never ran");
+    handle.dispose();
 
     let handle = ctx
         .component(ValidatedComponent, json!({ "uri": "pg://x" }))

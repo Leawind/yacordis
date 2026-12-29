@@ -137,15 +137,18 @@ fn poll_once<F: Future + ?Sized>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
 fn updating_during_load_never_publishes_stale_config() {
     struct Loader(Gate, Gate);
     impl AsyncComponent for Loader {
+        fn provides(&self) -> Vec<String> {
+            vec!["partial".into(), "seen".into()]
+        }
         fn apply(&self, ctx: Context, config: Value) -> BoxFuture<'static, ComponentResult> {
             let (entered, release) = (self.0.clone(), self.1.clone());
             Box::pin(async move {
-                ctx.provide("partial", Arc::new(config.clone()))?;
+                ctx.set("partial", Arc::new(config.clone()))?;
                 if config == json!(1) {
                     entered.open();
                     release.wait().await;
                 }
-                ctx.provide("seen", Arc::new(config))?;
+                ctx.set("seen", Arc::new(config))?;
                 Ok(())
             })
         }
@@ -186,13 +189,10 @@ fn withdrawing_a_service_aborts_a_suspended_consumer_before_provider_cleanup() {
     }
     let ctx = Context::new();
     let provider = ctx
-        .component(
-            |c: &Context, _: &Value| -> ComponentResult {
-                c.provide("db", Arc::new(json!(1)))?;
-                Ok(())
-            },
-            Value::Null,
-        )
+        .provide(&["db"], |c| {
+            c.set("db", Arc::new(json!(1)))?;
+            Ok(())
+        })
         .unwrap();
     let entered = Gate::new();
     let consumer = ctx
@@ -237,6 +237,9 @@ fn replacement_retires_a_suspended_validator_or_load() {
     }
     struct Replacement(bool);
     impl AsyncComponent for Replacement {
+        fn provides(&self) -> Vec<String> {
+            vec!["new".into()]
+        }
         fn validate_async(&self, raw: Value) -> MaybeAsync<'static, Result<Value, String>> {
             if self.0 {
                 MaybeAsync::Pending(Box::pin(async move { Ok(raw) }))
@@ -246,7 +249,7 @@ fn replacement_retires_a_suspended_validator_or_load() {
         }
         fn apply(&self, ctx: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
             Box::pin(async move {
-                ctx.provide("new", Arc::new(json!(true)))?;
+                ctx.set("new", Arc::new(json!(true)))?;
                 Ok(())
             })
         }
@@ -293,7 +296,10 @@ fn abandoning_an_effect_waiter_does_not_abandon_rollback() {
     let gate = release.clone();
     let effect = ctx
         .effect("outer", move |c| {
-            c.provide("temporary", Arc::new(1u8))?;
+            c.provide(&["temporary"], |c| {
+                c.set("temporary", Arc::new(1u8))?;
+                Ok(())
+            })?;
             Ok(EffectOutcome::AsyncOne(Box::new(move || {
                 Box::pin(async move {
                     gate.wait().await;
@@ -416,13 +422,10 @@ fn direct_teardown_is_observable_by_quiesce_while_a_disposer_runs() {
 fn a_provider_never_blocks_its_async_caller_on_consumer_teardown() {
     let ctx = Context::new();
     let provider = ctx
-        .component(
-            |c: &Context, _: &Value| -> ComponentResult {
-                c.provide("db", Arc::new(json!(1)))?;
-                Ok(())
-            },
-            Value::Null,
-        )
+        .provide(&["db"], |c| {
+            c.set("db", Arc::new(json!(1)))?;
+            Ok(())
+        })
         .unwrap();
     let release = Gate::new();
     let gate = release.clone();
@@ -577,6 +580,9 @@ fn async_component_loading_settled_and_rollback_on_cancel() {
         }
 
         impl AsyncComponent for SlowLoader {
+            fn provides(&self) -> Vec<String> {
+                vec!["early-svc".into(), "final-svc".into()]
+            }
             fn name(&self) -> Option<&str> {
                 Some("slow-loader")
             }
@@ -592,10 +598,10 @@ fn async_component_loading_settled_and_rollback_on_cancel() {
                             rb.fetch_add(1, Ordering::SeqCst);
                         }) as Disposer))
                     })?;
-                    ctx.provide("early-svc", Arc::new(json!({ "ok": true })))?;
+                    ctx.set("early-svc", Arc::new(json!({ "ok": true })))?;
                     started.open();
                     gate.wait().await;
-                    ctx.provide("final-svc", Arc::new(json!({ "ready": true })))?;
+                    ctx.set("final-svc", Arc::new(json!({ "ready": true })))?;
                     Ok(())
                 })
             }
@@ -669,6 +675,9 @@ fn async_validation_enters_validating_and_transitions_to_active_or_failed() {
     }
 
     impl AsyncComponent for AsyncValidated {
+        fn provides(&self) -> Vec<String> {
+            vec!["validated-cfg".into()]
+        }
         fn name(&self) -> Option<&str> {
             Some("async-validated")
         }
@@ -688,7 +697,7 @@ fn async_validation_enters_validating_and_transitions_to_active_or_failed() {
 
         fn apply(&self, ctx: Context, config: Value) -> BoxFuture<'static, ComponentResult> {
             Box::pin(async move {
-                ctx.provide("validated-cfg", Arc::new(config))?;
+                ctx.set("validated-cfg", Arc::new(config))?;
                 Ok(())
             })
         }
@@ -745,7 +754,7 @@ struct GreeterCfg {
 async fn async_greeter(ctx: Context, cfg: Arc<GreeterCfg>) -> ComponentResult {
     let eff = ctx
         .effect_async("async-setup", |inner_ctx| async move {
-            inner_ctx.provide("greeting", Arc::new(json!({ "prefix": cfg.prefix })))?;
+            inner_ctx.set("greeting", Arc::new(json!({ "prefix": cfg.prefix })))?;
             Ok(EffectOutcome::AsyncOne(Box::new(|| Box::pin(async {}))))
         })
         .await?;
@@ -847,34 +856,34 @@ fn service_trait_caller_attribution_and_dynamic_rpc() {
 
     // Dynamic async RPC service with caller attribution.
     let rpc_provider = ctx
-        .component(
-            |c: &Context, _: &Value| -> ComponentResult {
-                c.provide_rpc(
-                    "calc",
-                    Arc::new(|caller, method, args| {
-                        Box::pin(async move {
-                            if method == "attach" {
-                                let tag = args["tag"].as_str().unwrap_or("x").to_owned();
-                                caller
-                                    .provide(format!("rpc-owned/{tag}"), Arc::new(json!(true)))
-                                    .map_err(ComponentError::new)?;
-                                Ok(json!({ "attached": tag }))
-                            } else {
-                                Err(ComponentError::new("unknown method"))
-                            }
-                        })
-                    }),
-                )?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["calc"], |c| {
+            c.set_rpc(
+                "calc",
+                Arc::new(|caller, method, args| {
+                    Box::pin(async move {
+                        if method == "attach" {
+                            let tag = args["tag"].as_str().unwrap_or("x").to_owned();
+                            caller
+                                .set(&format!("rpc-owned/{tag}"), Arc::new(json!(true)))
+                                .map_err(ComponentError::new)?;
+                            Ok(json!({ "attached": tag }))
+                        } else {
+                            Err(ComponentError::new("unknown method"))
+                        }
+                    })
+                }),
+            )?;
+            Ok(())
+        })
         .expect("rpc provider");
 
     let rpc_caller = block_on(ctx.component_async(
         AsyncAdapter::new({
             struct Caller;
             impl AsyncComponent for Caller {
+                fn provides(&self) -> Vec<String> {
+                    vec!["rpc-owned/alpha".into()]
+                }
                 fn inject(&self) -> Inject {
                     Inject::required(&["calc"])
                 }
@@ -949,27 +958,24 @@ fn config_merge_deep_intercepts_and_track_caller_stack() {
     .expect("on_component_error");
 
     let parent = ctx
-        .component(
-            |c: &Context, _: &Value| -> ComponentResult {
-                c.provide("nested", Arc::new(json!({ "a": { "x": 1, "y": 2 } })))?;
-                c.intercept("nested", json!({ "a": { "y": 20, "z": 3 } }))?;
-                assert_eq!(
-                    *c.get::<Value>("nested").unwrap(),
-                    json!({ "a": { "x": 1, "y": 20, "z": 3 } })
-                );
-                let broken = c.component(
-                    |_: &Context, _: &Value| -> ComponentResult {
-                        Err(ComponentError::new("boom-inner"))
-                    },
-                    json!(null),
-                )?;
-                let stack = broken.component_stack();
-                assert_eq!(stack.len(), 2);
-                assert!(stack[0].location.contains("async_lifecycle.rs"));
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["nested"], |c| {
+            c.set("nested", Arc::new(json!({ "a": { "x": 1, "y": 2 } })))?;
+            c.intercept("nested", json!({ "a": { "y": 20, "z": 3 } }))?;
+            assert_eq!(
+                *c.get::<Value>("nested").unwrap(),
+                json!({ "a": { "x": 1, "y": 20, "z": 3 } })
+            );
+            let broken = c.component(
+                |_: &Context, _: &Value| -> ComponentResult {
+                    Err(ComponentError::new("boom-inner"))
+                },
+                json!(null),
+            )?;
+            let stack = broken.component_stack();
+            assert_eq!(stack.len(), 2);
+            assert!(stack[0].location.contains("async_lifecycle.rs"));
+            Ok(())
+        })
         .expect("parent");
     assert!(parent.is_active());
     let reported = errors.lock().unwrap();
@@ -1019,6 +1025,9 @@ fn async_update_restarts_cleanly_when_unload_disposes_own_intercept() {
     struct InterceptingConsumer;
 
     impl AsyncComponent for InterceptingConsumer {
+        fn provides(&self) -> Vec<String> {
+            vec!["seen".into()]
+        }
         fn name(&self) -> Option<&str> {
             Some("intercepting-consumer")
         }
@@ -1031,7 +1040,7 @@ fn async_update_restarts_cleanly_when_unload_disposes_own_intercept() {
             Box::pin(async move {
                 let round = config["round"].as_u64().unwrap_or(0);
                 ctx.intercept("cfg", json!({ "round": round }))?;
-                ctx.provide("seen", Arc::new(json!({ "round": round })))?;
+                ctx.set("seen", Arc::new(json!({ "round": round })))?;
                 Ok(())
             })
         }
@@ -1040,13 +1049,10 @@ fn async_update_restarts_cleanly_when_unload_disposes_own_intercept() {
     block_on(async {
         let ctx = Context::new();
         let provider = ctx
-            .component(
-                |c: &Context, _: &Value| -> ComponentResult {
-                    c.provide("cfg", Arc::new(json!({ "base": true })))?;
-                    Ok(())
-                },
-                json!(null),
-            )
+            .provide(&["cfg"], |c| {
+                c.set("cfg", Arc::new(json!({ "base": true })))?;
+                Ok(())
+            })
             .expect("install provider");
 
         let handle = ctx

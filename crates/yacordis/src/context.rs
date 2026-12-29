@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::async_rt::BoxFuture;
 use crate::component::{
-    AsyncAdapter, AsyncComponent, Component, Inject, InjectClosure, TypedAdapter,
+    AsyncAdapter, AsyncComponent, Component, DeclaredComponent, Inject, TypedAdapter,
     TypedAsyncAdapter, TypedAsyncComponent, TypedComponent,
 };
 use crate::cow_map::CowMap;
@@ -169,7 +169,7 @@ pub(crate) struct Core {
     /// Whether `reported_cycles` may be non-empty.
     pub(crate) has_reported_cycles: AtomicBool,
     /// For each (name, label), the stacked schema registrations every
-    /// provide/set of that JSON service must satisfy (top entry wins).
+    /// write of that JSON service must satisfy (top entry wins).
     /// Registered as effects.
     pub(crate) service_schemas: CowMap<ServiceKey, Vec<(u64, crate::schema::Schema)>>,
     /// Fast-path counters maintained by `FiberInnerGuard` and `reflect`.
@@ -581,7 +581,49 @@ impl Context {
     where
         F: Fn(&Context) -> ComponentResult + Send + Sync + 'static,
     {
-        self.component_dyn(Arc::new(InjectClosure { inject: deps, f }), Value::Null)
+        self.inject_provide(deps, &[], f)
+    }
+
+    /// Install a provider. The callback runs once this fiber owns every
+    /// requested name in its isolation group. Publish values with [`Self::set`].
+    /// A conflict leaves the returned fiber pending until the owner exits.
+    ///
+    /// ```
+    /// use yacordis::prelude::*;
+    /// use std::sync::Arc;
+    /// let root = Context::new();
+    /// let owner = root.provide(&["answer"], |ctx| {
+    ///     ctx.set("answer", Arc::new(42u32))?;
+    ///     Ok(())
+    /// }).unwrap();
+    /// assert_eq!(*root.get::<u32>("answer").unwrap(), 42);
+    /// owner.dispose();
+    /// assert!(!root.has("answer"));
+    /// ```
+    #[track_caller]
+    pub fn provide<F>(&self, names: &[&str], f: F) -> Result<FiberHandle, CordisError>
+    where
+        F: Fn(&Context) -> ComponentResult + Send + Sync + 'static,
+    {
+        self.inject_provide(Inject::none(), names, f)
+    }
+
+    /// Install a closure with both dependency and service declarations.
+    /// The two sets of names must be disjoint, including optional dependencies.
+    #[track_caller]
+    pub fn inject_provide<F>(
+        &self,
+        deps: Inject,
+        names: &[&str],
+        f: F,
+    ) -> Result<FiberHandle, CordisError>
+    where
+        F: Fn(&Context) -> ComponentResult + Send + Sync + 'static,
+    {
+        self.component(
+            DeclaredComponent::new(deps, names, move |ctx, _| f(ctx)),
+            Value::Null,
+        )
     }
 
     /// Install a lifecycle-managed [`Service`] onto the current fiber.
@@ -675,39 +717,15 @@ impl Context {
     // Services
     // -----------------------------------------------------------------
 
-    /// Publish a service from the current execution. A declared name is
-    /// reserved by the fiber before it runs and across restarts. An undeclared
-    /// name is claimed dynamically for this effect only and can conflict.
-    pub fn provide_raw(
-        &self,
-        name: impl Into<String>,
-        value: Arc<dyn Any + Send + Sync>,
-    ) -> Result<(), CordisError> {
-        let fiber = self.active_fiber("provide a service")?;
-        crate::reflect::provide(&self.core, self, &fiber, name.into(), value)
-    }
-
-    /// Typed convenience over [`Context::provide_raw`].
-    pub fn provide<T: Send + Sync + 'static>(
-        &self,
-        name: impl Into<String>,
-        value: Arc<T>,
-    ) -> Result<(), CordisError> {
-        self.provide_raw(name, value as Arc<dyn Any + Send + Sync>)
-    }
-
-    /// Provide a strongly-typed service described by [`ServiceSpec`].
-    pub fn provide_service<S: ServiceSpec>(&self, value: Arc<S::Value>) -> Result<(), CordisError> {
-        self.provide(S::NAME, value)
-    }
-
-    /// Set the value of a service declared or previously published by this fiber.
+    /// Publish or update a value under a name reserved by the current fiber.
+    /// The value lasts for the execution, including when set in a nested effect.
+    /// Use [`Self::provide`] for a provider with an independent lifetime.
     pub fn set_raw(
         &self,
         name: &str,
         value: Arc<dyn Any + Send + Sync>,
     ) -> Result<(), CordisError> {
-        crate::reflect::set(&self.core, self, name, value)
+        crate::reflect::set(self, name, value, crate::reflect::Write::Plain)
     }
 
     /// Typed convenience over [`Context::set_raw`].
@@ -719,7 +737,7 @@ impl Context {
         self.set_raw(name, value as Arc<dyn Any + Send + Sync>)
     }
 
-    /// Replace a strongly-typed service previously provided by this fiber.
+    /// Publish or update a typed service declared by this fiber.
     pub fn set_service<S: ServiceSpec>(&self, value: Arc<S::Value>) -> Result<(), CordisError> {
         self.set(S::NAME, value)
     }
@@ -755,7 +773,7 @@ impl Context {
         crate::reflect::resolve_service_intercept::<S>(&self.core, self)
     }
 
-    /// Register a JSON service value schema. Every later provide/set from
+    /// Register a JSON service value schema. Every later write from
     /// any fiber in this isolation group must satisfy it, or the
     /// call fails with the validation diagnostics. The registration is
     /// an effect of the current fiber and dies with it.
@@ -807,23 +825,54 @@ impl Context {
         crate::reflect::notify(&self.core, &[(name.to_owned(), self.isolate_label(name))]);
     }
 
-    /// Provide a dynamic async RPC service under `name` whose methods receive
+    /// Set a declared async RPC service whose methods receive
     /// the calling component's [`Context`] for caller-scoped effect attribution.
-    pub fn provide_rpc(
+    pub fn set_rpc(
         &self,
         name: impl Into<String>,
         handler: AsyncRpcHandler,
     ) -> Result<(), CordisError> {
         let name = name.into();
         let rpc = Arc::new(RpcService::new(name.as_str(), handler));
-        self.provide(name, rpc)
+        self.set(&name, rpc)
+    }
+
+    /// Publish an event-backed RPC endpoint for a language bridge. Replacing
+    /// the value also removes its listener, even for a nested effect.
+    pub fn set_rpc_event<FS, FA, Fut>(
+        &self,
+        name: &str,
+        metadata: Value,
+        sync_listener: FS,
+        async_listener: FA,
+    ) -> Result<(), CordisError>
+    where
+        FS: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+        FA: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let event = metadata["$rpc"]["event"]
+            .as_str()
+            .filter(|event| !event.is_empty())
+            .ok_or_else(|| ComponentError::new("missing RPC event name"))?
+            .to_owned();
+        let handler = events::HookFn::Dual {
+            sync: events::wrap_json_listener(sync_listener),
+            async_fn: events::wrap_async_json_listener(async_listener),
+        };
+        crate::reflect::set(
+            self,
+            name,
+            Arc::new(metadata),
+            crate::reflect::Write::Rpc(event, handler),
+        )
     }
 
     /// Invoke a method on a dynamic async RPC service, passing this context as
     /// the `caller`.
     ///
-    /// Resolves both native [`Context::provide_rpc`] services and `$rpc`-backed
-    /// cross-language services (such as `@yacordis/sdk`'s `provideService`).
+    /// Resolves both native [`Context::set_rpc`] services and `$rpc`-backed
+    /// cross-language services (such as `@yacordis/sdk`'s `setRpc`).
     pub async fn call_rpc(
         &self,
         service: &str,
@@ -1335,8 +1384,8 @@ impl Context {
     }
 
     /// Block until every lifecycle operation (sync and async) in the runtime
-    /// has finished. Skipped on executor threads or inside lifecycle callbacks;
-    /// async callers should prefer [`Context::quiesce_async`].
+    /// has finished. Skipped on executor threads and in lifecycle or work
+    /// completion callbacks. Async callers should prefer [`Context::quiesce_async`].
     pub fn quiesce(&self) {
         self.core.quiesce();
     }
@@ -1372,9 +1421,17 @@ impl Default for Context {
 }
 
 impl Core {
+    fn can_wait_for_quiescence(&self) -> bool {
+        // A parent lifecycle operation can itself be waiting for a
+        // completion callback to finish installing a child.
+        !crate::fiber::executing_op_on_this_thread()
+            && !crate::work::in_completion_callback()
+            && !self.must_yield()
+    }
+
     /// Wait only for synchronous lifecycle ops in this runtime.
     pub(crate) fn quiesce_sync_only(self: &Arc<Self>) {
-        if self.must_yield() {
+        if !self.can_wait_for_quiescence() {
             return;
         }
         if self.pending_ops.wait(crate::fiber::QUIESCE_TIMEOUT) {
@@ -1386,7 +1443,7 @@ impl Core {
     /// Wait until every scheduled lifecycle op (sync and async) in the
     /// runtime has finished executing.
     pub(crate) fn quiesce(self: &Arc<Self>) {
-        if self.must_yield() {
+        if !self.can_wait_for_quiescence() {
             return;
         }
         let started = Instant::now();
@@ -1730,9 +1787,7 @@ impl FiberHandle {
         let fiber = self.require("set inject on a fiber")?;
         let core = fiber.ctx().core;
         let result = fiber.set_inject(&core, inject);
-        if !crate::fiber::executing_op_on_this_thread() && !core.must_yield() {
-            core.quiesce_sync_only();
-        }
+        core.quiesce_sync_only();
         result
     }
 
@@ -1741,9 +1796,7 @@ impl FiberHandle {
         let fiber = self.require("restart a fiber")?;
         let core = fiber.ctx().core;
         let result = fiber.restart(&core);
-        if !crate::fiber::executing_op_on_this_thread() && !core.must_yield() {
-            core.quiesce_sync_only();
-        }
+        core.quiesce_sync_only();
         result
     }
 
@@ -1759,9 +1812,7 @@ impl FiberHandle {
             Some(fiber) => {
                 let core = fiber.ctx().core;
                 let disposed = fiber.dispose(&core);
-                if !crate::fiber::executing_op_on_this_thread() && !core.must_yield() {
-                    core.quiesce_sync_only();
-                }
+                core.quiesce_sync_only();
                 disposed
             }
             None => false,

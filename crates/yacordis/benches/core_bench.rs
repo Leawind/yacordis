@@ -97,8 +97,11 @@ fn bench_service_get(c: &mut Criterion) {
 
     for depth in [0usize, 1, 4, 8] {
         let root = Context::new();
-        root.provide("svc", Arc::new(DummyService(42)))
-            .expect("provide svc");
+        root.provide(&["svc"], |c| {
+            c.set("svc", Arc::new(DummyService(42)))?;
+            Ok(())
+        })
+        .expect("provide svc");
         let (leaf_ctx, _handles) = build_chain(&root, depth, Inject::none(), 0);
         group.bench_with_input(BenchmarkId::new("typed_depth", depth), &depth, |b, _| {
             b.iter(|| {
@@ -110,8 +113,11 @@ fn bench_service_get(c: &mut Criterion) {
 
     for depth in [1usize, 4, 8] {
         let root = Context::new();
-        root.provide("svc", Arc::new(DummyService(42)))
-            .expect("provide svc");
+        root.provide(&["svc"], |c| {
+            c.set("svc", Arc::new(DummyService(42)))?;
+            Ok(())
+        })
+        .expect("provide svc");
         let (leaf_ctx, _handles) = build_chain(&root, depth, Inject::required(&["svc"]), 0);
         group.bench_with_input(
             BenchmarkId::new("committed_required_depth", depth),
@@ -127,10 +133,13 @@ fn bench_service_get(c: &mut Criterion) {
 
     for layers in [0usize, 1, 4] {
         let root = Context::new();
-        root.provide(
-            "cfg",
-            Arc::new(json!({ "host": "localhost", "port": 80, "tls": false })),
-        )
+        root.provide(&["cfg"], |c| {
+            c.set(
+                "cfg",
+                Arc::new(json!({ "host": "localhost", "port": 80, "tls": false })),
+            )?;
+            Ok(())
+        })
         .expect("provide cfg");
         let (leaf_ctx, _handles) = build_chain(&root, 4, Inject::none(), layers);
         group.bench_with_input(
@@ -148,8 +157,11 @@ fn bench_service_get(c: &mut Criterion) {
     let iters_per_thread = 256usize;
     for threads in [1usize, 4] {
         let root = Context::new();
-        root.provide("svc", Arc::new(DummyService(42)))
-            .expect("provide svc");
+        root.provide(&["svc"], |c| {
+            c.set("svc", Arc::new(DummyService(42)))?;
+            Ok(())
+        })
+        .expect("provide svc");
         let (leaf_ctx, _handles) = build_chain(&root, 4, Inject::none(), 0);
         group.throughput(Throughput::Elements((threads * iters_per_thread) as u64));
         group.bench_with_input(
@@ -349,7 +361,7 @@ impl Component for ProviderComponent {
     }
 
     fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
-        ctx.provide("svc", Arc::new(DummyService(1)))
+        ctx.set("svc", Arc::new(DummyService(1)))
             .map_err(ComponentError::new)
     }
 }
@@ -517,7 +529,7 @@ impl Component for NamedProvider {
 
     fn apply(&self, ctx: &Context, _: &Value) -> ComponentResult {
         for name in &self.names {
-            ctx.provide(name.clone(), Arc::new(DummyService(1)))?;
+            ctx.set(name, Arc::new(DummyService(1)))?;
         }
         Ok(())
     }

@@ -1,4 +1,4 @@
-//! C-ABI v9 async poll/waker bridge (`RawWakerFfi`, `RawFuture`, `AsyncCallback`,
+//! C-ABI async poll/waker bridge (`RawWakerFfi`, `RawFuture`, `AsyncCallback`,
 //! and [`HostFuture`]).
 //!
 //! Designed to be 100% runtime-agnostic and Miri-clean: every cross-boundary

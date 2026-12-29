@@ -20,7 +20,7 @@ impl Component for DatabaseComponent {
     }
 
     fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
-        ctx.provide("database", json!({ "uri": "pg://component/cycle" }))
+        ctx.set("database", json!({ "uri": "pg://component/cycle" }))
             .map_err(ComponentError::new)
     }
 }

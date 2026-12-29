@@ -22,8 +22,7 @@ fn context() -> Context {
 }
 
 fn provide_database(ctx: &Context) {
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide");
+    common::provide_database(ctx, "pg://host/test");
 }
 
 /// Open the artifact for writing: the observable form of "the loader lock

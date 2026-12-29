@@ -37,49 +37,45 @@ fn concurrent_work_spawn_drain_cycles() {
                 let late = late.clone();
                 let completed = completed.clone();
                 let worker = group
-                    .component(
-                        move |ctx: &Context, _: &Value| -> ComponentResult {
-                            let (late, completed) = (late.clone(), completed.clone());
-                            // Liveness marker: provide-disposers run AFTER the
-                            // drain phase, so correct completions still see it.
-                            ctx.provide(
-                                "probe",
-                                Arc::new(json!({ "thread": thread, "cycle": cycle })),
-                            )?;
-                            // A stubborn unit: ignores its token; dispose
-                            // must block until it returns.
-                            ctx.run_blocking(
-                                "stubborn",
-                                move |_| {
-                                    std::thread::sleep(Duration::from_millis(5));
-                                    Ok(json!({ "thread": thread }))
-                                },
-                                {
-                                    let (late, completed) = (late.clone(), completed.clone());
-                                    move |ctx, _| {
-                                        completed.fetch_add(1, Ordering::Relaxed);
-                                        if ctx.get::<Value>("probe").is_none() {
-                                            late.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    }
-                                },
-                            )
-                            .map_err(ComponentError::new)?;
-                            ctx.spawn_future(
-                                "parked",
-                                std::future::pending::<Result<Value, ComponentError>>(),
+                    .provide(&["probe"], move |ctx| {
+                        let (late, completed) = (late.clone(), completed.clone());
+                        // The service remains readable until work has drained.
+                        ctx.set(
+                            "probe",
+                            Arc::new(json!({ "thread": thread, "cycle": cycle })),
+                        )?;
+                        // A stubborn unit: ignores its token; dispose
+                        // must block until it returns.
+                        ctx.run_blocking(
+                            "stubborn",
+                            move |_| {
+                                std::thread::sleep(Duration::from_millis(5));
+                                Ok(json!({ "thread": thread }))
+                            },
+                            {
+                                let (late, completed) = (late.clone(), completed.clone());
                                 move |ctx, _| {
                                     completed.fetch_add(1, Ordering::Relaxed);
                                     if ctx.get::<Value>("probe").is_none() {
                                         late.fetch_add(1, Ordering::Relaxed);
                                     }
-                                },
-                            )
-                            .map_err(ComponentError::new)?;
-                            Ok(())
-                        },
-                        json!(null),
-                    )
+                                }
+                            },
+                        )
+                        .map_err(ComponentError::new)?;
+                        ctx.spawn_future(
+                            "parked",
+                            std::future::pending::<Result<Value, ComponentError>>(),
+                            move |ctx, _| {
+                                completed.fetch_add(1, Ordering::Relaxed);
+                                if ctx.get::<Value>("probe").is_none() {
+                                    late.fetch_add(1, Ordering::Relaxed);
+                                }
+                            },
+                        )
+                        .map_err(ComponentError::new)?;
+                        Ok(())
+                    })
                     .expect("install worker");
 
                 worker.dispose();

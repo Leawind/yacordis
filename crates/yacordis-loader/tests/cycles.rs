@@ -7,7 +7,6 @@
 mod common;
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -18,8 +17,7 @@ const CYCLES: usize = 100;
 
 fn context() -> Context {
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide database");
+    common::provide_database(&ctx, "pg://host/test");
     ctx
 }
 
@@ -101,9 +99,8 @@ fn repeated_load_and_unload_cycles_leave_nothing_behind() {
     // residue.
     cycle(&ctx, &artifact, &cache, 0);
     let baseline = yacordis::test_support::live_objects();
-    // The context's own effects (the provided service) live as long as the
-    // root fiber; a cycle may leave at most its last, already-spent entry
-    // until the next push prunes it.
+    // The root keeps the database provider alive. A cycle may leave at
+    // most its last, already-spent entry until the next push prunes it.
     let batches = yacordis::test_support::effect_batches(&ctx);
 
     for round in 1..=CYCLES {

@@ -12,7 +12,7 @@ use crate::abi::{
 use crate::async_abi::{HostFuture, RawFutureOutput};
 use crate::buffer;
 use crate::callback::Disposable;
-use crate::component::{Component, Inject};
+use crate::component::{Component, ComponentResult, Inject};
 
 /// A scoped handle onto the host runtime, as seen from inside a component.
 #[derive(Clone, Copy)]
@@ -115,23 +115,27 @@ impl Context {
             .ok_or_else(|| self.last_error("yacordis: ctx.effect failed"))
     }
 
-    /// Provide a JSON service from this context's fiber.
-    pub fn provide(&self, name: &str, value: Value) -> Result<(), String> {
-        let code = with_json_slice(&value, |value_slice| unsafe {
-            ((*self.env).provide)(
-                self.handle,
-                RawSlice::from_bytes(name.as_bytes()),
-                value_slice,
-            )
-        });
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(self.last_error(format!("yacordis: provide `{name}` failed (code {code})")))
-        }
+    /// Install a child fiber reserving all `names` before running its body.
+    /// Publish each value with [`Context::set`] on the child's context.
+    pub fn provide<F>(&self, names: &[&str], body: F) -> Result<u64, String>
+    where
+        F: Fn(&Context) -> ComponentResult + Send + Sync + 'static,
+    {
+        self.inject_provide(Inject::none(), names, body)
     }
 
-    /// Replace the value of a service provided by the same fiber.
+    /// Install a child with declared dependencies and service reservations.
+    /// The handle can be disposed with [`Context::fiber_dispose`].
+    pub fn inject_provide<F>(&self, inject: Inject, names: &[&str], body: F) -> Result<u64, String>
+    where
+        F: Fn(&Context) -> ComponentResult + Send + Sync + 'static,
+    {
+        let manifest = build_manifest_bytes(None, &inject, names);
+        let apply = Callback::apply(move |ctx, _| body(ctx).map_err(|e| e.0));
+        self.install_child(&manifest, apply, &Value::Null)
+    }
+
+    /// Set a JSON service declared by this fiber in [`Component::provides`].
     pub fn set(&self, name: &str, value: Value) -> Result<(), String> {
         let code = with_json_slice(&value, |value_slice| unsafe {
             ((*self.env).set)(
@@ -229,10 +233,19 @@ impl Context {
             build_manifest_bytes(component.name(), &component.inject(), &component.provides());
         let apply =
             Callback::apply(move |ctx, config| component.apply(ctx, config).map_err(|e| e.0));
+        self.install_child(&manifest_bytes, apply, config)
+    }
+
+    fn install_child(
+        &self,
+        manifest: &[u8],
+        apply: Callback,
+        config: &Value,
+    ) -> Result<u64, String> {
         let fiber = with_json_slice(config, |config_slice| unsafe {
             ((*self.env).component)(
                 self.handle,
-                RawSlice::from_bytes(&manifest_bytes),
+                RawSlice::from_bytes(manifest),
                 apply,
                 config_slice,
             )
@@ -244,7 +257,8 @@ impl Context {
         }
     }
 
-    /// Dispose a fiber handle previously returned by [`Context::component`].
+    /// Dispose a child installed with [`Context::component`], [`Context::provide`]
+    /// or [`Context::inject_provide`].
     pub fn fiber_dispose(&self, handle: u64) -> Result<bool, String> {
         let code = unsafe { ((*self.env).fiber_dispose)(handle) };
         match code {
@@ -361,7 +375,7 @@ impl Context {
     }
 
     // -----------------------------------------------------------------
-    // ABI v9 host-bridged async primitives (zero runtime inside cdylib)
+    // Host-bridged async primitives (zero runtime inside cdylib)
     // -----------------------------------------------------------------
 
     /// Asynchronously dispatch an event sequentially (`serial`) through the
@@ -671,7 +685,11 @@ impl EffectHandle {
     }
 }
 
-fn build_manifest_bytes(name: Option<&str>, inject: &Inject, provides: &[String]) -> Vec<u8> {
+fn build_manifest_bytes(
+    name: Option<&str>,
+    inject: &Inject,
+    provides: &[impl serde::Serialize],
+) -> Vec<u8> {
     let required: Vec<&str> = inject.required_names().collect();
     let optional: Vec<&str> = inject.optional_names().collect();
     let doc = json!({
@@ -705,7 +723,7 @@ mod tests {
         ABI_VERSION, AsyncCallback, Callback, HostVTable, RawBuffer, RawFuture, RawSlice,
     };
     use crate::buffer;
-    use crate::component::ComponentResult;
+    use crate::component::{ComponentResult, Inject};
 
     thread_local! {
         // Addresses of the buffers allocated through the host vtable not freed yet.
@@ -713,6 +731,7 @@ mod tests {
         // Addresses of the output buffers not handed back yet.
         static OUTPUTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+        static CHILD_MANIFEST: RefCell<Option<Value>> = const { RefCell::new(None) };
     }
 
     unsafe extern "C" fn host_alloc(len: usize) -> *mut u8 {
@@ -796,7 +815,7 @@ mod tests {
         -1
     }
 
-    unsafe extern "C" fn provide(_ctx: u64, _name: RawSlice, _value: RawSlice) -> i32 {
+    unsafe extern "C" fn set(_ctx: u64, _name: RawSlice, _value: RawSlice) -> i32 {
         0
     }
 
@@ -829,10 +848,13 @@ mod tests {
 
     unsafe extern "C" fn component(
         _ctx: u64,
-        _manifest: RawSlice,
+        manifest: RawSlice,
         apply: Callback,
         _config: RawSlice,
     ) -> u64 {
+        // SAFETY: the caller keeps the borrowed manifest alive until return.
+        let manifest = serde_json::from_slice(unsafe { manifest.as_bytes() }).ok();
+        CHILD_MANIFEST.set(manifest);
         // SAFETY: the callback state was created by the constructors.
         unsafe { drop_callback(apply) };
         3
@@ -913,8 +935,7 @@ mod tests {
         on: register,
         once: register,
         dispose_handle: ok,
-        provide,
-        set: provide,
+        set,
         intercept,
         get,
         has,
@@ -940,13 +961,34 @@ mod tests {
     };
 
     #[test]
+    fn child_provider_sends_dependencies_and_reservations_in_one_manifest() {
+        let ctx = Context::from_raw(&HOST, 7);
+        let child = ctx
+            .inject_provide(
+                Inject::new().req("db").opt("cache"),
+                &["greeter", "counter"],
+                |_| Ok(()),
+            )
+            .expect("install a provider");
+        assert_eq!(child, 3);
+        let doc = CHILD_MANIFEST.take().expect("child manifest");
+        assert_eq!(doc["abi"], ABI_VERSION);
+        assert_eq!(
+            doc["inject"],
+            json!({ "required": ["db"], "optional": ["cache"] })
+        );
+        assert_eq!(doc["provides"], json!(["greeter", "counter"]));
+    }
+
+    #[test]
     fn wrappers_leave_inputs_to_the_host_and_free_every_output() {
         let ctx = Context::from_raw(&HOST, 7);
         ctx.on("evt", |_, _| None).expect("register a listener");
         ctx.once("evt", |_, _| None).expect("register a one-shot");
         ctx.effect("label", |_| Ok(Vec::new()))
             .expect("register an effect");
-        ctx.provide("svc", json!({ "a": 1 })).expect("provide");
+        ctx.provide(&["child"], |_| Ok(()))
+            .expect("install a provider");
         ctx.set("svc", json!({ "a": 2 })).expect("set");
         ctx.intercept("svc", json!({ "a": 3 })).expect("intercept");
         assert_eq!(ctx.get("svc"), Some(json!({ "answer": 42 })));

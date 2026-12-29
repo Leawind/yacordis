@@ -82,20 +82,23 @@ fn async_cdylib_full_lifecycle_events_rpc_and_clean_unload() {
     let ctx = Context::new();
 
     // Register host async RPC service.
-    ctx.provide_rpc(
-        "math",
-        Arc::new(|_caller, method, args: Value| {
-            Box::pin(async move {
-                if method == "double" {
-                    let n = args.as_i64().unwrap_or(0);
-                    Ok(json!(n * 2))
-                } else {
-                    Err(ComponentError::new("unknown method"))
-                }
-            })
-        }),
-    )
-    .expect("provide_rpc");
+    ctx.provide(&["math"], |ctx| {
+        ctx.set_rpc(
+            "math",
+            Arc::new(|_caller, method, args: Value| {
+                Box::pin(async move {
+                    if method == "double" {
+                        let n = args.as_i64().unwrap_or(0);
+                        Ok(json!(n * 2))
+                    } else {
+                        Err(ComponentError::new("unknown method"))
+                    }
+                })
+            }),
+        )?;
+        Ok(())
+    })
+    .expect("install math provider");
 
     // Register host listeners to observe cdylib async calls.
     let rpc_seen = Arc::new(std::sync::Mutex::new(None::<Value>));

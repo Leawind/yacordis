@@ -23,14 +23,19 @@ impl Component for Greeter {
     }
 
     fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
-        ctx.provide("greeter", Arc::new(config.clone()))?;
+        ctx.set("greeter", Arc::new(config.clone()))?;
         Ok(())
     }
 }
 
 async fn scenario(install: impl Fn(&Context, Value) -> FiberHandle) -> Vec<Value> {
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({}))).unwrap();
+    let db = ctx
+        .provide(&["database"], |c| {
+            c.set("database", Arc::new(json!({})))?;
+            Ok(())
+        })
+        .unwrap();
     let consumer = ctx
         .inject(Inject::required(&["greeter"]), |_| Ok(()))
         .unwrap();
@@ -79,6 +84,7 @@ async fn scenario(install: impl Fn(&Context, Value) -> FiberHandle) -> Vec<Value
     assert!(!ctx.has("greeter"));
     let events = trace.lock().unwrap().clone();
     consumer.dispose();
+    db.dispose();
     events
 }
 
@@ -113,7 +119,7 @@ fn competing_providers_publish_and_withdraw_in_the_same_order() {
         r#"
 export const inject = ['database']
 export const provides = ['greeter']
-export function apply(ctx, config) { ctx.provide('greeter', config) }
+export function apply(ctx, config) { ctx.set('greeter', config) }
 "#,
     );
     let host = NodeLoader::load_file(&entry).unwrap();

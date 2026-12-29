@@ -222,23 +222,6 @@ unsafe extern "C" fn v_dispose_handle(handle: u64) -> i32 {
     }
 }
 
-unsafe extern "C" fn v_provide(ctx_handle: u64, name: RawSlice, value: RawSlice) -> i32 {
-    clear_last_error();
-    let name = slice_to_str(name);
-    let value: Value = slice_to_json(value);
-    let Some(ctx) = handles().get_context(ctx_handle) else {
-        set_last_error("yacordis: context handle is not live");
-        return -1;
-    };
-    match ctx.provide(name.as_ref(), Arc::new(value)) {
-        Ok(()) => 0,
-        Err(err) => {
-            set_last_error(err.to_string());
-            1
-        }
-    }
-}
-
 unsafe extern "C" fn v_set(ctx_handle: u64, name: RawSlice, value: RawSlice) -> i32 {
     clear_last_error();
     let name = slice_to_str(name);
@@ -345,15 +328,15 @@ unsafe extern "C" fn v_component(
     // Capture immediately so early returns still release the component-side
     // callback state through `SendCallback::drop`.
     let apply = SendCallback::capture(apply);
-    if !manifest.is_object() {
-        set_last_error("yacordis: child component manifest is not a JSON object");
-        return 0;
-    }
-    let doc = manifest;
-    let parsed = crate::loader::parse_manifest(&doc);
-    let name = parsed.name.clone();
+    let parsed = match crate::loader::parse_manifest(&manifest) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            set_last_error(err.to_string());
+            return 0;
+        }
+    };
     let inject = crate::loader::inject_of(&parsed);
-    let provides = parsed.provides.clone();
+    let name = parsed.name;
     // The child's apply callback points into the parent's library: the
     // child adapter joins the same lease's unload evidence.
     let Some(lease) = crate::adapter::current_lease() else {
@@ -363,7 +346,7 @@ unsafe extern "C" fn v_component(
     let child = crate::adapter::FfiComponent::create(
         name.clone(),
         inject,
-        provides,
+        parsed.provides,
         apply,
         None,
         lease.clone(),
@@ -587,7 +570,7 @@ unsafe extern "C" fn v_work_blob_open(token: u64, handle: u64, out: *mut RawBuff
 }
 
 // ---------------------------------------------------------------------
-// Shared host sleep wheel for ABI v9 `v_sleep_async`
+// Shared host sleep wheel for `v_sleep_async`
 // ---------------------------------------------------------------------
 
 struct SleepEntry {
@@ -949,7 +932,6 @@ pub(crate) static HOST_VTABLE: HostVTable = HostVTable {
     on: v_on,
     once: v_once,
     dispose_handle: v_dispose_handle,
-    provide: v_provide,
     set: v_set,
     intercept: v_intercept,
     get: v_get,

@@ -32,7 +32,7 @@ declare module '#sdk-runtime' {
 
   export interface RuntimeBridge {
     nextHandleId(): number
-    nextRpcId(): number
+    nextRpcId(): string
     nextContextId(): number
     currentCaller(): PublicContext | undefined
     registerCallback(entry: unknown): number

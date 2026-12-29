@@ -375,7 +375,7 @@ impl Component for LoggerComponent {
     fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
         let service = LoggerService::new();
         service.add_sink(StderrSink);
-        ctx.provide(LOGGER_SERVICE, service.clone())
+        ctx.set(LOGGER_SERVICE, service.clone())
             .map_err(ComponentError::new)?;
         let subscribed = service.clone();
         ctx.on_component_error(

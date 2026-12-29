@@ -24,3 +24,7 @@ let handle = host.install(&ctx, json!({ "greeting": "hello" }))?;
 handle.dispose();
 host.unload()?;
 ```
+
+## Service ownership
+
+Declare each service in the Node component's `provides` list. Use `ctx.set(name, value)` for JSON and `ctx.setRpc(name, methods)` for RPC. The Rust host enforces the same ownership rules for root components, worker modules and children installed with `ctx.use`. See the [SDK examples](sdk/README.md) for isolated providers.

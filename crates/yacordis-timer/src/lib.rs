@@ -652,7 +652,7 @@ impl Component for TimerComponent {
 
     fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
         let wheel = TimerWheel::new();
-        ctx.provide(TIMER_SERVICE, wheel.clone())
+        ctx.set(TIMER_SERVICE, wheel.clone())
             .map_err(ComponentError::new)?;
         // Shut the wheel thread down when this fiber unloads.
         ctx.effect("timer/wheel", move |_| {

@@ -3,7 +3,7 @@ name = "async-component"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "An async ABI v9 cdylib component used by yacordis-loader's integration tests"
+description = "An async cdylib component used by yacordis-loader's integration tests"
 
 [lib]
 crate-type = ["cdylib"]

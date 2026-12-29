@@ -42,8 +42,8 @@ class MockRuntime implements RuntimeBridge {
     return this.#nextHandle++
   }
 
-  nextRpcId(): number {
-    return this.#nextRpc++
+  nextRpcId(): string {
+    return String(this.#nextRpc++)
   }
 
   nextContextId(): number {
@@ -86,7 +86,12 @@ class MockRuntime implements RuntimeBridge {
     binary?: Uint8Array,
   ): Promise<unknown> {
     this.calls.push({ op, params, ctxId, binary })
-    if (op === 'provide' || op === 'set') {
+    if (op === 'set') {
+      if (typeof params.rpc_callback_id === 'number') {
+        const { $rpc } = params.value as { $rpc: { event: string } }
+        const listener = this.callbacks.get(params.rpc_callback_id) as (args: unknown, caller?: Context) => unknown
+        this.handlers.set($rpc.event, listener)
+      }
       this.services.set(String(params.name), params.value)
       return undefined
     }
@@ -232,6 +237,7 @@ test('normalizeComponent handles module, object, function, and class shapes', as
 
   assert.throws(() => normalizeComponent(123), TypeError)
   assert.throws(() => normalizeComponent({ provides: 'not-array', apply: () => {} }), TypeError)
+  assert.throws(() => normalizeComponent({ provides: [123], apply: () => {} }), TypeError)
 })
 
 test('validateConfig supports Standard Schema v1 sync/async and function schemas', async () => {
@@ -274,11 +280,44 @@ test('validateConfig supports Standard Schema v1 sync/async and function schemas
   assert.equal(await validateConfig(async (v: unknown) => `${String(v)}!`, 'yo'), 'yo!')
 })
 
+test('setRpc publishes its callback and metadata in one set per replacement', async () => {
+  const runtime = new MockRuntime()
+  const ctx = makeTestContext(runtime)
+  const service = ctx.service<{ version(): number }>('api')
+  for (const version of [1, 2]) {
+    runtime.calls.length = 0
+    await ctx.setRpc(
+      'api',
+      {
+        version() {
+          assert.equal(this.ctx, ctx)
+          assert.equal(this.signal, ctx.fiber.signal)
+          return version
+        },
+      },
+      { event: 'api/dispatch', metadata: { version } },
+    )
+    assert.equal(runtime.calls.length, 1)
+    const [call] = runtime.calls
+    assert.ok(call)
+    assert.equal(call.op, 'set')
+    assert.equal(call.ctxId, 1)
+    assert.deepEqual(call.params, {
+      name: 'api',
+      value: { version, $rpc: { event: 'api/dispatch', methods: ['version'] } },
+      rpc_callback_id: version,
+    })
+    assert.equal(await service.version(), version)
+  }
+})
+
 test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and blobs', async () => {
   const runtime = new MockRuntime()
   const ctx = makeTestContext(runtime)
 
-  await ctx.provideService('math', {
+  assert.equal('provide' in ctx, false)
+  assert.equal('provideService' in ctx, false)
+  await ctx.setRpc('math', {
     add(a: number, b: number) {
       return a + b
     },
@@ -287,6 +326,7 @@ test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and bl
     },
   })
   const math = ctx.service<{ add(a: number, b: number): number; fail(): void; missing(): void }>('math')
+  assert.ok(runtime.calls.some((c) => c.op === 'set' && c.params.name === 'math'))
   assert.equal((math as unknown as Record<string, unknown>).then, undefined)
   assert.equal((math as unknown as Record<string, unknown>).toJSON, undefined)
   assert.equal(await math.add(20, 22), 42)

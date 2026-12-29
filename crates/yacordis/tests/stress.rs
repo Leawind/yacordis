@@ -41,13 +41,16 @@ fn concurrent_install_dispose_cycles_across_isolation_groups() {
             for cycle in 0..CYCLES {
                 let provider = group
                     .component_dyn(
-                        Arc::new(move |ctx: &Context, _: &Value| -> ComponentResult {
-                            ctx.provide(
-                                "database",
-                                Arc::new(json!({ "thread": thread, "cycle": cycle })),
-                            )?;
-                            Ok(())
-                        }) as Arc<dyn Component>,
+                        Arc::new(provider(
+                            &["database"],
+                            move |ctx: &Context, _: &Value| -> ComponentResult {
+                                ctx.set(
+                                    "database",
+                                    Arc::new(json!({ "thread": thread, "cycle": cycle })),
+                                )?;
+                                Ok(())
+                            },
+                        )) as Arc<dyn Component>,
                         json!(null),
                     )
                     .expect("install provider");

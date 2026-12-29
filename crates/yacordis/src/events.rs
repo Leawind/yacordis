@@ -1377,6 +1377,35 @@ enum HookMode {
     Once,
 }
 
+pub(crate) struct Subscription {
+    bus: Arc<EventBus>,
+    name: Arc<str>,
+    id: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.bus.remove_hook(&self.name, self.id);
+    }
+}
+
+pub(crate) fn rpc_subscription(
+    ctx: &Context,
+    fiber: &Arc<Fiber>,
+    event: &str,
+    handler: HookFn,
+) -> Subscription {
+    let (bus, routed) = route(&ctx.core, event);
+    insert_hook(
+        bus,
+        &ListenerOwner::from_ctx(fiber.clone(), ctx),
+        routed,
+        ctx.core.next_hook_id(),
+        handler,
+        HookMode::Append,
+    )
+}
+
 fn register_hook(
     bus: &Arc<EventBus>,
     owner: &ListenerOwner,
@@ -1386,7 +1415,22 @@ fn register_hook(
     listener: HookFn,
     mode: HookMode,
 ) -> EffectHandle {
-    let name_arc: Arc<str> = Arc::from(name.as_str());
+    let subscription = insert_hook(bus, owner, &name, id, listener, mode);
+    let handle = EffectHandle::new(format!("{label}.on({name})"), &owner.fiber);
+    handle.push(Box::new(move || drop(subscription)));
+    attach_effect(owner.scope.as_ref(), &owner.fiber, handle.clone());
+    handle
+}
+
+fn insert_hook(
+    bus: &Arc<EventBus>,
+    owner: &ListenerOwner,
+    name: &str,
+    id: u64,
+    listener: HookFn,
+    mode: HookMode,
+) -> Subscription {
+    let name_arc: Arc<str> = Arc::from(name);
     let initial_state = match mode {
         HookMode::Once => HOOK_ONCE_ARMED,
         HookMode::Append | HookMode::Prepend => HOOK_LIVE,
@@ -1417,13 +1461,11 @@ fn register_hook(
         }
         map.insert(name_arc.clone(), Arc::from(next));
     });
-    let bus2 = bus.clone();
-    let handle = EffectHandle::new(format!("{label}.on({name_arc})"), &owner.fiber);
-    handle.push(Box::new(move || {
-        bus2.remove_hook(&name_arc, id);
-    }));
-    attach_effect(owner.scope.as_ref(), &owner.fiber, handle.clone());
-    handle
+    Subscription {
+        bus: bus.clone(),
+        name: name_arc,
+        id,
+    }
 }
 
 fn on_bus(

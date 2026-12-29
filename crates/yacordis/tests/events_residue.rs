@@ -12,8 +12,11 @@ fn event_sources_do_not_keep_their_runtime_alive() {
         let ctx = Context::new();
         let emitter = EventEmitter::new(&ctx);
         emitter.on("tick", |_, _| None).expect("register listener");
-        ctx.provide_raw("emitter", Arc::new(emitter))
-            .expect("provide standalone emitter");
+        ctx.provide(&["emitter"], move |c| {
+            c.set("emitter", Arc::new(emitter.clone()))?;
+            Ok(())
+        })
+        .expect("provide standalone emitter");
     }
 
     let baseline = yacordis::test_support::live_objects();
@@ -33,10 +36,12 @@ fn event_sources_do_not_keep_their_runtime_alive() {
         shared
             .on("shared", |_, _| None)
             .expect("register shared listener");
-        ctx.provide_raw("emitter", Arc::new(standalone))
-            .expect("provide standalone emitter");
-        ctx.provide_raw("bus", Arc::new(shared))
-            .expect("provide shared emitter");
+        ctx.provide(&["emitter", "bus"], move |c| {
+            c.set("emitter", Arc::new(standalone.clone()))?;
+            c.set("bus", Arc::new(shared.clone()))?;
+            Ok(())
+        })
+        .expect("provide both emitters");
     }
     assert_eq!(
         yacordis::test_support::live_objects(),

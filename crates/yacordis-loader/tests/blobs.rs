@@ -36,13 +36,12 @@ impl Component for Dependency {
         Some("blob-dependency")
     }
 
-    fn inject(&self) -> Inject {
-        Inject::none()
+    fn provides(&self) -> Vec<String> {
+        vec!["blob-dep".to_owned()]
     }
 
     fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
-        ctx.provide("blob-dep", Arc::new(json!({ "ready": true })))
-            .map_err(|error| ComponentError::new(error.to_string()))?;
+        ctx.set("blob-dep", Arc::new(json!({ "ready": true })))?;
         Ok(())
     }
 }

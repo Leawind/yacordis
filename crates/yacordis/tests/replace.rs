@@ -7,11 +7,14 @@ use yacordis::prelude::*;
 
 /// Distinct closures are distinct component identities, hence one closure
 /// per value.
-fn provider(value: &'static str) -> Arc<dyn Component> {
-    Arc::new(move |ctx: &Context, _: &Value| -> ComponentResult {
-        ctx.provide("svc", Arc::new(json!(value)))?;
-        Ok(())
-    })
+fn svc_provider(value: &'static str) -> Arc<dyn Component> {
+    Arc::new(provider(
+        &["svc"],
+        move |ctx: &Context, _: &Value| -> ComponentResult {
+            ctx.set("svc", Arc::new(json!(value)))?;
+            Ok(())
+        },
+    ))
 }
 
 fn read_svc(ctx: &Context) -> Option<Value> {
@@ -24,7 +27,7 @@ fn replace_preserves_fiber_identity_and_updates_dependents() {
     let ctx = Context::new();
     let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
 
-    let p1 = provider("v1");
+    let p1 = svc_provider("v1");
     let provider_handle = ctx
         .component_dyn(p1.clone(), json!(null))
         .expect("install p1");
@@ -43,7 +46,7 @@ fn replace_preserves_fiber_identity_and_updates_dependents() {
         .expect("install dependent");
     assert_eq!(*seen.lock().unwrap(), [json!("v1")]);
 
-    let p2 = provider("v2");
+    let p2 = svc_provider("v2");
     let handles = ctx.replace_component(p1, p2).expect("replace");
     assert_eq!(handles.len(), 1);
     assert_eq!(handles[0].id(), old_id, "fiber id must survive replace");
@@ -54,7 +57,7 @@ fn replace_preserves_fiber_identity_and_updates_dependents() {
     assert_eq!(read_svc(&ctx), Some(json!("v2")));
 
     let fresh = ctx
-        .component_dyn(provider("v1"), json!(null))
+        .component_dyn(svc_provider("v1"), json!(null))
         .expect("reinstall old identity");
     assert_ne!(fresh.id(), old_id);
 }
@@ -71,7 +74,7 @@ fn replace_recovers_a_failed_fiber() {
     assert_eq!(handle.state(), FiberState::Failed);
 
     let handles = ctx
-        .replace_component(broken, provider("fixed"))
+        .replace_component(broken, svc_provider("fixed"))
         .expect("replace");
     assert_eq!(handles.len(), 1);
     assert_eq!(handles[0].state(), FiberState::Active);
@@ -114,7 +117,7 @@ fn replace_keeps_config_and_runs_every_fiber_of_the_component() {
 fn replace_of_uninstalled_component_errors() {
     let ctx = Context::new();
     let err = ctx
-        .replace_component(provider("v1"), provider("v2"))
+        .replace_component(svc_provider("v1"), svc_provider("v2"))
         .expect_err("not installed");
     assert!(
         err.to_string().contains("not installed"),
@@ -147,8 +150,11 @@ fn replace_swaps_declared_inject() {
     assert_eq!(handle.state(), FiberState::Pending);
     assert!(activated.lock().unwrap().is_empty());
 
-    ctx.provide("missing", Arc::new(json!(true)))
-        .expect("provide");
+    ctx.provide(&["missing"], |c| {
+        c.set("missing", Arc::new(json!(true)))?;
+        Ok(())
+    })
+    .expect("provide");
     assert_eq!(handle.state(), FiberState::Active);
     assert_eq!(*activated.lock().unwrap(), ["v2 body"]);
 }
@@ -176,10 +182,13 @@ fn replace_keeps_old_dependencies_readable_during_old_cleanup() {
     let log: Arc<Mutex<Vec<Option<Value>>>> = Arc::default();
     let provider_a = ctx
         .component_dyn(
-            Arc::new(|ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("a", Arc::new(json!(1)))?;
-                Ok(())
-            }) as Arc<dyn Component>,
+            Arc::new(provider(
+                &["a"],
+                |ctx: &Context, _: &Value| -> ComponentResult {
+                    ctx.set("a", Arc::new(json!(1)))?;
+                    Ok(())
+                },
+            )) as Arc<dyn Component>,
             json!(null),
         )
         .expect("provider a");
@@ -240,7 +249,11 @@ fn replace_keeps_old_dependencies_readable_during_old_cleanup() {
         "old execution read its previously declared dependency"
     );
 
-    ctx.provide("b", Arc::new(json!(2))).expect("provide b");
+    ctx.provide(&["b"], |c| {
+        c.set("b", Arc::new(json!(2)))?;
+        Ok(())
+    })
+    .expect("provide b");
     assert_eq!(handle.state(), FiberState::Active);
 }
 
@@ -347,10 +360,13 @@ fn replace_aborts_when_a_callback_replaces_the_fiber() {
         .expect("install old");
     let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
     let slot: Arc<Mutex<Option<Arc<dyn Component>>>> = Arc::default();
-    let replacement: Arc<dyn Component> = Arc::new(|ctx: &Context, _: &Value| -> ComponentResult {
-        ctx.provide("svc", Arc::new(json!("nested")))?;
-        Ok(())
-    });
+    let replacement: Arc<dyn Component> = Arc::new(provider(
+        &["svc"],
+        |ctx: &Context, _: &Value| -> ComponentResult {
+            ctx.set("svc", Arc::new(json!("nested")))?;
+            Ok(())
+        },
+    ));
 
     struct ReplacingProbe {
         slot: Arc<Mutex<Option<Arc<dyn Component>>>>,
@@ -466,10 +482,13 @@ fn failed_replacement_after_reentrant_update_keeps_the_original_runtime_identity
         "the active fiber must remain registered under the original component"
     );
 
-    let replacement: Arc<dyn Component> = Arc::new(|ctx: &Context, _: &Value| -> ComponentResult {
-        ctx.provide("svc", Arc::new(json!("after-update")))?;
-        Ok(())
-    });
+    let replacement: Arc<dyn Component> = Arc::new(provider(
+        &["svc"],
+        |ctx: &Context, _: &Value| -> ComponentResult {
+            ctx.set("svc", Arc::new(json!("after-update")))?;
+            Ok(())
+        },
+    ));
     ctx.replace_component(old, replacement)
         .expect("replace must resolve the still-active original component identity");
     assert_eq!(handle.state(), FiberState::Active);
@@ -503,9 +522,14 @@ fn reentrant_install_can_retire_the_previous_last_group_member() {
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].fibers.len(), 1);
     assert_eq!(Some(summaries[0].fibers[0].id), second.id());
-    ctx.provide("db", Arc::new(1_u8)).unwrap();
+    ctx.provide(&["db"], |c| {
+        c.set("db", Arc::new(1_u8))?;
+        Ok(())
+    })
+    .unwrap();
     assert!(second.is_active());
-    ctx.replace_component(component, provider("new")).unwrap();
+    ctx.replace_component(component, svc_provider("new"))
+        .unwrap();
     assert_eq!(read_svc(&ctx), Some(json!("new")));
 }
 
@@ -537,7 +561,7 @@ fn replacement_membership_is_published_only_after_metadata_is_accepted() {
     }
 
     let ctx = Context::new();
-    let old = provider("before");
+    let old = svc_provider("before");
     let original = ctx.component_dyn(old.clone(), Value::Null).unwrap();
     let (started, ready) = mpsc::channel();
     let (release, resume) = mpsc::channel();
@@ -577,7 +601,7 @@ fn invalid_replacement_keeps_membership_and_inject_index() {
     }
 
     let ctx = Context::new();
-    let old = provider("before");
+    let old = svc_provider("before");
     let active = ctx.component_dyn(old.clone(), Value::Null).unwrap();
     assert!(
         ctx.replace_component(old.clone(), Arc::new(Invalid))
@@ -585,7 +609,7 @@ fn invalid_replacement_keeps_membership_and_inject_index() {
     );
     assert_eq!(read_svc(&ctx), Some(json!("before")));
     assert!(active.is_active());
-    ctx.replace_component(old, provider("after")).unwrap();
+    ctx.replace_component(old, svc_provider("after")).unwrap();
     assert_eq!(read_svc(&ctx), Some(json!("after")));
 }
 
@@ -616,7 +640,7 @@ fn typed_adapter_preserves_the_identity_used_by_replacement() {
 #[test]
 fn replacing_component_with_itself_does_not_duplicate_fiber() {
     let ctx = Context::new();
-    let comp: Arc<dyn Component> = provider("self");
+    let comp: Arc<dyn Component> = svc_provider("self");
     let handle = ctx
         .component_dyn(comp.clone(), json!(null))
         .expect("install component");

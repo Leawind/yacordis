@@ -32,11 +32,10 @@ fn multi_level_dependency_chain_unwinds_consumers_first() {
     let log: Log = Arc::default();
     let saw: Arc<Mutex<Vec<String>>> = Arc::default();
 
-    // Registration order [provide, effect] makes teardown run the effect
-    // disposer first and the withdrawal (which cascades downstream) last.
+    // The provider keeps its resource alive until dependents finish cleanup.
     let mk_provider_a = |log: Log, tag: &'static str| {
-        move |ctx: &Context, _: &Value| -> ComponentResult {
-            ctx.provide("a", Arc::new(json!({ "from": tag })))?;
+        provider(&["a"], move |ctx: &Context, _: &Value| -> ComponentResult {
+            ctx.set("a", Arc::new(json!({ "from": tag })))?;
             ctx.effect("a/eff", {
                 let log = log.clone();
                 move |_| {
@@ -48,7 +47,7 @@ fn multi_level_dependency_chain_unwinds_consumers_first() {
                 }
             })?;
             Ok(())
-        }
+        })
     };
 
     let consumer = {
@@ -67,14 +66,12 @@ fn multi_level_dependency_chain_unwinds_consumers_first() {
     }
     .expect("install C");
 
-    // Registration order [b/after-cascade, provide, b/eff] means the
-    // recorded observations cover both ends of the invariant: inside
-    // b/eff "a" is still readable; inside b/after-cascade C is fully halted.
+    // Observe the upstream value during cleanup and the downstream state after withdrawal.
     let middle = {
         let log = log.clone();
         let saw = saw.clone();
         let handle_c = consumer.clone();
-        ctx.inject(Inject::required(&["a"]), move |ctx: &Context| {
+        ctx.inject_provide(Inject::required(&["a"]), &["b"], move |ctx: &Context| {
             ctx.effect("b/after-cascade", {
                 let saw = saw.clone();
                 let handle_c = handle_c.clone();
@@ -93,7 +90,7 @@ fn multi_level_dependency_chain_unwinds_consumers_first() {
                     }) as Disposer))
                 }
             })?;
-            ctx.provide("b", Arc::new(json!({ "from": "b" })))?;
+            ctx.set("b", Arc::new(json!({ "from": "b" })))?;
             ctx.effect("b/eff", {
                 let saw = saw.clone();
                 let ctx = ctx.clone();

@@ -3,7 +3,7 @@
 
 import net from 'node:net'
 
-export const PROTOCOL_VERSION = 1 as const
+export const PROTOCOL_VERSION = 2 as const
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024
 
 export type WireHeader = Record<string, unknown>

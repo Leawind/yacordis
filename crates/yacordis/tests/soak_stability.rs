@@ -194,7 +194,7 @@ impl AsyncComponent for AsyncConsumer {
             let reply = ctx
                 .call_rpc("soak/rpc", "echo", json!({ "tag": tag }))
                 .await?;
-            ctx.provide("soak/out", Arc::new(reply))?;
+            ctx.set("soak/out", Arc::new(reply))?;
             Ok(())
         })
     }
@@ -203,13 +203,16 @@ impl AsyncComponent for AsyncConsumer {
 struct ParkedAsync;
 
 impl AsyncComponent for ParkedAsync {
+    fn provides(&self) -> Vec<String> {
+        vec!["soak/partial".into()]
+    }
     fn name(&self) -> Option<&str> {
         Some("soak-parked")
     }
 
     fn apply(&self, ctx: Context, _config: Value) -> BoxFuture<'static, ComponentResult> {
         Box::pin(async move {
-            ctx.provide("soak/partial", Arc::new(json!(true)))?;
+            ctx.set("soak/partial", Arc::new(json!(true)))?;
             std::future::pending::<()>().await;
             Ok(())
         })
@@ -218,25 +221,22 @@ impl AsyncComponent for ParkedAsync {
 
 async fn run_one_cycle(ctx: &Context, round: u64) {
     let provider = ctx
-        .component(
-            move |c: &Context, _: &Value| -> ComponentResult {
-                c.provide("soak/cfg", Arc::new(json!({ "round": round })))?;
-                c.provide_rpc(
-                    "soak/rpc",
-                    Arc::new(|_caller, method, args| {
-                        Box::pin(async move {
-                            if method == "echo" {
-                                Ok(args)
-                            } else {
-                                Err(ComponentError::new("unknown method"))
-                            }
-                        })
-                    }),
-                )?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["soak/cfg", "soak/rpc"], move |c| {
+            c.set("soak/cfg", Arc::new(json!({ "round": round })))?;
+            c.set_rpc(
+                "soak/rpc",
+                Arc::new(|_caller, method, args| {
+                    Box::pin(async move {
+                        if method == "echo" {
+                            Ok(args)
+                        } else {
+                            Err(ComponentError::new("unknown method"))
+                        }
+                    })
+                }),
+            )?;
+            Ok(())
+        })
         .expect("install provider");
 
     let consumer = ctx

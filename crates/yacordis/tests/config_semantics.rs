@@ -108,8 +108,11 @@ fn validation_runs_at_install_even_when_dependencies_are_missing() {
     assert_eq!(schema_calls.load(Ordering::SeqCst), 1);
     assert_eq!(body_calls.load(Ordering::SeqCst), 0);
 
-    ctx.provide("dep", Arc::new(json!(true)))
-        .expect("provide dep");
+    ctx.provide(&["dep"], |c| {
+        c.set("dep", Arc::new(json!(true)))?;
+        Ok(())
+    })
+    .expect("provide dep");
     assert_eq!(handle.state(), FiberState::Failed);
     assert_eq!(schema_calls.load(Ordering::SeqCst), 1);
     assert_eq!(body_calls.load(Ordering::SeqCst), 0);
@@ -148,8 +151,11 @@ fn pending_updates_validate_without_side_effects_and_cache_the_result() {
     assert_eq!(body_calls.load(Ordering::SeqCst), 0);
     assert!(statuses.lock().unwrap().is_empty());
 
-    ctx.provide("dep", Arc::new(json!(true)))
-        .expect("provide dep");
+    ctx.provide(&["dep"], |c| {
+        c.set("dep", Arc::new(json!(true)))?;
+        Ok(())
+    })
+    .expect("provide dep");
     assert_eq!(handle.state(), FiberState::Active);
     assert_eq!(schema_calls.load(Ordering::SeqCst), 3);
     assert_eq!(body_calls.load(Ordering::SeqCst), 1);

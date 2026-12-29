@@ -9,7 +9,7 @@
 //!
 //! Implementing [`Service`] mirrors upstream Cordis's `class Service` pattern
 //! idiomatically in Rust: `start` / `start_async`, `stop`, `check`, and
-//! automatic `ctx.provide_service` registration.
+//! automatic reservation and publication of `ServiceSpec::NAME`.
 
 use std::ops::Deref;
 use std::sync::Arc;
@@ -28,14 +28,11 @@ use crate::schema::Schema;
 pub(crate) type ServiceCheck = fn(&(dyn std::any::Any + Send + Sync), &Context) -> bool;
 
 fn publish_service<S: Service>(ctx: &Context, service: Arc<S>) -> ComponentResult {
-    let fiber = ctx.active_fiber("provide a service")?;
-    crate::reflect::provide_checked(
-        &ctx.core,
+    crate::reflect::set(
         ctx,
-        &fiber,
-        S::NAME.to_owned(),
+        S::NAME,
         service,
-        Some(|value, caller| {
+        crate::reflect::Write::Checked(|value, caller| {
             value
                 .downcast_ref::<S>()
                 .is_some_and(|svc| svc.check(caller))
@@ -209,7 +206,7 @@ impl<T> Deref for ServiceRef<T> {
 }
 
 /// Handler function for a dynamic async RPC service registered via
-/// [`Context::provide_rpc`].
+/// [`Context::set_rpc`].
 ///
 /// Receives the requesting component's [`Context`] (for caller-owned effect
 /// attribution), the method name, and JSON arguments.

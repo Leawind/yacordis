@@ -192,8 +192,8 @@ pub(crate) mod lifecycle_trace {
 pub(crate) struct ServiceImpl {
     pub uid: u64,
     pub name: String,
-    pub value: ArcSwap<Arc<dyn Any + Send + Sync>>,
-    pub check: Option<crate::service::ServiceCheck>,
+    pub value: ArcSwap<crate::reflect::Publication>,
+    pub check: OnceLock<crate::service::ServiceCheck>,
     /// Invalidates an in-flight readiness check when a value or its
     /// readiness changes during a user callback.
     pub check_revision: AtomicU64,
@@ -213,11 +213,7 @@ pub(crate) fn next_service_uid() -> u64 {
 
 impl ServiceImpl {
     pub fn get_value(&self) -> Arc<dyn Any + Send + Sync> {
-        Arc::clone(&**self.value.load())
-    }
-
-    pub fn set_value(&self, value: Arc<dyn Any + Send + Sync>) {
-        self.value.store(Arc::new(value));
+        self.value.load().data.clone()
     }
 
     pub(crate) fn add_dependent(&self, fiber_id: u64) {
@@ -299,9 +295,7 @@ pub(crate) struct FiberInner {
     /// Declared names and their reservation across executions.
     pub provides: Vec<String>,
     pub claims: crate::provision::Claims,
-    /// Live service registrations provided by this fiber, retained until the
-    /// provide disposer runs so the provider itself can still read them during
-    /// teardown.
+    /// The execution retains its publications throughout dependent and local cleanup.
     pub provisions: Vec<Arc<ServiceImpl>>,
     /// Effects owned by this fiber, disposed in reverse order.
     pub batches: Vec<EffectHandle>,
@@ -309,9 +303,6 @@ pub(crate) struct FiberInner {
     /// retired when the fiber disposes so the parent does not accumulate
     /// spent entries.
     pub disposal: Option<EffectHandle>,
-    /// Services provided during the current body run, notified on
-    /// activation.
-    pub provided: Vec<(String, crate::context::IsolateLabel)>,
     /// In-flight framework work units (`run_blocking`/`spawn_future`);
     /// cancelled and joined before effects are rolled back.
     pub works: Vec<Arc<crate::work::WorkUnit>>,
@@ -1228,7 +1219,6 @@ fn fresh_inner(
         provisions: Vec::new(),
         batches: Vec::new(),
         disposal: None,
-        provided: Vec::new(),
         works: Vec::new(),
         signal: matches!(state, FiberState::Active).then(CancellationToken::new),
         validating: false,
@@ -1657,31 +1647,6 @@ impl Fiber {
         }
     }
 
-    /// Record a service provision. Pending-body provisions are announced once
-    /// the fiber activates; active provisions notify immediately from
-    /// `provide` itself.
-    pub(crate) fn note_provided(&self, name: &str, label: IsolateLabel, impl_: Arc<ServiceImpl>) {
-        let mut inner = self.lock_inner();
-        inner
-            .provisions
-            .retain(|existing| !Arc::ptr_eq(existing, &impl_));
-        inner.provisions.push(impl_);
-        if inner.state == FiberState::Pending {
-            inner.provided.push((name.to_owned(), label));
-        }
-    }
-
-    /// Drop one provision record when its provide effect is disposed.
-    pub(crate) fn note_withdrawn(&self, impl_: &Arc<ServiceImpl>) {
-        let mut inner = self.lock_inner();
-        inner
-            .provisions
-            .retain(|existing| !Arc::ptr_eq(existing, impl_));
-        inner
-            .provided
-            .retain(|(name, label)| name != &impl_.name || *label != impl_.label);
-    }
-
     /// Resolve a service from this fiber's own views: its live provisions
     /// first (so a provider keeps reading itself after withdrawal), then the
     /// required bindings committed by its execution.
@@ -2067,9 +2032,7 @@ impl Fiber {
         drive_ops(ops);
         // Wait only for synchronous cross-thread lifecycle ops — never block
         // implicitly on unrelated in-flight async component loads.
-        if !executing_op_on_this_thread() && !core.must_yield() {
-            core.quiesce_sync_only();
-        }
+        core.quiesce_sync_only();
         crate::diagnose::report_cycles(core);
     }
 
@@ -2214,7 +2177,6 @@ impl Fiber {
                 inner.epoch = None;
                 return;
             }
-            inner.provided.clear();
             if let Some(previous) = inner.signal.replace(CancellationToken::new()) {
                 previous.cancel();
             }
@@ -2374,7 +2336,11 @@ impl Fiber {
             if let Ok(previous) = inner.deps.try_commit_active() {
                 inner.epoch = inner.deps.committed_epoch();
                 inner.state = FiberState::Active;
-                let provided = std::mem::take(&mut inner.provided);
+                let provided: Vec<_> = inner
+                    .provisions
+                    .iter()
+                    .map(|binding| (binding.name.clone(), binding.label))
+                    .collect();
                 drop(inner);
                 drop(previous);
                 self.settle_signal.notify_all();
@@ -2571,7 +2537,6 @@ impl Fiber {
                 let old = inner.effective_state();
                 inner.unloading = false;
                 deferred_provisions.append(&mut inner.provisions);
-                inner.provided.clear();
                 if let Some(old_exec) = inner.deps.clear_execution() {
                     deferred_views.push(old_exec);
                 }
@@ -3747,19 +3712,16 @@ mod tests {
 
         // 1. Provider + required consumer activation and teardown.
         let provider = ctx
-            .component(
-                |c: &Context, _: &Value| -> ComponentResult {
-                    c.provide("svc", Arc::new(json!(1)))
-                        .map_err(ComponentError::new)
-                },
-                json!(null),
-            )
+            .provide(&["svc"], |c| {
+                c.set("svc", Arc::new(json!(1)))?;
+                Ok(())
+            })
             .expect("provider");
         let consumer = ctx
             .inject(Inject::required(&["svc"]), |_c: &Context| Ok(()))
             .expect("consumer");
         assert_eq!(consumer.state(), FiberState::Active);
-        assert_eq!(counters(&ctx), (1, 0, 0, 0, false));
+        assert_eq!(counters(&ctx), (1, 0, 1, 0, false));
         provider.dispose();
         assert_eq!(consumer.state(), FiberState::Pending);
         assert_eq!(counters(&ctx), (0, 0, 0, 1, false));

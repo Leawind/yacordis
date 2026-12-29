@@ -17,13 +17,16 @@ struct Database {
 /// A service provider: reads config, provides a typed service.
 struct DatabaseComponent;
 impl Component for DatabaseComponent {
+    fn provides(&self) -> Vec<String> {
+        vec!["database".into()]
+    }
     fn name(&self) -> Option<&str> {
         Some("database")
     }
     fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
         let uri = config["uri"].as_str().unwrap_or("memory://").to_owned();
         let pool = config["pool"].as_u64().unwrap_or(4) as u32;
-        ctx.provide("database", Arc::new(Database { uri, pool }))?;
+        ctx.set("database", Arc::new(Database { uri, pool }))?;
         Ok(())
     }
 }

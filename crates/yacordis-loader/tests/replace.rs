@@ -23,8 +23,7 @@ fn replace_in_preserves_identity_and_config_and_transfers_unload_ownership() {
     let old = Loader::load_file(&artifact).expect("load old library");
     let replacement = Loader::load_file(&artifact).expect("load replacement library");
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://replace" })))
-        .expect("provide database");
+    common::provide_database(&ctx, "pg://replace");
 
     let handle = old
         .install(&ctx, json!({ "greeting": "before" }))
@@ -117,8 +116,7 @@ fn replace_in_refuses_closed_leases_before_changing_anything() {
         .expect("unload the unused replacement");
 
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://closed" })))
-        .expect("provide database");
+    common::provide_database(&ctx, "pg://closed");
     let handle = old
         .install(&ctx, json!({ "greeting": "keep" }))
         .expect("install component");

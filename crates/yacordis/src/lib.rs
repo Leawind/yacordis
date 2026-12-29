@@ -33,7 +33,7 @@
 //!     fn provides(&self) -> Vec<String> { vec!["database".into()] }
 //!     fn apply(&self, ctx: &yacordis::Context, config: &serde_json::Value) -> ComponentResult {
 //!         let uri = config["uri"].as_str().unwrap_or_default().to_owned();
-//!         ctx.provide("database", Arc::new(Database { uri }))?;
+//!         ctx.set("database", Arc::new(Database { uri }))?;
 //!         Ok(())
 //!     }
 //! }
@@ -107,12 +107,12 @@
 //!
 //! # fn demo() -> Result<(), yacordis::CordisError> {
 //! let ctx = Context::new();
-//! let component: Arc<dyn Component> = Arc::new(
+//! let component: Arc<dyn Component> = Arc::new(provider(&["cfg"],
 //!     |ctx: &Context, _: &Value| -> ComponentResult {
-//!         ctx.provide("cfg", Arc::new(json!({ "host": "localhost", "port": 80 })))?;
+//!         ctx.set("cfg", Arc::new(json!({ "host": "localhost", "port": 80 })))?;
 //!         Ok(())
 //!     },
-//! );
+//! ));
 //! let provider = ctx.component_dyn(component.clone(), json!(null))?;
 //!
 //! // A JSON service can be layered with config overrides; the nearest
@@ -157,7 +157,7 @@ mod work;
 pub use async_rt::{BoxFuture, MaybeAsync};
 pub use component::{
     AsyncAdapter, AsyncComponent, Component, ComponentIdentity, Inject, TypedAdapter,
-    TypedAsyncAdapter, TypedAsyncComponent, TypedComponent,
+    TypedAsyncAdapter, TypedAsyncComponent, TypedComponent, provider,
 };
 pub use context::{Context, FiberHandle};
 pub use effect::{AsyncDisposer, Disposer, EffectHandle, EffectOutcome};
@@ -256,7 +256,7 @@ pub mod prelude {
     pub use crate::async_rt::{BoxFuture, MaybeAsync};
     pub use crate::component::{
         AsyncAdapter, AsyncComponent, Component, ComponentIdentity, Inject, TypedAdapter,
-        TypedAsyncAdapter, TypedAsyncComponent, TypedComponent,
+        TypedAsyncAdapter, TypedAsyncComponent, TypedComponent, provider,
     };
     pub use crate::context::{Context, FiberHandle};
     pub use crate::effect::{AsyncDisposer, Disposer, EffectHandle, EffectOutcome};

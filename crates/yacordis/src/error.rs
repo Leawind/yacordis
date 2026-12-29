@@ -15,9 +15,7 @@ pub enum CordisError {
         /// The affected fiber's name, when known.
         fiber: Option<String>,
     },
-    /// A service with this name has already been provided by another fiber.
-    ServiceConflict { name: String, owner: String },
-    /// Setting a service value requires a prior `provide` on the same fiber.
+    /// No fiber has reserved the service in this isolation group.
     NotProvided { name: String },
     /// Setting a service value is only allowed from the fiber that provided it.
     ForeignService { name: String, owner: String },
@@ -38,11 +36,8 @@ impl fmt::Display for CordisError {
                 }
                 Ok(())
             }
-            CordisError::ServiceConflict { name, owner } => {
-                write!(f, "service `{name}` has been registered at <{owner}>")
-            }
             CordisError::NotProvided { name } => {
-                write!(f, "cannot set property `{name}` without provide")
+                write!(f, "cannot set service `{name}` without a declaration")
             }
             CordisError::ForeignService { name, owner } => {
                 write!(

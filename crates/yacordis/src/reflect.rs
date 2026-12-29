@@ -1,4 +1,4 @@
-//! Service registry: provide / set / get / notify (cordis `ReflectService`).
+//! Service registry: set / get / notify (cordis `ReflectService`).
 //!
 //! Services live in a copy-on-write store keyed by `(name, isolate label)`;
 //! reads are wait-free and allocation-free. Each entry records the owning
@@ -20,67 +20,111 @@ use crate::events;
 use crate::fiber::{Fiber, InterceptValue, ServiceImpl, drive_ops};
 use crate::service::InterceptableService;
 
-/// Provide a service from `ctx`'s fiber, within `ctx`'s isolation group.
-/// The withdrawal disposer routes into the fiber's current effect batch
-/// (i.e. the component body that called us).
-pub(crate) fn provide(
-    core: &Arc<Core>,
-    ctx: &Context,
-    fiber: &Arc<Fiber>,
-    name: String,
-    value: Arc<dyn Any + Send + Sync>,
-) -> Result<(), CordisError> {
-    provide_checked(core, ctx, fiber, name, value, None)
+pub(crate) struct Publication {
+    pub(crate) data: Arc<dyn Any + Send + Sync>,
+    // An RPC endpoint must outlive the effect that wrote the metadata and
+    // retire with that value, including when replaced by an ordinary write.
+    _endpoint: Option<Box<events::Subscription>>,
 }
 
-pub(crate) fn provide_checked(
-    core: &Arc<Core>,
+pub(crate) enum Write {
+    Plain,
+    Checked(crate::service::ServiceCheck),
+    Rpc(String, events::HookFn),
+}
+
+/// A value belongs to the execution of the fiber that reserved its name.
+/// The fiber lock serializes first writes with each other and with withdrawal.
+/// Once that lock is released the value destructor and consumers can re-enter.
+pub(crate) fn set(
     ctx: &Context,
-    fiber: &Arc<Fiber>,
-    name: String,
+    name: &str,
     value: Arc<dyn Any + Send + Sync>,
-    check: Option<crate::service::ServiceCheck>,
+    write: Write,
 ) -> Result<(), CordisError> {
-    let label = ctx.isolate_label(&name);
-    check_service_value(core, &name, label, &value)?;
-    let name_arc: Arc<str> = Arc::from(name.as_str());
-    let impl_ = Arc::new(ServiceImpl {
+    let core = &ctx.core;
+    let label = ctx.isolate_label(name);
+    let fiber = ctx.current_fiber().ok_or(CordisError::InactiveContext {
+        action: "set a service",
+        fiber: None,
+    })?;
+    check_service_value(core, name, label, &value)?;
+    let publish = || {
+        let (check, endpoint) = match write {
+            Write::Plain => (None, None),
+            Write::Checked(check) => (Some(check), None),
+            Write::Rpc(event, handler) => (
+                None,
+                Some(Box::new(events::rpc_subscription(
+                    ctx, &fiber, &event, handler,
+                ))),
+            ),
+        };
+        (
+            Arc::new(Publication {
+                data: value,
+                _endpoint: endpoint,
+            }),
+            check,
+        )
+    };
+    let mut inner = fiber.lock_inner();
+    if !inner.is_live() || !inner.claims.granted() {
+        return Err(CordisError::InactiveContext {
+            action: "set a service",
+            fiber: Some(fiber.name.clone()),
+        });
+    }
+    let ready = inner.is_ready();
+    if let Some(binding) = core.store_impl(name, label) {
+        if binding.owner_id != fiber.id {
+            drop(inner);
+            return Err(CordisError::ForeignService {
+                name: name.into(),
+                owner: binding.owner_name.clone(),
+            });
+        }
+        let (publication, check) = publish();
+        if let Some(check) = check {
+            let _ = binding.check.set(check);
+        }
+        let ty = publication.data.as_ref().type_id();
+        let previous = binding.value.swap(publication);
+        let recheck = binding.check.get().is_some() || previous.data.as_ref().type_id() != ty;
+        drop(inner);
+        drop(previous);
+        if ready && recheck {
+            ctx.notify_service(name);
+        }
+        return Ok(());
+    }
+
+    let key = core
+        .claims
+        .lock()
+        .unwrap()
+        .owned_key(name, label, fiber.id)?;
+    let (publication, check) = publish();
+    let binding = Arc::new(ServiceImpl {
         uid: crate::fiber::next_service_uid(),
-        name: name.clone(),
-        value: ArcSwap::from_pointee(value),
-        check,
+        name: name.to_owned(),
+        value: ArcSwap::from(publication),
+        check: check.map(Into::into).unwrap_or_default(),
         check_revision: Default::default(),
-        owner: Arc::downgrade(fiber),
+        owner: Arc::downgrade(&fiber),
         owner_id: fiber.id,
         owner_name: fiber.name.clone(),
         label,
         dependents: Mutex::new(std::collections::HashSet::new()),
         dependents_signal: AsyncSignal::new(),
     });
-    let key = ServiceKey::new(name_arc, label);
-
-    crate::provision::publish(core, key, impl_.clone())?;
-
-    fiber.note_provided(&name, label, impl_.clone());
-
-    let handle = EffectHandle::new(format!("ctx.provide({name})"), fiber);
-    let disposer: crate::effect::Disposer = {
-        let core = Arc::downgrade(core);
-        let fiber = Arc::downgrade(fiber);
-        let impl_ = impl_.clone();
-        Box::new(move || {
-            if let Some(core) = core.upgrade() {
-                withdraw(&core, &fiber, &impl_);
-            }
-        })
-    };
-    handle.push(disposer);
-    attach_effect_ctx(ctx, fiber, handle);
-
-    // Providing while already active (e.g. from an event listener) takes
-    // effect immediately; during a body run, activation notifies instead.
-    if fiber.is_ready() {
-        notify(core, &[(name, label)]);
+    inner.provisions.push(binding.clone());
+    core.store.update(|store| {
+        store.insert(key, binding);
+    });
+    drop(inner);
+    if ready {
+        ctx.notify_service(name);
     }
     Ok(())
 }
@@ -110,79 +154,6 @@ pub(crate) fn withdraw_provisions(
         }
     });
     touched
-}
-
-fn withdraw(core: &Arc<Core>, fiber: &Weak<Fiber>, impl_: &Arc<ServiceImpl>) {
-    // A withdrawn provider whose fiber is already gone has nothing left
-    // to withdraw: its store entry and notification both die with it.
-    let Some(owner) = fiber.upgrade() else {
-        return;
-    };
-    let key = ServiceKey::new(impl_.name.as_str(), impl_.label);
-    // A normal unload already withdrew the entire batch. Avoid cloning
-    // the store once more per disposer in that common case.
-    let removed = core
-        .store
-        .get(&key)
-        .is_some_and(|current| Arc::ptr_eq(&current, impl_))
-        && core.store.update(|store| {
-            if store
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, impl_))
-            {
-                store.remove(&key);
-                true
-            } else {
-                false
-            }
-        });
-    if removed {
-        notify(core, &[(impl_.name.clone(), impl_.label)]);
-    }
-    impl_.wait_for_dependents(&crate::fiber::active_fiber_lifecycles());
-    owner.note_withdrawn(impl_);
-    crate::provision::withdrawn(core, &key);
-}
-
-/// Replace the value of a service owned by the current fiber.
-pub(crate) fn set(
-    core: &Arc<Core>,
-    ctx: &Context,
-    name: &str,
-    value: Arc<dyn Any + Send + Sync>,
-) -> Result<(), CordisError> {
-    let label = ctx.isolate_label(name);
-    let Some(impl_) = core.store_impl(name, label) else {
-        let key = ServiceKey::new(name, label);
-        let reserved = core.claims.lock().unwrap().owns(&key, ctx.fiber_id);
-        if !reserved {
-            return Err(CordisError::NotProvided {
-                name: name.to_owned(),
-            });
-        }
-        let fiber = ctx.active_fiber("publish a declared service")?;
-        return provide(core, ctx, &fiber, name.to_owned(), value);
-    };
-    let owner = impl_
-        .owner
-        .upgrade()
-        .ok_or_else(|| CordisError::NotProvided {
-            name: name.to_owned(),
-        })?;
-    if ctx.fiber_id != owner.id || !ctx.fiber_alive() {
-        return Err(CordisError::ForeignService {
-            name: name.to_owned(),
-            owner: impl_.owner_name.clone(),
-        });
-    }
-    check_service_value(core, name, label, &value)?;
-    let recheck =
-        impl_.check.is_some() || impl_.get_value().as_ref().type_id() != value.as_ref().type_id();
-    impl_.set_value(value);
-    if recheck && owner.is_ready() {
-        ctx.notify_service(name);
-    }
-    Ok(())
 }
 
 fn resolve_declared(ctx: &Context, name: &str, label: IsolateLabel) -> Option<Arc<ServiceImpl>> {
@@ -337,7 +308,7 @@ pub(crate) fn resolve_service_intercept<S: InterceptableService>(
     Some(S::merge_intercept(&refs))
 }
 
-/// Register a value schema for a JSON service. Every provide/set in this
+/// Register a value schema for a JSON service. Every write in this
 /// fiber's isolation group must satisfy the active schema. The
 /// registration is an effect that removes only its own entry on dispose.
 pub(crate) fn provide_schema(

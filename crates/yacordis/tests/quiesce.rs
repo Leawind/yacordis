@@ -36,13 +36,10 @@ fn component_bodies_run_inside_a_lifecycle_op() {
 fn quiesce_settles_concurrent_lifecycle_churn() {
     let ctx = Arc::new(Context::new());
     let provider = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("q", Arc::new(json!(1)))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["q"], |ctx| {
+            ctx.set("q", Arc::new(json!(1)))?;
+            Ok(())
+        })
         .expect("install provider");
 
     // Concurrent churn: consumers install and dispose against the provider.

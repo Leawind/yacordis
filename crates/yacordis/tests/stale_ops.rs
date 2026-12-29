@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use yacordis::prelude::*;
 
 #[test]
@@ -17,18 +17,16 @@ fn queued_reload_whose_premise_vanished_is_dropped() {
 
     // The wave listener queues a Reload (install p2) then an Unload
     // (dispose p2) on the busy consumer.
-    ctx.on("wave", {
+    ctx.once("wave", {
         let ctx = ctx.clone();
         move |_, _| {
             let p2 = ctx
-                .component(
-                    |ctx: &Context, _: &Value| -> ComponentResult {
-                        ctx.provide("a", Arc::new(json!({ "gen": 2 })))?;
-                        Ok(())
-                    },
-                    json!(null),
-                )
+                .provide(&["b"], |ctx| {
+                    ctx.set("b", Arc::new(json!({ "gen": 2 })))?;
+                    Ok(())
+                })
                 .expect("install p2");
+            assert!(p2.is_active());
             p2.dispose();
             None
         }
@@ -56,17 +54,19 @@ fn queued_reload_whose_premise_vanished_is_dropped() {
     .expect("install consumer");
 
     let provider = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("a", Arc::new(json!({ "gen": 1 })))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["a"], |ctx| {
+            ctx.set("a", Arc::new(json!({ "gen": 1 })))?;
+            Ok(())
+        })
         .expect("install provider");
     assert!(consumer.is_active());
     assert_eq!(body_runs.load(Ordering::SeqCst), 1);
 
+    // Switch to an unclaimed name so that a transient provider can load and
+    // withdraw during the consumer's cleanup.
+    consumer
+        .set_inject(Inject::required(&["b"]))
+        .expect("switch dependency");
     assert!(provider.dispose());
     assert_eq!(consumer.state(), FiberState::Pending);
     assert_eq!(
@@ -81,8 +81,8 @@ fn queued_reload_whose_premise_vanished_is_dropped() {
     );
 
     let handle = ctx
-        .effect("root-provider", |ctx: &Context| {
-            ctx.provide("a", Arc::new(json!({ "gen": 3 })))?;
+        .provide(&["b"], |ctx: &Context| {
+            ctx.set("b", Arc::new(json!({ "gen": 3 })))?;
             Ok(())
         })
         .expect("root provide");
@@ -129,15 +129,12 @@ fn fibers_never_settle_active_without_required_deps() {
             for round in 0..CHURN_ROUNDS {
                 let providers = providers.clone();
                 let provider = ctx
-                    .component(
-                        move |ctx: &Context, _: &Value| -> ComponentResult {
-                            let id = ctx.fiber().id().unwrap_or(u64::MAX);
-                            providers.lock().unwrap().insert(id, ctx.fiber());
-                            ctx.provide("database", Arc::new(json!({ "provider": id })))?;
-                            Ok(())
-                        },
-                        json!(null),
-                    )
+                    .provide(&["database"], move |ctx| {
+                        let id = ctx.fiber().id().unwrap_or(u64::MAX);
+                        providers.lock().unwrap().insert(id, ctx.fiber());
+                        ctx.set("database", Arc::new(json!({ "provider": id })))?;
+                        Ok(())
+                    })
                     .expect("install provider");
                 assert!(
                     provider.wait_for(FiberState::Active, Duration::from_secs(10)),

@@ -66,12 +66,12 @@ export function apply(ctx) {
 export const name = 'residue-provider'
 export const provides = ['calc']
 export function apply(ctx) {
-  ctx.provideService('calc', {
+  ctx.setRpc('calc', {
     async add(a, b) {
       return a + b
     },
     async track(label) {
-      this.caller.provide(`tracked/${label}`, { owner: label })
+      this.caller.set(`tracked/${label}`, { owner: label })
       return { attached: true }
     },
   })
@@ -83,11 +83,12 @@ export function apply(ctx) {
         r#"
 export const name = 'residue-consumer'
 export const inject = ['calc']
+export const provides = ['consumer/result', 'tracked/alice']
 export async function apply(ctx) {
   const calc = ctx.service('calc')
   const sum = await calc.add(19, 23)
   const tracked = await calc.track('alice')
-  ctx.provide('consumer/result', { sum, tracked })
+  ctx.set('consumer/result', { sum, tracked })
 }
 "#,
     );

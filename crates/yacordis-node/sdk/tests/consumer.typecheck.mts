@@ -7,6 +7,7 @@ import { defineComponent, type StandardSchemaV1 } from '@yacordis/sdk'
 declare module '@yacordis/sdk' {
   interface Services {
     database: { url: string; pool: number }
+    cache: { url: string; pool: number }
     calc: {
       version: number
       add(a: number, b: number): number
@@ -36,6 +37,7 @@ const mySchema: StandardSchemaV1<MyConfig> = {
 export const plugin = defineComponent({
   name: 'consumer-check',
   inject: ['database', 'calc'],
+  provides: ['cache'],
   Config: mySchema,
   async apply(ctx, config) {
     // 1. Automatic config inference without annotations.
@@ -45,7 +47,7 @@ export const plugin = defineComponent({
     const db = await ctx.get('database')
     const url: string | undefined = db?.url
     ctx.intercept('database', { pool: 8 })
-    ctx.provide('database', { url: 'sqlite://mem', pool: 4 })
+    await ctx.set('cache', { url: 'sqlite://mem', pool: 4 })
 
     const calc = ctx.service('calc')
     const sum: Promise<number> = calc.add(1, 2)

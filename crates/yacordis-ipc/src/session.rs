@@ -1734,14 +1734,7 @@ impl IpcSession {
         let ctx = self.resolve_ctx(call.ctx_id, ctx_override)?;
 
         match op {
-            "provide" => {
-                let name = required_str(&call.params, "name")?;
-                let value = call.params.get("value").cloned().unwrap_or(Value::Null);
-                ctx.provide(&name, Arc::new(value))
-                    .map_err(|err| err.to_string())?;
-                Ok((Value::Null, Vec::new()))
-            }
-            "set" => {
+            "set" if call.params.get("rpc_callback_id").is_none() => {
                 let name = required_str(&call.params, "name")?;
                 let value = call.params.get("value").cloned().unwrap_or(Value::Null);
                 ctx.set(&name, Arc::new(value))
@@ -1780,15 +1773,16 @@ impl IpcSession {
                 )?;
                 Ok((Value::Null, Vec::new()))
             }
-            "on" | "once" => {
+            "on" | "once" | "set" => {
                 let name = required_str(&call.params, "name")?;
-                let callback_id = call.params["callback_id"]
+                let callback_key = if op == "set" {
+                    "rpc_callback_id"
+                } else {
+                    "callback_id"
+                };
+                let callback_id = call.params[callback_key]
                     .as_u64()
-                    .ok_or_else(|| format!("{op} requires numeric `callback_id`"))?;
-                let handle_id = call.params["handle_id"]
-                    .as_u64()
-                    .ok_or_else(|| format!("{op} requires numeric `handle_id`"))?;
-                let prepend = call.params["prepend"].as_bool().unwrap_or(false);
+                    .ok_or_else(|| format!("{op} requires numeric `{callback_key}`"))?;
                 let cb = Arc::new(GuestCallback::new(Arc::clone(self), callback_id));
                 let cb_sync = Arc::clone(&cb);
                 let cb_async = cb;
@@ -1862,6 +1856,15 @@ impl IpcSession {
                         }
                     }
                 };
+                if op == "set" {
+                    ctx.set_rpc_event(&name, call.params["value"].clone(), sync_fn, async_fn)
+                        .map_err(|err| err.to_string())?;
+                    return Ok((Value::Null, Vec::new()));
+                }
+                let handle_id = call.params["handle_id"]
+                    .as_u64()
+                    .ok_or_else(|| format!("{op} requires numeric `handle_id`"))?;
+                let prepend = call.params["prepend"].as_bool().unwrap_or(false);
                 let handle = if op == "once" {
                     ctx.once_dual(name, sync_fn, async_fn)
                         .map_err(|err| err.to_string())?

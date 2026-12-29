@@ -55,10 +55,16 @@ impl InterceptableService for Db {
 #[test]
 fn typed_service_and_intercept_layers_merge_and_rollback() {
     let root = Context::new();
-    root.provide_service::<Db>(Arc::new(DbService {
-        dsn: "postgres://local".into(),
-    }))
+    let (owner_tx, owner_rx) = mpsc::channel();
+    root.provide(&[Db::NAME], move |c| {
+        c.set_service::<Db>(Arc::new(DbService {
+            dsn: "postgres://local".into(),
+        }))?;
+        owner_tx.send(c.clone()).unwrap();
+        Ok(())
+    })
     .expect("provide db");
+    let owner = owner_rx.try_recv().unwrap();
     assert!(root.has_service::<Db>());
     assert_eq!(root.service::<Db>().unwrap().dsn, "postgres://local");
     assert_eq!(root.resolve_intercept::<Db>(), None);
@@ -110,10 +116,11 @@ fn typed_service_and_intercept_layers_merge_and_rollback() {
 
     parent.dispose();
     assert_eq!(root.resolve_intercept::<Db>(), None);
-    root.set_service::<Db>(Arc::new(DbService {
-        dsn: "postgres://updated".into(),
-    }))
-    .expect("set db");
+    owner
+        .set_service::<Db>(Arc::new(DbService {
+            dsn: "postgres://updated".into(),
+        }))
+        .expect("set db");
     assert_eq!(root.service::<Db>().unwrap().dsn, "postgres://updated");
 }
 
@@ -403,14 +410,20 @@ fn typed_intercept_respects_same_fiber_stack_rollback_and_isolate() {
     let iso_a = root.isolate("db");
     let iso_b = root.isolate("db");
     iso_a
-        .provide_service::<Db>(Arc::new(DbService {
-            dsn: "postgres://a".into(),
-        }))
+        .provide(&[Db::NAME], |c| {
+            c.set_service::<Db>(Arc::new(DbService {
+                dsn: "postgres://a".into(),
+            }))?;
+            Ok(())
+        })
         .expect("provide a");
     iso_b
-        .provide_service::<Db>(Arc::new(DbService {
-            dsn: "postgres://b".into(),
-        }))
+        .provide(&[Db::NAME], |c| {
+            c.set_service::<Db>(Arc::new(DbService {
+                dsn: "postgres://b".into(),
+            }))?;
+            Ok(())
+        })
         .expect("provide b");
     assert_eq!(iso_a.service::<Db>().unwrap().dsn, "postgres://a");
     assert_eq!(iso_b.service::<Db>().unwrap().dsn, "postgres://b");

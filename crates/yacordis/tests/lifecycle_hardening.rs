@@ -30,7 +30,10 @@ fn assert_inactive(ctx: &Context) {
     );
     assert!(
         matches!(
-            ctx.provide("rejected-service", Arc::new(1u32)),
+            ctx.provide(&["rejected-service"], |c| {
+                c.set("rejected-service", Arc::new(1u32))?;
+                Ok(())
+            }),
             Err(CordisError::InactiveContext { .. })
         ),
         "service provision must be rejected"
@@ -52,13 +55,10 @@ fn pending_and_failed_fibers_reject_registration() {
     let ctx = Context::new();
 
     let provider = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("dep", Arc::new(1u32))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["dep"], |ctx| {
+            ctx.set("dep", Arc::new(1u32))?;
+            Ok(())
+        })
         .expect("install provider");
     let slot: Arc<Mutex<Option<Context>>> = Arc::default();
     let consumer = {
@@ -80,7 +80,11 @@ fn pending_and_failed_fibers_reject_registration() {
     assert_inactive(&pending_ctx);
     assert!(!ctx.has("rejected-service"));
 
-    ctx.provide("dep", Arc::new(2u32)).expect("restore dep");
+    ctx.provide(&["dep"], |c| {
+        c.set("dep", Arc::new(2u32))?;
+        Ok(())
+    })
+    .expect("restore dep");
     assert!(consumer.wait_for(FiberState::Active, TIMEOUT));
 
     let failed_slot: Arc<Mutex<Option<Context>>> = Arc::default();

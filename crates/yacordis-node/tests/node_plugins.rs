@@ -36,8 +36,9 @@ fn all_four_export_shapes_and_standard_schema_config() {
         "module_shape.mjs",
         r#"
 export const name = 'shape-module'
+export const provides = ['shape/module']
 export function apply(ctx, config) {
-  ctx.provide('shape/module', { greeting: config.greeting })
+  ctx.set('shape/module', { greeting: config.greeting })
 }
 "#,
     );
@@ -50,6 +51,7 @@ import { defineComponent } from '@yacordis/sdk'
 
 export default defineComponent({
   name: 'shape-object',
+  provides: ['shape/object'],
   Config: {
     '~standard': {
       version: 1,
@@ -62,7 +64,7 @@ export default defineComponent({
     },
   },
   apply(ctx, config) {
-    ctx.provide('shape/object', { count: config.count })
+    ctx.set('shape/object', { count: config.count })
   },
 })
 "#,
@@ -73,9 +75,10 @@ export default defineComponent({
         "fn_shape.mjs",
         r#"
 export default function shapeFn(ctx, config) {
-  ctx.provide('shape/fn', { ok: true, tag: config.tag })
+  ctx.set('shape/fn', { ok: true, tag: config.tag })
 }
 Object.defineProperty(shapeFn, 'name', { value: 'shape-fn' })
+shapeFn.provides = ['shape/fn']
 "#,
     );
 
@@ -85,8 +88,9 @@ Object.defineProperty(shapeFn, 'name', { value: 'shape-fn' })
         r#"
 export default class ShapeClass {
   static name = 'shape-class'
+  static provides = ['shape/class']
   constructor(ctx, config) {
-    ctx.provide('shape/class', { label: config.label })
+    ctx.set('shape/class', { label: config.label })
   }
 }
 "#,
@@ -126,7 +130,9 @@ export default class ShapeClass {
     );
 
     // Standard Schema rejection leaves fiber Failed with zero side effects.
-    let f_bad = h_object.install(&ctx, json!({ "count": -1 })).unwrap();
+    let f_bad = h_object
+        .install(&ctx.isolate("shape/object"), json!({ "count": -1 }))
+        .unwrap();
     assert_eq!(f_bad.state(), FiberState::Failed);
     assert!(
         f_bad.error().unwrap_or_default().contains("must be >= 0"),
@@ -161,7 +167,7 @@ export default defineComponent({
   name: 'ts-plugin',
   provides: ['ts/answer'],
   apply(ctx: Context, config: Config) {
-    ctx.provide('ts/answer', { value: config.answer })
+    ctx.set('ts/answer', { value: config.answer })
   },
 })
 "#,
@@ -189,7 +195,7 @@ export const name = 'consumer'
 export const inject = ['database']
 export const provides = ['app']
 export function apply(ctx) {
-  ctx.provide('app', { ready: true })
+  ctx.set('app', { ready: true })
 }
 "#,
     );
@@ -219,13 +225,10 @@ export function apply() {}
     assert!(!ctx.has("app"));
 
     let db = ctx
-        .component(
-            |c: &Context, _: &Value| {
-                c.provide("database", Arc::new(json!({ "url": "mem://" })))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["database"], |c| {
+            c.set("database", Arc::new(json!({ "url": "mem://" })))?;
+            Ok(())
+        })
         .unwrap();
     ctx.quiesce();
     assert_eq!(f_consumer.state(), FiberState::Active);
@@ -261,8 +264,9 @@ fn optimistic_rollback_on_throw_and_host_schema_rejection() {
         "throw.mjs",
         r#"
 export const name = 'throwing'
+export const provides = ['partial/svc']
 export function apply(ctx) {
-  ctx.provide('partial/svc', { leaked: true })
+  ctx.set('partial/svc', { leaked: true })
   ctx.on('ping', () => 'pong')
   throw new Error('boom during apply')
 }
@@ -272,10 +276,11 @@ export function apply(ctx) {
         "schema_fail.mjs",
         r#"
 export const name = 'schema-fail'
+export const provides = ['first/ok', 'gated/svc']
 export function apply(ctx) {
-  ctx.provide('first/ok', { ok: true })
-  // Deliberately unawaited optimistic provide rejected by host provide_schema.
-  ctx.provide('gated/svc', { count: 'not-a-number' })
+  ctx.set('first/ok', { ok: true })
+  // Deliberately unawaited optimistic write rejected by host provide_schema.
+  ctx.set('gated/svc', { count: 'not-a-number' })
 }
 "#,
     );
@@ -304,7 +309,7 @@ export function apply(ctx) {
     assert_eq!(f_schema.state(), FiberState::Failed);
     assert!(
         !ctx.has("first/ok"),
-        "earlier optimistic provide must roll back when a later one fails"
+        "earlier optimistic write must roll back when a later one fails"
     );
     assert!(!ctx.has("gated/svc"));
 
@@ -442,25 +447,35 @@ fn isolate_intercept_inject_and_child_components() {
         "scoping.mjs",
         r#"
 export const name = 'scoping'
+export const provides = ['cfg']
 export function apply(ctx) {
-  ctx.provide('cfg', { host: 'localhost', port: 80 })
+  ctx.set('cfg', { host: 'localhost', port: 80 })
   ctx.intercept('cfg', { port: 8080 })
 
   const iso = ctx.isolate('secret')
-  iso.provide('secret', { token: 'isolated-only' })
+  iso.use({
+    provides: ['secret'],
+    apply(inner) { inner.set('secret', { token: 'isolated-only' }) },
+  })
+  iso.on('isolated/read', async () => await iso.get('secret'))
 
-  ctx.inject(['late-dep'], async (inner) => {
-    const dep = await inner.get('late-dep')
-    inner.provide('late-result', { from: dep.name })
+  ctx.use({
+    inject: ['late-dep'],
+    provides: ['late-result'],
+    async apply(inner) {
+      const dep = await inner.get('late-dep')
+      inner.set('late-result', { from: dep.name })
+    },
   })
 
   ctx.use({
     name: 'child',
     inject: ['cfg'],
+    provides: ['child-seen'],
     async apply(childCtx) {
       const cfg = await childCtx.get('cfg')
       const secretHere = await childCtx.get('secret')
-      childCtx.provide('child-seen', { port: cfg.port, hasSecret: secretHere !== undefined })
+      childCtx.set('child-seen', { port: cfg.port, hasSecret: secretHere !== undefined })
     },
   })
 
@@ -479,16 +494,17 @@ export function apply(ctx) {
         json!({ "port": 8080, "hasSecret": false })
     );
     assert!(!ctx.has("secret"));
+    assert_eq!(
+        ctx.bail("isolated/read", &Value::Null),
+        Some(json!({"token": "isolated-only"}))
+    );
     assert!(!ctx.has("late-result"));
 
     let late = ctx
-        .component(
-            |c: &Context, _: &Value| {
-                c.provide("late-dep", Arc::new(json!({ "name": "late" })))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["late-dep"], |c| {
+            c.set("late-dep", Arc::new(json!({ "name": "late" })))?;
+            Ok(())
+        })
         .unwrap();
     ctx.quiesce();
     assert_eq!(
@@ -650,8 +666,9 @@ fn replace_in_swaps_node_components_in_place() {
         "v1.mjs",
         r#"
 export const name = 'svc-v1'
+export const provides = ['greeting']
 export function apply(ctx, config) {
-  ctx.provide('greeting', { version: 1, who: config.who })
+  ctx.set('greeting', { version: 1, who: config.who })
 }
 "#,
     );
@@ -659,8 +676,9 @@ export function apply(ctx, config) {
         "v2.mjs",
         r#"
 export const name = 'svc-v2'
+export const provides = ['greeting']
 export function apply(ctx, config) {
-  ctx.provide('greeting', { version: 2, who: config.who })
+  ctx.set('greeting', { version: 2, who: config.who })
 }
 "#,
     );
@@ -705,7 +723,7 @@ export default defineComponent({
   name: 'wold.example.echo',
   provides: ['wold.tools/echo_image'],
   apply(ctx) {
-    ctx.provide('wold.tools/echo_image', {
+    ctx.set('wold.tools/echo_image', {
       name: 'echo_image',
       description: 'Echoes text and returns a small binary blob',
       input_schema: {
@@ -810,9 +828,10 @@ fn middleware_waterfall_and_fiber_update_in_place() {
         "mw.mjs",
         r#"
 export const name = 'mw-demo'
+export const provides = ['mw/stats']
 export function apply(ctx, config) {
   let runs = 0
-  ctx.provide('mw/stats', { runs, value: config.value, restarts: 0 })
+  ctx.set('mw/stats', { runs, value: config.value, restarts: 0 })
 
   // Global middleware + prepend ordering.
   ctx.middleware('transform', async (val, next) => {
@@ -929,14 +948,16 @@ fn dynamic_set_inject_on_self_and_child_fiber() {
         "dyn_inject.mjs",
         r#"
 export const name = 'dyn-inject'
+export const provides = ['dyn/root-active']
 export function apply(ctx) {
-  ctx.provide('dyn/root-active', { ok: true })
+  ctx.set('dyn/root-active', { ok: true })
 
   const child = ctx.use({
     name: 'dyn-child',
+    provides: ['dyn/child-seen'],
     async apply(childCtx) {
       const hasDep = await childCtx.has('extra-dep')
-      childCtx.provide('dyn/child-seen', { hasDep })
+      childCtx.set('dyn/child-seen', { hasDep })
     },
   })
 
@@ -968,13 +989,10 @@ export function apply(ctx) {
     assert!(!ctx.has("dyn/child-seen"));
 
     let extra = ctx
-        .component(
-            |c: &Context, _: &Value| {
-                c.provide("extra-dep", Arc::new(json!(true)))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["extra-dep"], |c| {
+            c.set("extra-dep", Arc::new(json!(true)))?;
+            Ok(())
+        })
         .unwrap();
     ctx.quiesce();
     assert_eq!(
@@ -988,13 +1006,10 @@ export function apply(ctx) {
     assert!(!ctx.has("dyn/root-active"));
 
     let self_dep = ctx
-        .component(
-            |c: &Context, _: &Value| {
-                c.provide("self-dep", Arc::new(json!(true)))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["self-dep"], |c| {
+            c.set("self-dep", Arc::new(json!(true)))?;
+            Ok(())
+        })
         .unwrap();
     ctx.quiesce();
     assert_eq!(fiber.state(), FiberState::Active);
@@ -1034,22 +1049,31 @@ export function apply(ctx) {
     let fiber = host.install(&ctx, json!({})).unwrap();
     assert_eq!(fiber.state(), FiberState::Active);
 
-    // Invalid provide rejected by Node-registered schema.
+    let (send, recv) = std::sync::mpsc::channel();
+    let owner = ctx
+        .provide(&["settings"], move |c| {
+            send.send(c.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let provider = recv.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(
-        ctx.provide("settings", Arc::new(json!({ "port": 0 })))
+        provider
+            .set("settings", Arc::new(json!({ "port": 0 })))
             .is_err()
     );
-    // Valid provide accepted.
-    ctx.provide(
-        "settings",
-        Arc::new(json!({ "port": 8080, "host": "localhost" })),
-    )
-    .expect("valid settings");
+    provider
+        .set(
+            "settings",
+            Arc::new(json!({ "port": 8080, "host": "localhost" })),
+        )
+        .expect("valid settings");
 
-    // Disposing the gate reverts the schema effect so arbitrary values pass again.
     fiber.dispose();
-    ctx.set("settings", Arc::new(json!({ "port": "anything" })))
+    provider
+        .set("settings", Arc::new(json!({ "port": "anything" })))
         .expect("schema removed after dispose");
+    owner.dispose();
 
     host.unload().unwrap();
 }
@@ -1064,6 +1088,7 @@ import { Service } from '@yacordis/sdk'
 
 export default class InitOk {
   static name = 'init-ok'
+  static provides = ['init/value']
   constructor(ctx, config) {
     this.ctx = ctx
     this.config = config
@@ -1071,7 +1096,7 @@ export default class InitOk {
   async [Service.init]() {
     await new Promise((r) => setTimeout(r, 10))
     const seed = await this.ctx.get('seed')
-    this.ctx.provide('init/value', { value: (seed?.n ?? 0) + this.config.add })
+    this.ctx.set('init/value', { value: (seed?.n ?? 0) + this.config.add })
     return () => {
       this.ctx.emit('init/cleaned', true)
     }
@@ -1086,11 +1111,12 @@ import { Service } from '@yacordis/sdk'
 
 export default class InitFail {
   static name = 'init-fail'
+  static provides = ['init/leaked']
   constructor(ctx) {
     this.ctx = ctx
   }
   async [Service.init]() {
-    this.ctx.provide('init/leaked', { bad: true })
+    this.ctx.set('init/leaked', { bad: true })
     await new Promise((r) => setTimeout(r, 5))
     throw new Error('async init failed')
   }
@@ -1099,7 +1125,12 @@ export default class InitFail {
     );
 
     let ctx = Context::new();
-    ctx.provide("seed", Arc::new(json!({ "n": 40 }))).unwrap();
+    let seed = ctx
+        .provide(&["seed"], |c| {
+            c.set("seed", Arc::new(json!({ "n": 40 })))?;
+            Ok(())
+        })
+        .unwrap();
     let cleaned = Arc::new(Mutex::new(false));
     let cleaned_clone = Arc::clone(&cleaned);
     ctx.on("init/cleaned", move |_, _| {
@@ -1134,6 +1165,7 @@ export default class InitFail {
     assert!(!ctx.has("init/leaked"), "failed async init must roll back");
     f_fail.dispose();
     h_fail.unload().unwrap();
+    seed.dispose();
 }
 
 #[test]
@@ -1145,7 +1177,7 @@ fn rpc_service_sugar_and_cross_process_caller_tracking() {
 export const name = 'rpc-provider'
 export const provides = ['calc']
 export function apply(ctx) {
-  ctx.provideService(
+  ctx.setRpc(
     'calc',
     {
       async add(a, b) {
@@ -1159,7 +1191,7 @@ export function apply(ctx) {
         if (!this.caller) {
           throw new Error('missing caller context')
         }
-        this.caller.provide(`tracked/${tag}`, { owner: tag })
+        this.caller.set(`tracked/${tag}`, { owner: tag })
         return { attached: true }
       },
     },
@@ -1172,6 +1204,7 @@ export function apply(ctx) {
         "consumer.mjs",
         r#"
 export const name = 'rpc-consumer'
+export const provides = ['consumer/result', 'tracked/alice']
 export const inject = ['calc']
 export async function apply(ctx) {
   const calc = ctx.service('calc')
@@ -1183,7 +1216,7 @@ export async function apply(ctx) {
     errMsg = err.message
   }
   const tracked = await calc.track('alice')
-  ctx.provide('consumer/result', { sum, errMsg, tracked })
+  ctx.set('consumer/result', { sum, errMsg, tracked })
 }
 "#,
     );
@@ -1228,6 +1261,25 @@ export async function apply(ctx) {
     provider.unload().unwrap();
 }
 
+fn install_math(ctx: &Context) -> yacordis::FiberHandle {
+    ctx.provide(&["host-math"], |c| {
+        c.set_rpc(
+            "host-math",
+            Arc::new(|_caller, method, args: Value| {
+                Box::pin(async move {
+                    if method == "triple" {
+                        Ok(json!(args.as_i64().unwrap_or(0) * 3))
+                    } else {
+                        Err(ComponentError::new("unknown method"))
+                    }
+                })
+            }),
+        )?;
+        Ok(())
+    })
+    .unwrap()
+}
+
 #[test]
 fn async_install_serial_parallel_and_host_rpc() {
     let dir = TempPluginDir::new("async_serial_rpc");
@@ -1235,6 +1287,7 @@ fn async_install_serial_parallel_and_host_rpc() {
         "async_plugin.mjs",
         r#"
 export const name = 'async-serial-plugin'
+export const provides = ['async/summary']
 export async function apply(ctx) {
   const rpcReply = await ctx.callRpc('host-math', 'triple', 14)
   const serialReply = await ctx.serial('host/echo', { n: rpcReply })
@@ -1249,25 +1302,13 @@ export async function apply(ctx) {
     ctx.emit('node/notified', { tag: args.tag })
   })
 
-  ctx.provide('async/summary', { rpcReply, serialReply })
+  ctx.set('async/summary', { rpcReply, serialReply })
 }
 "#,
     );
 
     let ctx = Context::new();
-    ctx.provide_rpc(
-        "host-math",
-        Arc::new(|_caller, method, args: Value| {
-            Box::pin(async move {
-                if method == "triple" {
-                    Ok(json!(args.as_i64().unwrap_or(0) * 3))
-                } else {
-                    Err(ComponentError::new("unknown method"))
-                }
-            })
-        }),
-    )
-    .expect("provide_rpc");
+    let math = install_math(&ctx);
 
     ctx.on_async("host/echo", |_, args| async move {
         Some(json!({ "echoed": args["n"] }))
@@ -1319,6 +1360,7 @@ export async function apply(ctx) {
 
         assert!(fiber.dispose_async().await);
         host.unload_async().await.expect("unload_async");
+        math.dispose();
     });
 }
 
@@ -1329,8 +1371,9 @@ fn async_node_apply_cancels_cleanly_on_dispose_async() {
         "slow_apply.mjs",
         r#"
 export const name = 'slow-apply'
+export const provides = ['slow/partial']
 export async function apply(ctx) {
-  ctx.provide('slow/partial', { leaked: true })
+  ctx.set('slow/partial', { leaked: true })
   ctx.fiber.signal.addEventListener('abort', () => {
     console.log('slow-apply-aborted')
   })
@@ -1385,7 +1428,7 @@ export async function apply(ctx) {
         assert_eq!(fiber.state(), FiberState::Disposed);
         assert!(
             !ctx.has("slow/partial"),
-            "partial provide must roll back on cancel"
+            "partial write must roll back on cancel"
         );
 
         let abort_deadline = Instant::now() + Duration::from_secs(2);
@@ -1412,7 +1455,7 @@ fn unified_cross_language_rpc_between_rust_and_node() {
 export const name = 'node-rpc-provider'
 export const provides = ['calc']
 export function apply(ctx) {
-  ctx.provideService('calc', {
+  ctx.setRpc('calc', {
     async add(a, b) {
       return a + b
     },
@@ -1420,7 +1463,7 @@ export function apply(ctx) {
       return `hello, ${who}`
     },
     async track(tag) {
-      this.caller.provide(`node-tracked/${tag}`, { owner: tag })
+      this.caller.set(`node-tracked/${tag}`, { owner: tag })
       return { tracked: tag }
     },
     async fail(msg) {
@@ -1434,29 +1477,18 @@ export function apply(ctx) {
         "node_calls_rust.mjs",
         r#"
 export const name = 'node-calls-rust'
+export const provides = ['node/tripled']
 export const inject = ['host-math']
 export async function apply(ctx) {
   const math = ctx.service('host-math')
   const tripled = await math.triple(14)
-  ctx.provide('node/tripled', { value: tripled })
+  ctx.set('node/tripled', { value: tripled })
 }
 "#,
     );
 
     let ctx = Context::new();
-    ctx.provide_rpc(
-        "host-math",
-        Arc::new(|_caller, method, args: Value| {
-            Box::pin(async move {
-                if method == "triple" {
-                    Ok(json!(args.as_i64().unwrap_or(0) * 3))
-                } else {
-                    Err(ComponentError::new("unknown method"))
-                }
-            })
-        }),
-    )
-    .expect("provide_rpc");
+    let math = install_math(&ctx);
 
     let provider = NodeLoader::load_file(&provider_path).expect("load node rpc provider");
     let consumer = NodeLoader::load_file(&consumer_path).expect("load node consumer");
@@ -1473,13 +1505,13 @@ export async function apply(ctx) {
         assert_eq!(f_provider.state(), FiberState::Active);
         assert_eq!(f_consumer.state(), FiberState::Active);
 
-        // Node ctx.service('host-math').triple(14) -> Rust provide_rpc("host-math")
+        // Node ctx.service('host-math').triple(14) -> Rust set_rpc("host-math")
         assert_eq!(
             *ctx.get::<Value>("node/tripled").unwrap(),
             json!({ "value": 42 })
         );
 
-        // Rust ctx.call_rpc -> Node provideService (multi-arg, single-arg, error, caller tracking)
+        // Rust ctx.call_rpc -> Node setRpc (multi-arg, single-arg, error, caller tracking)
         let sum = ctx
             .call_rpc("calc", "add", json!([19, 23]))
             .await
@@ -1498,17 +1530,28 @@ export async function apply(ctx) {
             .unwrap_err();
         assert!(err.to_string().contains("node-boom:bad"));
 
-        let tracked = ctx
+        let (send, recv) = std::sync::mpsc::channel();
+        let owner = ctx
+            .provide(&["node-tracked/rust-caller"], move |c| {
+                send.send(c.clone()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let caller = recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        let tracked = caller
             .call_rpc("calc", "track", json!("rust-caller"))
             .await
             .expect("rust -> node caller tracking");
         assert_eq!(tracked, json!({ "tracked": "rust-caller" }));
         assert!(ctx.has("node-tracked/rust-caller"));
+        owner.dispose_async().await;
+        assert!(!ctx.has("node-tracked/rust-caller"));
 
         f_consumer.dispose_async().await;
         f_provider.dispose_async().await;
         consumer.unload_async().await.expect("unload consumer");
         provider.unload_async().await.expect("unload provider");
+        math.dispose();
     });
 }
 
@@ -1587,8 +1630,9 @@ fn subprocess_crash_disposes_live_fibers_and_fires_on_disconnect() {
         "crasher.mjs",
         r#"
 export const name = 'crasher-plugin'
+export const provides = ['crash/svc']
 export function apply(ctx) {
-  ctx.provide('crash/svc', { alive: true })
+  ctx.set('crash/svc', { alive: true })
   ctx.on('crash/now', () => {
     setTimeout(() => process.exit(1), 15)
     return { exiting: true }
@@ -1643,17 +1687,147 @@ export function apply(ctx) {
 }
 
 #[test]
+fn undeclared_foreign_and_wrong_scope_writes_fail_and_roll_back() {
+    let dir = TempPluginDir::new("ownership-errors");
+    let entry = dir.write(
+        "writes.mjs",
+        r#"
+export const provides = ['mine']
+export function apply(ctx, mode) {
+  ctx.set('mine', 'must roll back')
+  if (mode === 'json') ctx.set('missing', 1)
+  if (mode === 'rpc') ctx.setRpc('missing', { ping() { return 1 } })
+  if (mode === 'foreign') ctx.set('another', 'stolen')
+  if (mode === 'scope') ctx.isolate('mine').set('mine', 2)
+}
+"#,
+    );
+    let ctx = Context::new();
+    let owner = ctx
+        .provide(&["another"], |c| {
+            c.set("another", Arc::new(json!("unchanged")))?;
+            Ok(())
+        })
+        .unwrap();
+    let host = NodeLoader::load_file(&entry).unwrap();
+    for (mode, expected) in [
+        ("json", "without a declaration"),
+        ("rpc", "without a declaration"),
+        ("foreign", "another fiber"),
+        ("scope", "without a declaration"),
+    ] {
+        let handle = host.install(&ctx, json!(mode)).unwrap();
+        assert_eq!(handle.state(), FiberState::Failed, "{mode}");
+        let error = handle.error().unwrap();
+        assert!(error.contains(expected), "{mode}: {error}");
+        assert!(!ctx.has("mine"));
+        assert!(!ctx.has("missing"));
+        assert_eq!(*ctx.get::<Value>("another").unwrap(), json!("unchanged"));
+        handle.dispose();
+        assert_eq!(host.resource_counts(), (0, 0));
+    }
+    owner.dispose();
+    host.unload().unwrap();
+}
+
+#[test]
+fn rpc_publications_follow_the_value_across_rewrites_and_nested_effects() {
+    let dir = TempPluginDir::new("rpc-rewrite");
+    let entry = dir.write(
+        "rewrite.mjs",
+        r#"
+export const provides = ['identity', 'plain']
+export async function apply(ctx) {
+  await ctx.setRpc('identity', { who() { return 'old' } }, { event: 'who' })
+  const nested = ctx.effect(async () => {
+    await ctx.setRpc('identity', { who() { return 'new' } }, { event: 'who' })
+  })
+  await nested
+  await nested()
+  await ctx.setRpc('plain', { who() { return 'retired' } }, { event: 'retired' })
+  await ctx.set('plain', 42)
+}
+"#,
+    );
+    let ctx = Context::new();
+    let host = NodeLoader::load_file(&entry).unwrap();
+    block_on(async {
+        let handle = host.install_async(&ctx, Value::Null).await.unwrap();
+        assert!(handle.is_active(), "{:?}", handle.error());
+        assert_eq!(
+            ctx.call_rpc("identity", "who", Value::Null).await.unwrap(),
+            "new"
+        );
+        assert_eq!(*ctx.get::<Value>("plain").unwrap(), 42);
+        assert!(
+            ctx.serial("retired", &json!({"method": "who"}))
+                .await
+                .is_none()
+        );
+        handle.dispose_async().await;
+        assert!(ctx.serial("who", &json!({"method": "who"})).await.is_none());
+        assert_eq!(host.resource_counts(), (0, 0));
+        host.unload_async().await.unwrap();
+    });
+}
+
+#[test]
+fn same_name_rpc_providers_in_separate_node_processes_respect_isolation() {
+    let dir = TempPluginDir::new("isolated-rpc");
+    let entry = dir.write(
+        "identity.mjs",
+        r#"
+export const provides = ['identity']
+export function apply(ctx, tag) {
+  ctx.setRpc('identity', { who() { return tag } })
+}
+"#,
+    );
+    let root = Context::new();
+    let isolated = root.isolate("identity");
+    let first = NodeLoader::load_file(&entry).unwrap();
+    let second = NodeLoader::load_file(&entry).unwrap();
+    block_on(async {
+        let left = first.install_async(&root, json!("left")).await.unwrap();
+        let right = second
+            .install_async(&isolated, json!("right"))
+            .await
+            .unwrap();
+        assert_eq!(
+            root.call_rpc("identity", "who", Value::Null).await.unwrap(),
+            "left"
+        );
+        assert_eq!(
+            isolated
+                .call_rpc("identity", "who", Value::Null)
+                .await
+                .unwrap(),
+            "right"
+        );
+        right.dispose_async().await;
+        assert!(!isolated.has("identity"));
+        assert_eq!(
+            root.call_rpc("identity", "who", Value::Null).await.unwrap(),
+            "left"
+        );
+        left.dispose_async().await;
+        first.unload_async().await.unwrap();
+        second.unload_async().await.unwrap();
+    });
+}
+
+#[test]
 fn declared_names_are_owned_across_root_module_and_child_installs() {
     let dir = TempPluginDir::new("provides");
     let entry = dir.write(
         "provides.mjs",
         r#"
-export const provides = ['reserved']
+export const provides = ['reserved', 'owner']
 export function apply(ctx, config) {
-  ctx.provide('owner', config)
+  ctx.set('owner', config)
   ctx.use({
-    provides: ['reserved'],
-    apply(child) { child.provide('child-ran', true) },
+    provides: ['reserved', 'child-ran'],
+    apply(child) { child.set('child-ran', true) },
   })
 }
 "#,
@@ -1674,6 +1848,7 @@ export function apply(ctx, config) {
         );
         let second = module.install_async(&ctx, json!(2)).await.unwrap();
         assert_eq!(second.state(), FiberState::Pending);
+        assert_eq!(second.snapshot().conflicts, ["reserved", "owner"]);
         first.update_async(json!(3)).await.unwrap();
         assert_eq!(second.state(), FiberState::Pending);
         assert_eq!(*ctx.get::<Value>("owner").unwrap(), json!(3));
@@ -1777,8 +1952,9 @@ fn isolated_env_hides_host_secrets_from_subprocess() {
         "env_probe.mjs",
         r#"
 export const name = 'env-probe'
+export const provides = ['env/snapshot']
 export function apply(ctx) {
-  ctx.provide('env/snapshot', {
+  ctx.set('env/snapshot', {
     cargoPkg: process.env.CARGO_PKG_NAME ?? null,
     allowed: process.env.YACORDIS_ALLOWED_KEY ?? null,
   })
@@ -1931,7 +2107,7 @@ fn shared_node_worker_hosts_multiple_modules_and_hot_reloads() {
 export const name = 'worker-mod-a'
 export const provides = ['worker-math']
 export function apply(ctx) {
-  ctx.provideService('worker-math', {
+  ctx.setRpc('worker-math', {
     add(a, b) {
       return a + b
     },
@@ -1946,12 +2122,13 @@ export function apply(ctx) {
         "mod_b.mjs",
         r#"
 export const name = 'worker-mod-b'
+export const provides = ['worker/report']
 export const inject = ['worker-math']
 export async function apply(ctx) {
   const math = ctx.service('worker-math')
   const sum = await math.add(20, 22)
   const pidA = await math.pid()
-  ctx.provide('worker/report', { sum, pidA, pidB: process.pid, version: 1 })
+  ctx.set('worker/report', { sum, pidA, pidB: process.pid, version: 1 })
 }
 "#,
     );
@@ -1988,12 +2165,13 @@ export async function apply(ctx) {
             &mod_b_path,
             r#"
 export const name = 'worker-mod-b'
+export const provides = ['worker/report']
 export const inject = ['worker-math']
 export async function apply(ctx) {
   const math = ctx.service('worker-math')
   const sum = await math.add(100, 23)
   const pidA = await math.pid()
-  ctx.provide('worker/report', { sum, pidA, pidB: process.pid, version: 2 })
+  ctx.set('worker/report', { sum, pidA, pidB: process.pid, version: 2 })
 }
 "#,
         )

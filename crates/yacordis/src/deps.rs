@@ -40,7 +40,7 @@ impl Candidate<'_> {
         if owner.id != fiber.id && !owner.is_ready() {
             return;
         }
-        if self.expected.is_some() || binding.check.is_some() {
+        if self.expected.is_some() || binding.check.get().is_some() {
             let value = binding.get_value();
             if self
                 .expected
@@ -48,7 +48,7 @@ impl Candidate<'_> {
             {
                 return;
             }
-            if let Some(check) = binding.check {
+            if let Some(check) = binding.check.get() {
                 let caller = fiber.ctx();
                 match catch_unwind(AssertUnwindSafe(|| check(value.as_ref(), &caller))) {
                     Ok(true) => {}

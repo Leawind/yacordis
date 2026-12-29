@@ -1,7 +1,6 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use serde_json::json;
 use yacordis::prelude::*;
@@ -92,8 +91,7 @@ fn dispose_audit_collects_stashed_context_handles() {
     let component =
         Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://x" })))
-        .expect("provide");
+    common::provide_database(&ctx, "pg://x");
 
     let handle = component
         .install(&ctx, json!({ "greeting": "hi" }))

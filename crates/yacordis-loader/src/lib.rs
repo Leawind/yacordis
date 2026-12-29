@@ -15,6 +15,10 @@
 //!
 //! fn run() -> Result<(), Box<dyn std::error::Error>> {
 //!     let ctx = yacordis::Context::new();
+//!     ctx.provide(&["database"], |c| {
+//!         c.set("database", std::sync::Arc::new(serde_json::json!({ "uri": "pg://host/test" })))?;
+//!         Ok(())
+//!     })?;
 //!
 //!     // From a file (or URL with the `download` feature):
 //!     let component = Loader::load_file("./greeter.so")?;

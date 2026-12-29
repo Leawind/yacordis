@@ -35,6 +35,16 @@ fn build_and_map(fixture: &str, target_subdir: &str) -> ComponentLibrary {
     Loader::load_materialized_ephemeral(&artifact, &cache).expect("map ephemeral fixture")
 }
 
+fn demo_context() -> Context {
+    let ctx = Context::new();
+    ctx.provide(&["database"], |ctx| {
+        ctx.set("database", Arc::new(json!({ "uri": "pg://host/bench" })))?;
+        Ok(())
+    })
+    .expect("install database provider");
+    ctx
+}
+
 fn bench_demo_ffi(c: &mut Criterion) {
     let mut group = c.benchmark_group("ffi_demo");
     group.sample_size(30);
@@ -44,9 +54,7 @@ fn bench_demo_ffi(c: &mut Criterion) {
     let lib = build_and_map("demo-component", "loader-fixtures");
 
     {
-        let ctx = Context::new();
-        ctx.provide("database", Arc::new(json!({ "uri": "pg://host/bench" })))
-            .expect("provide database");
+        let ctx = demo_context();
         let handle = lib
             .install(&ctx, json!({ "greeting": "hi" }))
             .expect("install demo component");
@@ -59,11 +67,12 @@ fn bench_demo_ffi(c: &mut Criterion) {
     }
 
     {
-        let ctx = Context::new();
-        ctx.provide("database", Arc::new(json!({ "uri": "pg://host/bench" })))
-            .expect("provide database");
-        ctx.provide("cfg", Arc::new(json!({ "host": "localhost", "port": 80 })))
-            .expect("provide cfg");
+        let ctx = demo_context();
+        ctx.provide(&["cfg"], |ctx| {
+            ctx.set("cfg", Arc::new(json!({ "host": "localhost", "port": 80 })))?;
+            Ok(())
+        })
+        .expect("install cfg provider");
         let handle = lib
             .install(
                 &ctx,
@@ -86,9 +95,7 @@ fn bench_demo_ffi(c: &mut Criterion) {
     }
 
     {
-        let ctx = Context::new();
-        ctx.provide("database", Arc::new(json!({ "uri": "pg://host/bench" })))
-            .expect("provide database");
+        let ctx = demo_context();
         group.bench_function("ffi_install_dispose", |b| {
             b.iter(|| {
                 let handle = lib
@@ -113,8 +120,11 @@ fn bench_blob_ffi(c: &mut Criterion) {
     let lib = build_and_map("blob-component", "loader-fixtures");
 
     let ctx = Context::new();
-    ctx.provide("blob-dep", Arc::new(json!({ "ready": true })))
-        .expect("provide blob-dep");
+    ctx.provide(&["blob-dep"], |ctx| {
+        ctx.set("blob-dep", Arc::new(json!({ "ready": true })))?;
+        Ok(())
+    })
+    .expect("install blob dependency");
     let handle = lib
         .install(&ctx, json!(null))
         .expect("install blob component");

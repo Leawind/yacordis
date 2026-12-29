@@ -1,5 +1,5 @@
 //! Service value schemas (the `check` predicate, Rust-shaped): a
-//! registered schema gates every provide/set of that JSON service;
+//! registered schema gates every write of that JSON service;
 //! registration is an effect that dies with its fiber.
 
 use std::sync::{Arc, Mutex};
@@ -15,46 +15,43 @@ fn counter_schema() -> Schema {
 }
 
 #[test]
-fn provide_schema_gates_provide_and_set() {
+fn provide_schema_gates_initial_and_subsequent_writes() {
     let ctx = Context::new();
     let observed: Arc<Mutex<Vec<String>>> = Arc::default();
 
     let worker = ctx
-        .component(
-            {
+        .provide(&["counter", "fresh"], {
+            let observed = observed.clone();
+            move |ctx| {
                 let observed = observed.clone();
-                move |ctx: &Context, _: &Value| -> ComponentResult {
-                    let observed = observed.clone();
-                    ctx.provide_schema("counter", counter_schema())
-                        .expect("register schema");
+                ctx.provide_schema("counter", counter_schema())
+                    .expect("register schema");
 
-                    ctx.provide("counter", Arc::new(json!({ "kind": "tick", "n": 0 })))?;
+                ctx.set("counter", Arc::new(json!({ "kind": "tick", "n": 0 })))?;
 
-                    let error = ctx
-                        .set("counter", Arc::new(json!({ "kind": "tock", "n": -1 })))
-                        .expect_err("negative n violates the schema");
-                    observed.lock().unwrap().push(format!(
-                        "set-rejected={} kept={}",
-                        error.to_string().contains("at least 0"),
-                        ctx.get::<Value>("counter")
-                            .map(|v| v.as_ref().clone())
-                            .unwrap()
-                    ));
+                let error = ctx
+                    .set("counter", Arc::new(json!({ "kind": "tock", "n": -1 })))
+                    .expect_err("negative n violates the schema");
+                observed.lock().unwrap().push(format!(
+                    "set-rejected={} kept={}",
+                    error.to_string().contains("at least 0"),
+                    ctx.get::<Value>("counter")
+                        .map(|v| v.as_ref().clone())
+                        .unwrap()
+                ));
 
-                    ctx.provide_schema("fresh", counter_schema())
-                        .expect("register fresh schema");
-                    let error = ctx
-                        .provide("fresh", Arc::new(json!({ "kind": "tick", "n": "NaN" })))
-                        .expect_err("string n violates the schema");
-                    observed.lock().unwrap().push(format!(
-                        "provide-rejected={}",
-                        error.to_string().contains("expected an integer")
-                    ));
-                    Ok(())
-                }
-            },
-            json!(null),
-        )
+                ctx.provide_schema("fresh", counter_schema())
+                    .expect("register fresh schema");
+                let error = ctx
+                    .set("fresh", Arc::new(json!({ "kind": "tick", "n": "NaN" })))
+                    .expect_err("string n violates the schema");
+                observed.lock().unwrap().push(format!(
+                    "initial-write-rejected={}",
+                    error.to_string().contains("expected an integer")
+                ));
+                Ok(())
+            }
+        })
         .expect("install worker");
 
     assert!(worker.is_active(), "the body itself must not fail");
@@ -65,7 +62,7 @@ fn provide_schema_gates_provide_and_set() {
         log[0].contains(r#""kind":"tick","n":0"#) || log[0].contains(r#""n":0"#),
         "previous value survived: {log:?}"
     );
-    assert!(log[1].contains("provide-rejected=true"), "{log:?}");
+    assert!(log[1].contains("initial-write-rejected=true"), "{log:?}");
 }
 
 #[test]
@@ -74,25 +71,22 @@ fn schema_registration_dies_with_its_fiber() {
     let observed: Arc<Mutex<Vec<String>>> = Arc::default();
 
     let scope = ctx
-        .component(
-            {
+        .provide(&["temporary"], {
+            let observed = observed.clone();
+            move |ctx| {
                 let observed = observed.clone();
-                move |ctx: &Context, _: &Value| -> ComponentResult {
-                    let observed = observed.clone();
-                    ctx.provide_schema("temporary", counter_schema())
-                        .expect("register schema");
-                    let error = ctx
-                        .provide("temporary", Arc::new(json!("not an object")))
-                        .expect_err("gate active");
-                    observed.lock().unwrap().push(format!(
-                        "gated={}",
-                        error.to_string().contains("expected an object")
-                    ));
-                    Ok(())
-                }
-            },
-            json!(null),
-        )
+                ctx.provide_schema("temporary", counter_schema())
+                    .expect("register schema");
+                let error = ctx
+                    .set("temporary", Arc::new(json!("not an object")))
+                    .expect_err("gate active");
+                observed.lock().unwrap().push(format!(
+                    "gated={}",
+                    error.to_string().contains("expected an object")
+                ));
+                Ok(())
+            }
+        })
         .expect("install scope");
     scope.dispose();
     assert_eq!(
@@ -102,13 +96,10 @@ fn schema_registration_dies_with_its_fiber() {
     );
 
     let after = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("temporary", Arc::new(json!("anything goes now")))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["temporary"], |ctx| {
+            ctx.set("temporary", Arc::new(json!("anything goes now")))?;
+            Ok(())
+        })
         .expect("provide after gate lifted");
     assert!(after.is_active());
 }
@@ -117,14 +108,11 @@ fn schema_registration_dies_with_its_fiber() {
 fn typed_services_bypass_service_schemas() {
     let ctx = Context::new();
     let worker = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide_schema("magic", counter_schema())?;
-                ctx.provide("magic", Arc::new(42u32))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["magic"], |ctx| {
+            ctx.provide_schema("magic", counter_schema())?;
+            ctx.set("magic", Arc::new(42u32))?;
+            Ok(())
+        })
         .expect("install");
     assert!(worker.is_active(), "typed services bypass the schema");
     assert_eq!(ctx.get::<u32>("magic").map(|v| *v), Some(42));
@@ -132,7 +120,14 @@ fn typed_services_bypass_service_schemas() {
 
 #[test]
 fn same_fiber_service_schemas_stack_and_restore_on_independent_dispose() {
-    let ctx = Context::new();
+    let root = Context::new();
+    let (owner_tx, owner_rx) = std::sync::mpsc::channel();
+    root.provide(&["s"], move |c| {
+        owner_tx.send(c.clone()).unwrap();
+        Ok(())
+    })
+    .expect("install provider");
+    let ctx = owner_rx.try_recv().unwrap();
     let s1 = counter_schema();
     let s2 = s1.clone();
     let stricter = Schema::object()
@@ -155,7 +150,7 @@ fn same_fiber_service_schemas_stack_and_restore_on_independent_dispose() {
 
     e1.dispose();
     assert!(
-        ctx.provide("s", Arc::new(json!("bad"))).is_err(),
+        ctx.set("s", Arc::new(json!("bad"))).is_err(),
         "disposing an earlier schema registration must not remove a newer clone"
     );
 
@@ -166,13 +161,13 @@ fn same_fiber_service_schemas_stack_and_restore_on_independent_dispose() {
         })
         .expect("third schema");
     assert!(
-        ctx.provide("s", Arc::new(json!({ "kind": "tock", "n": 0 })))
+        ctx.set("s", Arc::new(json!({ "kind": "tock", "n": 0 })))
             .is_err(),
         "stricter schema is active"
     );
 
     e3.dispose();
-    ctx.provide("s", Arc::new(json!({ "kind": "tock", "n": 0 })))
+    ctx.set("s", Arc::new(json!({ "kind": "tock", "n": 0 })))
         .expect("disposing the stricter schema restores the previous schema");
 
     e2.dispose();

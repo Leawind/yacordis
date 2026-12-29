@@ -2,7 +2,7 @@
 
 /**
  * Augment this interface via `declare module '@yacordis/sdk'` to enable
- * automatic type inference for `ctx.get`, `ctx.provide`, `ctx.set`,
+ * automatic type inference for `ctx.get`, `ctx.set`,
  * `ctx.intercept`, `ctx.has`, and `ctx.service`.
  *
  * @example
@@ -374,7 +374,7 @@ export type MiddlewareHandler<Value = any, Ret = Value> = (
 export type Disposer = () => void | Promise<void>
 
 /**
- * Optimistic handle returned by registration methods (`on`, `provide`, `effect`, ...).
+ * Optimistic handle returned by registration methods (`on`, `effect`, ...).
  *
  * Call directly (`off()`) to dispose, or `await` it to wait until the host
  * acknowledges the registration (resolving to the dispose function).
@@ -466,7 +466,7 @@ export interface JsonSchema {
   additionalProperties?: boolean
 }
 
-/** Options for {@link Context.provideService}. */
+/** Options for {@link Context.setRpc}. */
 export interface RpcServiceOptions {
   /** Extra JSON metadata published alongside `$rpc` on the service value. */
   metadata?: Record<string, unknown>
@@ -474,7 +474,7 @@ export interface RpcServiceOptions {
   event?: string
 }
 
-/** `this` binding inside methods registered via {@link Context.provideService}. */
+/** `this` binding inside methods registered via {@link Context.setRpc}. */
 export interface RpcMethodContext {
   /** Provider's own context. */
   readonly ctx: Context
@@ -484,7 +484,7 @@ export interface RpcMethodContext {
   readonly signal: AbortSignal
 }
 
-/** Method map accepted by {@link Context.provideService}. */
+/** Method map accepted by {@link Context.setRpc}. */
 export type RpcMethods = Record<string, (this: RpcMethodContext, ...args: any[]) => any>
 
 /**
@@ -582,7 +582,7 @@ export interface RawWireFrame {
 /** @internal */
 export interface RuntimeBridge {
   nextHandleId(): number
-  nextRpcId(): number
+  nextRpcId(): string
   nextContextId(): number
   currentCaller(): Context | undefined
   registerCallback(entry: unknown): number
@@ -632,9 +632,10 @@ const LOG_LEVEL_NAMES: Record<string, number> = {
  * export default defineComponent({
  *   name: 'greeter',
  *   inject: ['database'],
+ *   provides: ['greeter'],
  *   Config: (raw) => ({ greeting: String((raw as { greeting?: unknown })?.greeting ?? 'hello') }),
  *   apply(ctx, config) {
- *     ctx.provide('greeter', { greeting: config.greeting })
+ *     ctx.set('greeter', { greeting: config.greeting })
  *   },
  * })
  * ```
@@ -707,10 +708,10 @@ function isClassConstructor(fn: unknown): fn is new(ctx: Context, config: unknow
 
 function normalizeProvides(provides: unknown): string[] {
   if (provides == null) return []
-  if (!Array.isArray(provides)) {
+  if (!Array.isArray(provides) || provides.some((name) => typeof name !== 'string')) {
     throw new TypeError('provides must be an array of service names')
   }
-  return provides.map((item) => String(item))
+  return [...provides]
 }
 
 /** @internal */
@@ -880,10 +881,9 @@ interface BailResult {
 /**
  * Scoped mediator passed to every component body, listener, and middleware.
  *
- * Registration methods (`provide`, `set`, `intercept`, `on`, `once`, `emit`,
- * `effect`, `use`, `middleware`, `log`) execute optimistically over the IPC
- * channel and automatically flush before the enclosing callback returns; all
- * registrations revert in reverse order when the owning fiber disposes.
+ * The runtime flushes optimistic writes and registrations before the enclosing
+ * callback returns. The owning fiber withdraws service values on disposal and
+ * unwinds registered effects in reverse order.
  */
 export class Context {
   #runtime: RuntimeBridge
@@ -920,18 +920,14 @@ export class Context {
     return makeAsyncDisposable(promise, disposeFn ?? (() => Promise.resolve(false)))
   }
 
-  /** Provide a JSON service value on this fiber (withdrawn automatically on dispose). */
-  provide<K extends keyof Services & string>(name: K, value: Services[K]): AsyncDisposable
-  provide(name: string & {}, value: unknown): AsyncDisposable
-  provide(name: string, value: unknown): AsyncDisposable {
-    return this.#optimistic('provide', { name: String(name), value: value ?? null })
-  }
-
-  /** Replace the value of a service already provided by this fiber. */
-  set<K extends keyof Services & string>(name: K, value: Services[K]): AsyncDisposable
-  set(name: string & {}, value: unknown): AsyncDisposable
-  set(name: string, value: unknown): AsyncDisposable {
-    return this.#optimistic('set', { name: String(name), value: value ?? null })
+  /** Publish or update a JSON service declared in this component's `provides`.
+   * The host rejects writes outside the owning fiber and isolation group.
+   */
+  set<K extends keyof Services & string>(name: K, value: Services[K]): Promise<void>
+  set(name: string & {}, value: unknown): Promise<void>
+  set(name: string, value: unknown): Promise<void> {
+    const write = this.#runtime.callOptimistic('set', { name: String(name), value: value ?? null }, this.#ctxId)
+    return attachNoopCatch(write.then(() => {}))
   }
 
   /**
@@ -950,24 +946,26 @@ export class Context {
   }
 
   /**
-   * Expose an object of async/sync methods as an RPC service backed by `serial`
-   * events. Callers invoke methods through {@link service}, and `this.caller`
-   * inside each method carries the caller's scoped {@link Context}.
+   * Publish a service declared in `provides` as RPC methods backed by `serial`
+   * events. The host installs the methods and metadata in one write and
+   * releases the previous handler when the service is replaced. Callers invoke
+   * methods through {@link service}. Each method receives the caller's scoped
+   * {@link Context} as `this.caller`.
    */
-  provideService(
+  setRpc(
     name: ServiceName,
     methods: RpcMethods,
     options: RpcServiceOptions = {},
-  ): AsyncDisposable {
+  ): Promise<void> {
     if (!methods || typeof methods !== 'object') {
-      throw new TypeError('provideService methods must be an object')
+      throw new TypeError('setRpc methods must be an object')
     }
     const serviceName = String(name)
     const eventName = typeof options.event === 'string' && options.event.length > 0
       ? options.event
       : `rpc/${serviceName}#${this.#runtime.nextRpcId()}`
     const methodNames = Object.keys(methods).filter((key) => typeof methods[key] === 'function')
-    const off = this.on(eventName, async (call: { method?: unknown; args?: unknown }, caller) => {
+    const listener: EventListener<{ method?: unknown; args?: unknown }> = async (call, caller) => {
       if (!call || typeof call.method !== 'string') {
         return { ok: false, error: `invalid RPC call for service "${serviceName}"` }
       }
@@ -987,18 +985,22 @@ export class Context {
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
-    })
-    const provided = this.provide(serviceName, {
+    }
+    const value = {
       ...(options.metadata && typeof options.metadata === 'object' ? options.metadata : {}),
       $rpc: { event: eventName, methods: methodNames },
-    })
-    const ready = Promise.all([off, provided])
-    return makeAsyncDisposable(ready, () => off())
+    }
+    const write = this.#runtime.callOptimistic('set', {
+      name: serviceName,
+      value,
+      rpc_callback_id: this.#runtime.registerCallback(listener),
+    }, this.#ctxId)
+    return attachNoopCatch(write.then(() => {}))
   }
 
   /**
    * Create a typed async RPC client proxy for a service published via
-   * {@link provideService}. Dispatches calls asynchronously over `serial`.
+   * {@link setRpc}. Dispatches calls asynchronously over `serial`.
    */
   service<K extends keyof Services & string>(name: K): RpcProxy<Services[K]>
   service<T = Record<string, (...args: any[]) => Promise<any>>>(name: string & {}): RpcProxy<T>
@@ -1169,7 +1171,7 @@ export class Context {
     )
   }
 
-  /** Invoke a method on a host-provided dynamic async RPC service (`Context::provide_rpc`). */
+  /** Invoke a method on an async RPC service registered with `Context::set_rpc` or {@link setRpc}. */
   async callRpc<T = unknown>(service: ServiceName, method: string, args: unknown = null): Promise<T> {
     return await this.#runtime.call(
       'call_rpc',

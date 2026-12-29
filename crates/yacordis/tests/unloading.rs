@@ -15,10 +15,13 @@ fn registration_during_unload_is_rejected_without_leaks() {
     let fired: Arc<Mutex<Vec<String>>> = Arc::default();
 
     let mk_provider = |generation: u32| {
-        move |ctx: &Context, _: &Value| -> ComponentResult {
-            ctx.provide("db", Arc::new(json!({ "gen": generation })))?;
-            Ok(())
-        }
+        provider(
+            &["db"],
+            move |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.set("db", Arc::new(json!({ "gen": generation })))?;
+                Ok(())
+            },
+        )
     };
 
     let provider = ctx
@@ -57,7 +60,10 @@ fn registration_during_unload_is_rejected_without_leaks() {
                             "effect",
                             matches!(&r, Err(CordisError::InactiveContext { .. })),
                         ));
-                        let r = ctx.provide_raw("late", Arc::new(json!(1)));
+                        let r = ctx.provide(&["late"], |c| {
+                            c.set("late", Arc::new(json!(1)))?;
+                            Ok(())
+                        });
                         results.push((
                             "provide",
                             matches!(&r, Err(CordisError::InactiveContext { .. })),

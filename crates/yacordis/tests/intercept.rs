@@ -8,7 +8,7 @@ use yacordis::prelude::*;
 
 #[component(name = "base", provides = ["cfg"])]
 fn base_component(ctx: &Context, _config: &Value) -> ComponentResult {
-    ctx.provide(
+    ctx.set(
         "cfg",
         Arc::new(json!({ "host": "localhost", "port": 80, "tls": false })),
     )?;
@@ -152,13 +152,10 @@ fn non_object_layer_replaces_entirely() {
 fn typed_services_ignore_intercepts() {
     let ctx = Context::new();
     let provider = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("counter", Arc::new(31u32))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["counter"], |ctx| {
+            ctx.set("counter", Arc::new(31u32))?;
+            Ok(())
+        })
         .expect("install");
     ctx.component(
         |ctx: &Context, _: &Value| -> ComponentResult {
@@ -200,8 +197,11 @@ fn intercepts_do_not_disturb_lifecycle() {
 #[test]
 fn intercepted_declared_reads_survive_into_cleanup() {
     let ctx = Context::new();
-    ctx.provide("cfg", Arc::new(json!({ "port": 80 })))
-        .expect("root cfg");
+    ctx.provide(&["cfg"], |c| {
+        c.set("cfg", Arc::new(json!({ "port": 80 })))?;
+        Ok(())
+    })
+    .expect("root cfg");
     let log: Arc<Mutex<Vec<String>>> = Arc::default();
     let parent = ctx
         .component(

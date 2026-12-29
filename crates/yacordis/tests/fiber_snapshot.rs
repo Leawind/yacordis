@@ -70,22 +70,16 @@ impl Component for WithSchema {
 fn snapshot_missing_tracks_partial_withdrawal_in_declaration_order() {
     let ctx = Context::new();
     let provider_b = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("b", Arc::new(1u32))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["b"], |ctx| {
+            ctx.set("b", Arc::new(1u32))?;
+            Ok(())
+        })
         .expect("install provider b");
     let provider_a = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("a", Arc::new(2u32))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["a"], |ctx| {
+            ctx.set("a", Arc::new(2u32))?;
+            Ok(())
+        })
         .expect("install provider a");
     let consumer = ctx
         .inject(Inject::required(&["b", "a", "b"]), |_: &Context| Ok(()))
@@ -110,22 +104,16 @@ fn snapshot_missing_tracks_partial_withdrawal_in_declaration_order() {
 fn settle_waits_for_unload_recheck_and_reports_remaining_missing_dependency() {
     let ctx = Context::new();
     let provider_a = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("a", Arc::new(1u32))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["a"], |ctx| {
+            ctx.set("a", Arc::new(1u32))?;
+            Ok(())
+        })
         .expect("install provider a");
     let provider_b = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("b", Arc::new(2u32))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["b"], |ctx| {
+            ctx.set("b", Arc::new(2u32))?;
+            Ok(())
+        })
         .expect("install provider b");
     let consumer = ctx
         .inject(Inject::required(&["a", "b"]), |_: &Context| Ok(()))
@@ -190,22 +178,16 @@ fn settle_waits_for_unload_recheck_and_reports_remaining_missing_dependency() {
 fn settle_waits_through_a_queued_reload_after_the_unload_recheck() {
     let ctx = Context::new();
     let provider_a = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("a", Arc::new(json!("from-provider")))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["a"], |ctx| {
+            ctx.set("a", Arc::new(json!("from-provider")))?;
+            Ok(())
+        })
         .expect("install provider a");
     let provider_b = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("b", Arc::new(2u32))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["b"], |ctx| {
+            ctx.set("b", Arc::new(2u32))?;
+            Ok(())
+        })
         .expect("install provider b");
     let consumer = ctx
         .inject(Inject::required(&["a", "b"]), |_: &Context| Ok(()))
@@ -217,7 +199,7 @@ fn settle_waits_through_a_queued_reload_after_the_unload_recheck() {
     let release_rx = Arc::new(Mutex::new(release_rx));
     ctx.on("internal/status", {
         let handle = consumer.clone();
-        move |_, args: &Value| {
+        move |root, args: &Value| {
             let summary = &args[0];
             if summary["id"].as_u64() == Some(id)
                 && summary["state"].as_str() == Some("pending")
@@ -227,6 +209,11 @@ fn settle_waits_through_a_queued_reload_after_the_unload_recheck() {
                 assert_eq!(snap.state, FiberState::Pending);
                 assert_eq!(snap.transition, Some(FiberTransition::Unloading));
                 assert!(!snap.is_settled());
+                root.provide(&["replacement"], |c| {
+                    c.set("replacement", Arc::new(json!("ready")))?;
+                    Ok(())
+                })
+                .expect("satisfy new dependency during unload");
                 let _ = entered_tx.send(());
                 let _ = release_rx.lock().unwrap().recv_timeout(TIMEOUT);
             }
@@ -235,12 +222,16 @@ fn settle_waits_through_a_queued_reload_after_the_unload_recheck() {
     })
     .expect("watch status");
 
-    let disposer = thread::spawn(move || provider_a.dispose());
+    // Switch to a missing dependency so the unloading callback can satisfy
+    // it without conflicting with the still-active original provider.
+    let reconfigure = {
+        let handle = consumer.clone();
+        thread::spawn(move || handle.set_inject(Inject::required(&["replacement", "b"])))
+    };
     entered_rx
         .recv_timeout(TIMEOUT)
         .expect("pending status callback entered");
-    ctx.provide("a", Arc::new(json!("from-root")))
-        .expect("re-provide a while the old unload is still blocked");
+
     let (settle_started_tx, settle_started_rx) = mpsc::channel();
     let waiter = {
         let handle = consumer.clone();
@@ -264,7 +255,11 @@ fn settle_waits_through_a_queued_reload_after_the_unload_recheck() {
     assert!(settled.missing.is_empty());
     assert_eq!(settled.transition, None);
     assert!(provider_b.is_active());
-    assert!(disposer.join().expect("join disposer"));
+    assert!(provider_a.is_active());
+    reconfigure
+        .join()
+        .expect("join reconfigure")
+        .expect("switch dependency");
 }
 
 #[test]
@@ -300,12 +295,20 @@ fn snapshot_reports_missing_required_services_and_failure_reason() {
         "huge timeouts must not overflow"
     );
 
-    ctx.provide("foo", Arc::new(1u32)).expect("provide foo");
+    ctx.provide(&["foo"], |c| {
+        c.set("foo", Arc::new(1u32))?;
+        Ok(())
+    })
+    .expect("provide foo");
     let snap = consumer.snapshot();
     assert_eq!(snap.state, FiberState::Pending);
     assert_eq!(snap.missing, ["bar"]);
 
-    ctx.provide("bar", Arc::new(2u32)).expect("provide bar");
+    ctx.provide(&["bar"], |c| {
+        c.set("bar", Arc::new(2u32))?;
+        Ok(())
+    })
+    .expect("provide bar");
     let snap = consumer.snapshot();
     assert_eq!(snap.state, FiberState::Active);
     assert!(snap.missing.is_empty());

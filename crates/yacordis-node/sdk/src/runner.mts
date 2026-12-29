@@ -178,8 +178,10 @@ class GuestRuntime {
     return this.#nextHandleId++
   }
 
-  nextRpcId(): number {
-    return this.#nextRpcId++
+  nextRpcId(): string {
+    // The event bus spans guest processes, including independent providers
+    // installed under the same service name in different isolation groups.
+    return `${process.pid}/${this.#nextRpcId++}`
   }
 
   currentCaller(): Context | undefined {

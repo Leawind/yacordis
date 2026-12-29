@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use crate::component::Inject;
-use crate::context::{Core, ServiceKey};
+use crate::context::{Core, IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup};
 use crate::error::{ComponentError, CordisError};
-use crate::fiber::{Fiber, ServiceImpl, drive_ops};
+use crate::fiber::{Fiber, drive_ops};
 
 pub(crate) fn validate(inject: &Inject, provides: &[String]) -> Result<(), CordisError> {
     for (i, (name, _, expected)) in inject.entries.iter().enumerate() {
@@ -34,7 +34,7 @@ pub(crate) fn validate(inject: &Inject, provides: &[String]) -> Result<(), Cordi
 
 type Candidates = BTreeMap<u64, Weak<Fiber>>;
 
-/// Lock order is fiber inner → table → publication store. Never enter a
+/// Lock order is fiber inner → table. Never enter a
 /// fiber, invoke a component or run a disposer under the table lock.
 #[derive(Default)]
 pub(crate) struct Table {
@@ -47,15 +47,25 @@ impl Table {
         self.owners.get(key).map(|(id, _)| *id)
     }
 
-    fn occupied(&self, core: &Core, key: &ServiceKey, id: u64) -> bool {
-        if let Some((current, _)) = self.owners.get(key) {
-            return *current != id;
+    fn occupied(&self, key: &ServiceKey, id: u64) -> bool {
+        self.owner(key).is_some_and(|owner| owner != id)
+    }
+
+    pub(crate) fn owned_key(
+        &self,
+        name: &str,
+        label: IsolateLabel,
+        id: u64,
+    ) -> Result<ServiceKey, CordisError> {
+        let lookup = ServiceLookup(name, label);
+        match self.owners.get_key_value(&lookup as &dyn ServiceKeyRef) {
+            Some((key, (owner, _))) if *owner == id => Ok(key.clone()),
+            Some((_, (_, owner))) => Err(CordisError::ForeignService {
+                name: name.into(),
+                owner: owner.to_string(),
+            }),
+            None => Err(CordisError::NotProvided { name: name.into() }),
         }
-        // Undeclared dynamic providers hold a name only while published.
-        core.store
-            .load()
-            .get(key)
-            .is_some_and(|slot| slot.owner_id != id)
     }
 
     fn collect(&self, key: &ServiceKey, out: &mut Candidates) {
@@ -63,38 +73,6 @@ impl Table {
             out.extend(waiters.iter().map(|(&id, fiber)| (id, fiber.clone())));
         }
     }
-
-    pub(crate) fn owns(&self, key: &ServiceKey, id: u64) -> bool {
-        self.owners.get(key).is_some_and(|(owner, _)| *owner == id)
-    }
-}
-
-/// Serialize the check against simultaneous dynamic publications and
-/// declarative acquisitions. A collision doesn't copy the service store.
-pub(crate) fn publish(
-    core: &Core,
-    key: ServiceKey,
-    value: Arc<ServiceImpl>,
-) -> Result<(), CordisError> {
-    let table = core.claims.lock().unwrap();
-    if let Some((id, name)) = table.owners.get(&key) {
-        if *id != value.owner_id {
-            return Err(CordisError::ServiceConflict {
-                name: value.name.clone(),
-                owner: name.to_string(),
-            });
-        }
-    }
-    if let Some(existing) = core.store.load().get(&key) {
-        return Err(CordisError::ServiceConflict {
-            name: value.name.clone(),
-            owner: existing.owner_name.clone(),
-        });
-    }
-    core.store.update(|store| {
-        store.insert(key, value);
-    });
-    Ok(())
 }
 
 /// Keys from the last reconciliation, including the old keys across a
@@ -132,7 +110,7 @@ impl Claims {
         let table = core.claims.lock().unwrap();
         self.keys
             .iter()
-            .filter(|key| table.occupied(&core, key, fiber.id))
+            .filter(|key| table.occupied(key, fiber.id))
             .map(|key| key.name.to_string())
             .collect()
     }
@@ -168,13 +146,13 @@ pub(crate) fn reconcile(core: &Arc<Core>, fiber: &Fiber) -> bool {
                 .claims
                 .keys
                 .iter()
-                .any(|key| table.occupied(core, key, fiber.id))
+                .any(|key| table.occupied(key, fiber.id))
             {
                 return false;
             }
             keys = inner.claims.keys.clone();
         }
-        let granted = retry || !keys.iter().any(|key| table.occupied(core, key, fiber.id));
+        let granted = retry || !keys.iter().any(|key| table.occupied(key, fiber.id));
         for key in &inner.claims.keys {
             if inner.claims.granted {
                 if !granted || !keys.contains(key) {
@@ -212,19 +190,6 @@ pub(crate) fn reconcile(core: &Arc<Core>, fiber: &Fiber) -> bool {
     };
     wake(core, candidates);
     granted
-}
-
-/// A dynamic publication also blocks a declarative request. Only retry
-/// requests for names that no longer have a declared owner.
-pub(crate) fn withdrawn(core: &Arc<Core>, key: &ServiceKey) {
-    let mut candidates = Candidates::new();
-    {
-        let table = core.claims.lock().unwrap();
-        if !table.owners.contains_key(key) {
-            table.collect(key, &mut candidates);
-        }
-    }
-    wake(core, candidates);
 }
 
 fn wake(core: &Arc<Core>, candidates: Candidates) {

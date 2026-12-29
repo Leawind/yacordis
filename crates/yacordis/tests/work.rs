@@ -377,9 +377,23 @@ fn double_wake_delivers_exactly_one_completion() {
 
 #[test]
 fn abort_before_first_poll_never_runs_the_future() {
-    use std::sync::atomic::AtomicUsize;
-
     let ctx = Context::new();
+    // Hold the default single-threaded executor until the second future has
+    // been queued and cancelled. This exercises its real pre-poll abort path.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    ctx.spawn_future(
+        "hold executor",
+        async move {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(Value::Null)
+        },
+        |_, _| {},
+    )
+    .expect("occupy executor");
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
     let (tx, rx) = mpsc::channel::<&'static str>();
     let polls = Arc::new(AtomicUsize::new(0));
 
@@ -397,7 +411,6 @@ fn abort_before_first_poll_never_runs_the_future() {
                     let handle = ctx.spawn_future("never-polled", fut, move |_, outcome| {
                         let _ = tx.send(outcome_tag(&outcome));
                     })?;
-                    // Cancel races the executor's first poll.
                     handle.cancel();
                     Ok(())
                 }
@@ -406,9 +419,8 @@ fn abort_before_first_poll_never_runs_the_future() {
         )
         .expect("install worker");
 
+    release_tx.send(()).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok("cancelled"));
-    // Ample time for a buggy executor to poll anyway.
-    thread::sleep(Duration::from_millis(100));
     assert_eq!(
         polls.load(Ordering::SeqCst),
         0,
@@ -496,36 +508,52 @@ fn failed_body_rolls_back_effects_registered_by_completed_work() {
     let ctx = Context::new();
     let disposed = Arc::new(AtomicUsize::new(0));
     let disposed_for_body = disposed.clone();
+    let (child_tx, child_rx) = mpsc::channel();
 
     let handle = ctx
-        .component(
-            move |ctx: &Context, _: &Value| -> ComponentResult {
-                let (tx, rx) = mpsc::channel();
-                let disposed = disposed_for_body.clone();
-                ctx.run_blocking(
-                    "side-effects",
-                    |_| Ok(json!(null)),
-                    move |ctx, _| {
-                        let _ = ctx.provide("leaked-svc", Arc::new(json!(true)));
-                        let _ = ctx.on("leaked-evt", |_, _| Some(json!(1)));
-                        let disposed = disposed.clone();
-                        let _ = ctx.effect("leaked-effect", move |_| {
-                            Ok(Some(Box::new(move || {
-                                disposed.fetch_add(1, Ordering::SeqCst);
-                            }) as Disposer))
-                        });
-                        let _ = tx.send(());
-                    },
-                )?;
-                rx.recv_timeout(Duration::from_secs(2))
-                    .map_err(|e| ComponentError::new(e.to_string()))?;
-                Err(ComponentError::new("body fails"))
-            },
-            json!(null),
-        )
+        .provide(&["leaked-svc"], move |ctx| {
+            let (tx, rx) = mpsc::channel();
+            let disposed = disposed_for_body.clone();
+            let child_tx = child_tx.clone();
+            ctx.run_blocking(
+                "side-effects",
+                |_| Ok(json!(null)),
+                move |ctx, _| {
+                    ctx.set("leaked-svc", Arc::new(json!(true)))
+                        .expect("completion publishes the owner's service");
+                    // The parent is still loading and waits for this callback.
+                    // Installing a child must not wait for parent quiescence.
+                    let child = ctx
+                        .provide(&["child-svc"], |c| {
+                            c.set("child-svc", Arc::new(1u32))?;
+                            Ok(())
+                        })
+                        .expect("completion installs child provider");
+                    ctx.quiesce();
+                    child_tx.send((child.state(), child)).unwrap();
+                    let _ = ctx.on("leaked-evt", |_, _| Some(json!(1)));
+                    let disposed = disposed.clone();
+                    let _ = ctx.effect("leaked-effect", move |_| {
+                        Ok(Some(Box::new(move || {
+                            disposed.fetch_add(1, Ordering::SeqCst);
+                        }) as Disposer))
+                    });
+                    let _ = tx.send(());
+                },
+            )?;
+            rx.recv_timeout(Duration::from_secs(2))
+                .map_err(|e| ComponentError::new(e.to_string()))?;
+            assert!(ctx.has("leaked-svc"));
+            Err(ComponentError::new("body fails"))
+        })
         .expect("install failing component");
 
     assert_eq!(handle.state(), FiberState::Failed);
+    assert!(handle.error().unwrap().contains("body fails"));
+    let (initial, child) = child_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(initial, FiberState::Active);
+    assert_eq!(child.state(), FiberState::Disposed);
+    assert!(!ctx.has("child-svc"));
     assert!(
         !ctx.has("leaked-svc"),
         "failed fiber must not keep service provided by its work completion"

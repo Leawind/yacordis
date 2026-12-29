@@ -9,6 +9,7 @@ description = "Runtime installer for yacordis components distributed as prebuilt
 
 [dependencies]
 libloading = "0.8"
+serde = { workspace = true }
 serde_json = { workspace = true }
 yacordis = { workspace = true }
 yacordis-component-api = { workspace = true }
@@ -21,7 +22,6 @@ download = ["dep:ureq"]
 
 [dev-dependencies]
 criterion = { workspace = true }
-serde = { workspace = true }
 
 [[bench]]
 name = "ffi_bench"

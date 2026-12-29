@@ -120,7 +120,8 @@ pub trait Component: Send + Sync + 'static {
     /// Service names reserved together by the host before the body runs.
     /// Conflicts leave this fiber pending. Names remain reserved across
     /// restarts and failures, but each execution must publish its own values.
-    /// A component cannot inject a name that it declares here.
+    /// Publish values with [`Context::set`]. A component cannot inject a
+    /// name that it declares here or set a name it did not declare.
     fn provides(&self) -> Vec<String> {
         Vec::new()
     }
@@ -139,7 +140,7 @@ where
     }
 }
 
-/// Asynchronous component contract for `cdylib` components using ABI v9.
+/// Asynchronous component contract for `cdylib` components.
 ///
 /// Export with [`crate::register_async_component!`]: the body runs standard
 /// Rust `async/await` polled by the host's `WorkExecutor`, with zero runtime

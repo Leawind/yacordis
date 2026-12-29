@@ -19,7 +19,7 @@ fn server_schema() -> Schema {
 }
 
 fn server_component(ctx: &Context, config: &Value) -> ComponentResult {
-    ctx.provide("seen", Arc::new(config.clone()))?;
+    ctx.set("seen", Arc::new(config.clone()))?;
     Ok(())
 }
 
@@ -174,6 +174,9 @@ fn schema_resolves_defaults_recursively_for_nested_objects_and_arrays() {
 struct WithSchema(Schema);
 
 impl yacordis::Component for WithSchema {
+    fn provides(&self) -> Vec<String> {
+        vec!["seen".into()]
+    }
     fn name(&self) -> Option<&str> {
         Some("schema-server")
     }

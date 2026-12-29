@@ -2,9 +2,18 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use yacordis::Context;
 use yacordis_loader::{BuildOptions, Loader};
+
+pub fn provide_database(ctx: &Context, uri: &'static str) {
+    ctx.provide(&["database"], move |c| {
+        c.set("database", Arc::new(serde_json::json!({ "uri": uri })))?;
+        Ok(())
+    })
+    .expect("install database provider");
+}
 
 pub fn workspace_target_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")

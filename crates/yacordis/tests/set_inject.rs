@@ -13,11 +13,14 @@ fn push(log: &Log, message: impl Into<String>) {
     log.lock().unwrap().push(message.into());
 }
 
-fn provider(name: &'static str, value: Value) -> Arc<dyn Component> {
-    Arc::new(move |ctx: &Context, _: &Value| -> ComponentResult {
-        ctx.provide(name, Arc::new(value.clone()))?;
-        Ok(())
-    })
+fn value_provider(name: &'static str, value: Value) -> Arc<dyn Component> {
+    Arc::new(provider(
+        &[name],
+        move |ctx: &Context, _: &Value| -> ComponentResult {
+            ctx.set(name, Arc::new(value.clone()))?;
+            Ok(())
+        },
+    ))
 }
 
 fn value_of(ctx: &Context, name: &str) -> Option<Value> {
@@ -74,13 +77,19 @@ fn switching_missing_requirements_keeps_the_fiber_pending() {
     assert_eq!(runs.load(Ordering::SeqCst), 0);
 
     // The removed name no longer gates or activates this fiber.
-    ctx.provide("missing-a", Arc::new(json!(1)))
-        .expect("provide old requirement");
+    ctx.provide(&["missing-a"], |c| {
+        c.set("missing-a", Arc::new(json!(1)))?;
+        Ok(())
+    })
+    .expect("provide old requirement");
     assert_eq!(fiber.state(), FiberState::Pending);
     assert_eq!(runs.load(Ordering::SeqCst), 0);
 
-    ctx.provide("missing-b", Arc::new(json!(2)))
-        .expect("provide new requirement");
+    ctx.provide(&["missing-b"], |c| {
+        c.set("missing-b", Arc::new(json!(2)))?;
+        Ok(())
+    })
+    .expect("provide new requirement");
     assert_eq!(fiber.state(), FiberState::Active);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
@@ -89,10 +98,10 @@ fn switching_missing_requirements_keeps_the_fiber_pending() {
 fn reordering_declarations_keeps_the_execution() {
     let ctx = Context::new();
     let a = ctx
-        .component_dyn(provider("a", json!(1)), json!(null))
+        .component_dyn(value_provider("a", json!(1)), json!(null))
         .expect("a");
     let b = ctx
-        .component_dyn(provider("b", json!(2)), json!(null))
+        .component_dyn(value_provider("b", json!(2)), json!(null))
         .expect("b");
     let runs = Arc::new(AtomicUsize::new(0));
     let fiber = ctx
@@ -126,10 +135,10 @@ fn reordering_declarations_keeps_the_execution() {
 fn removing_a_binding_keeps_the_execution_and_releases_the_service() {
     let ctx = Context::new();
     let a = ctx
-        .component_dyn(provider("a", json!(1)), json!(null))
+        .component_dyn(value_provider("a", json!(1)), json!(null))
         .expect("a");
     let b = ctx
-        .component_dyn(provider("b", json!(2)), json!(null))
+        .component_dyn(value_provider("b", json!(2)), json!(null))
         .expect("b");
     let runs = Arc::new(AtomicUsize::new(0));
     let slot: Arc<Mutex<Option<Context>>> = Arc::default();
@@ -171,10 +180,10 @@ fn removing_a_binding_keeps_the_execution_and_releases_the_service() {
 fn adding_an_available_requirement_unloads_then_reloads() {
     let ctx = Context::new();
     let a = ctx
-        .component_dyn(provider("a", json!(1)), json!(null))
+        .component_dyn(value_provider("a", json!(1)), json!(null))
         .expect("a");
     let b = ctx
-        .component_dyn(provider("b", json!(2)), json!(null))
+        .component_dyn(value_provider("b", json!(2)), json!(null))
         .expect("b");
     let log: Log = Arc::default();
     let fiber = ctx
@@ -227,7 +236,7 @@ fn adding_an_available_requirement_unloads_then_reloads() {
 fn adding_a_missing_requirement_unloads_and_reads_the_old_binding() {
     let ctx = Context::new();
     let a = ctx
-        .component_dyn(provider("a", json!(1)), json!(null))
+        .component_dyn(value_provider("a", json!(1)), json!(null))
         .expect("a");
     let log: Log = Arc::default();
     let fiber = ctx
@@ -260,7 +269,7 @@ fn adding_a_missing_requirement_unloads_and_reads_the_old_binding() {
     );
 
     let b = ctx
-        .component_dyn(provider("b", json!(2)), json!(null))
+        .component_dyn(value_provider("b", json!(2)), json!(null))
         .expect("b");
     assert_eq!(fiber.state(), FiberState::Active);
     assert_eq!(log.lock().unwrap().len(), 3);
@@ -277,13 +286,10 @@ fn adding_a_requirement_provided_by_a_child_stays_pending() {
             let loads = loads.clone();
             move |ctx: &Context| {
                 if loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    ctx.component(
-                        |child: &Context, _: &Value| -> ComponentResult {
-                            child.provide("b", Arc::new(json!(2)))?;
-                            Ok(())
-                        },
-                        json!(null),
-                    )?;
+                    ctx.provide(&["b"], |child| {
+                        child.set("b", Arc::new(json!(2)))?;
+                        Ok(())
+                    })?;
                 }
                 Ok(())
             }
@@ -302,8 +308,11 @@ fn adding_a_requirement_provided_by_a_child_stays_pending() {
     assert_eq!(loads.load(Ordering::SeqCst), 1);
     assert_eq!(value_of(&ctx, "b"), None);
 
-    ctx.provide("b", Arc::new(json!(3)))
-        .expect("provide external b");
+    ctx.provide(&["b"], |c| {
+        c.set("b", Arc::new(json!(3)))?;
+        Ok(())
+    })
+    .expect("provide external b");
     assert_eq!(fiber.state(), FiberState::Active);
     assert_eq!(loads.load(Ordering::SeqCst), 2);
     assert_eq!(value_of(&ctx, "b"), Some(json!(3)));
@@ -313,10 +322,10 @@ fn adding_a_requirement_provided_by_a_child_stays_pending() {
 fn optional_dependencies_never_block_or_reload() {
     let ctx = Context::new();
     let a = ctx
-        .component_dyn(provider("a", json!(1)), json!(null))
+        .component_dyn(value_provider("a", json!(1)), json!(null))
         .expect("a");
     let opt = ctx
-        .component_dyn(provider("opt", json!(9)), json!(null))
+        .component_dyn(value_provider("opt", json!(9)), json!(null))
         .expect("opt");
     let runs = Arc::new(AtomicUsize::new(0));
     let slot: Arc<Mutex<Option<Context>>> = Arc::default();
@@ -343,7 +352,7 @@ fn optional_dependencies_never_block_or_reload() {
     assert_eq!(value_of(&fiber_ctx, "opt"), None);
 
     let opt2 = ctx
-        .component_dyn(provider("opt", json!(10)), json!(null))
+        .component_dyn(value_provider("opt", json!(10)), json!(null))
         .expect("opt2");
     assert_eq!(fiber.state(), FiberState::Active);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -362,7 +371,7 @@ fn optional_dependencies_never_block_or_reload() {
 fn required_withdrawal_retains_the_old_binding_for_cleanup() {
     let ctx = Context::new();
     let provider = ctx
-        .component_dyn(provider("a", json!(1)), json!(null))
+        .component_dyn(value_provider("a", json!(1)), json!(null))
         .expect("a");
     let log: Log = Arc::default();
     let consumer = ctx
@@ -404,18 +413,21 @@ fn provider_restart_keeps_the_old_service_through_consumer_cleanup() {
         .component(
             {
                 let log = log.clone();
-                move |ctx: &Context, config: &Value| -> ComponentResult {
-                    let value = config["v"].as_i64().unwrap_or(0);
-                    ctx.provide("a", Arc::new(json!(value)))?;
-                    let log = log.clone();
-                    ctx.effect("provider-close", move |_| {
+                provider(
+                    &["a"],
+                    move |ctx: &Context, config: &Value| -> ComponentResult {
+                        let value = config["v"].as_i64().unwrap_or(0);
+                        ctx.set("a", Arc::new(json!(value)))?;
                         let log = log.clone();
-                        Ok(Some(Box::new(move || {
-                            push(&log, "provider:close");
-                        }) as Disposer))
-                    })?;
-                    Ok(())
-                }
+                        ctx.effect("provider-close", move |_| {
+                            let log = log.clone();
+                            Ok(Some(Box::new(move || {
+                                push(&log, "provider:close");
+                            }) as Disposer))
+                        })?;
+                        Ok(())
+                    },
+                )
             },
             json!({ "v": 1 }),
         )
@@ -564,8 +576,11 @@ fn failed_fiber_stays_failed_and_disposed_fiber_rejects_set_inject() {
     failed.update(json!(null)).expect("clear failure");
     assert_eq!(failed.state(), FiberState::Pending);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
-    ctx.provide("missing", Arc::new(json!(true)))
-        .expect("provide missing");
+    ctx.provide(&["missing"], |c| {
+        c.set("missing", Arc::new(json!(true)))?;
+        Ok(())
+    })
+    .expect("provide missing");
     assert_eq!(failed.state(), FiberState::Active);
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 
@@ -584,7 +599,7 @@ fn failed_fiber_stays_failed_and_disposed_fiber_rejects_set_inject() {
 fn set_inject_during_load_keeps_only_compatible_executions() {
     let ctx = Context::new();
     let b = ctx
-        .component_dyn(provider("b", json!(2)), json!(null))
+        .component_dyn(value_provider("b", json!(2)), json!(null))
         .expect("b");
     let loads = Arc::new(AtomicUsize::new(0));
     let log: Log = Arc::default();
@@ -662,7 +677,11 @@ fn set_inject_during_unload_applies_to_the_next_load() {
     assert_eq!(fiber.state(), FiberState::Pending);
     assert_eq!(loads.load(Ordering::SeqCst), 1);
 
-    ctx.provide("b", Arc::new(json!(2))).expect("provide b");
+    ctx.provide(&["b"], |c| {
+        c.set("b", Arc::new(json!(2)))?;
+        Ok(())
+    })
+    .expect("provide b");
     assert_eq!(fiber.state(), FiberState::Active);
     assert_eq!(loads.load(Ordering::SeqCst), 2);
 }
@@ -672,25 +691,22 @@ fn provider_cleanup_can_read_its_own_provision() {
     let ctx = Context::new();
     let log: Log = Arc::default();
     let handle = ctx
-        .component(
-            {
+        .provide(&["self-svc"], {
+            let log = log.clone();
+            move |ctx| {
+                ctx.set("self-svc", Arc::new(json!(7)))?;
+                let effect_ctx = ctx.clone();
                 let log = log.clone();
-                move |ctx: &Context, _: &Value| -> ComponentResult {
-                    ctx.provide("self-svc", Arc::new(json!(7)))?;
-                    let effect_ctx = ctx.clone();
+                ctx.effect("cleanup", move |_| {
                     let log = log.clone();
-                    ctx.effect("cleanup", move |_| {
-                        let log = log.clone();
-                        let ctx = effect_ctx.clone();
-                        Ok(Some(Box::new(move || {
-                            push(&log, format!("self={:?}", value_of(&ctx, "self-svc")));
-                        }) as Disposer))
-                    })?;
-                    Ok(())
-                }
-            },
-            json!(null),
-        )
+                    let ctx = effect_ctx.clone();
+                    Ok(Some(Box::new(move || {
+                        push(&log, format!("self={:?}", value_of(&ctx, "self-svc")));
+                    }) as Disposer))
+                })?;
+                Ok(())
+            }
+        })
         .expect("install");
     assert!(handle.is_active());
     handle.dispose();
@@ -701,10 +717,10 @@ fn provider_cleanup_can_read_its_own_provision() {
 fn restoring_one_of_two_requirements_does_not_lose_the_other() {
     let ctx = Context::new();
     let a = ctx
-        .component_dyn(provider("a", json!(10)), json!(null))
+        .component_dyn(value_provider("a", json!(10)), json!(null))
         .expect("a");
     let b = ctx
-        .component_dyn(provider("b", json!(20)), json!(null))
+        .component_dyn(value_provider("b", json!(20)), json!(null))
         .expect("b");
     let log: Log = Arc::default();
     let runs = Arc::new(AtomicUsize::new(0));
@@ -759,7 +775,7 @@ fn restoring_one_of_two_requirements_does_not_lose_the_other() {
     // Only `a` comes back; the still-present `b` must remain staged and
     // satisfy the reload together with the restored `a`.
     let a2 = ctx
-        .component_dyn(provider("a", json!(30)), json!(null))
+        .component_dyn(value_provider("a", json!(30)), json!(null))
         .expect("a2");
     assert_eq!(fiber.state(), FiberState::Active);
     assert_eq!(runs.load(Ordering::SeqCst), 2);
@@ -773,11 +789,15 @@ fn restoring_one_of_two_requirements_does_not_lose_the_other() {
 #[test]
 fn child_sees_parent_committed_deps_but_not_loading_provisions() {
     let ctx = Context::new();
-    ctx.provide("svc", Arc::new(json!(5))).expect("root svc");
+    ctx.provide(&["svc"], |c| {
+        c.set("svc", Arc::new(json!(5)))?;
+        Ok(())
+    })
+    .expect("root svc");
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let parent_slot: Arc<Mutex<Option<Context>>> = Arc::default();
     let parent = ctx
-        .inject(Inject::required(&["svc"]), {
+        .inject_provide(Inject::required(&["svc"]), &["late"], {
             let seen = seen.clone();
             let parent_slot = parent_slot.clone();
             move |ctx: &Context| {
@@ -798,7 +818,7 @@ fn child_sees_parent_committed_deps_but_not_loading_provisions() {
                 )?;
                 // Provided by the still-loading parent: not visible to the
                 // child through the parent's own provisions.
-                ctx.provide("late", Arc::new(json!(7)))?;
+                ctx.set("late", Arc::new(json!(7)))?;
                 ctx.component(
                     {
                         let seen = seen.clone();
@@ -844,8 +864,11 @@ fn child_sees_parent_committed_deps_but_not_loading_provisions() {
 #[test]
 fn set_inject_resolves_within_the_fibers_isolation_group() {
     let ctx = Context::new();
-    ctx.provide("svc", Arc::new(json!("shared")))
-        .expect("shared provider");
+    ctx.provide(&["svc"], |c| {
+        c.set("svc", Arc::new(json!("shared")))?;
+        Ok(())
+    })
+    .expect("shared provider");
     let iso = ctx.isolate("svc");
     let loads: Log = Arc::default();
     let consumer = iso
@@ -866,7 +889,7 @@ fn set_inject_resolves_within_the_fibers_isolation_group() {
     assert_eq!(consumer.state(), FiberState::Pending);
 
     let local = iso
-        .component_dyn(provider("svc", json!("local")), json!(null))
+        .component_dyn(value_provider("svc", json!("local")), json!(null))
         .expect("local provider");
     assert_eq!(consumer.state(), FiberState::Active);
     assert_eq!(
@@ -881,17 +904,14 @@ fn same_provider_restart_reloads_a_pending_post_load_recheck() {
     let ctx = Context::new();
     let provides = Arc::new(AtomicUsize::new(0));
     let provider = ctx
-        .component(
-            {
-                let provides = provides.clone();
-                move |ctx: &Context, _: &Value| -> ComponentResult {
-                    let n = provides.fetch_add(1, Ordering::SeqCst) + 1;
-                    ctx.provide("a", Arc::new(json!(n)))?;
-                    Ok(())
-                }
-            },
-            json!(null),
-        )
+        .provide(&["a"], {
+            let provides = provides.clone();
+            move |ctx| {
+                let n = provides.fetch_add(1, Ordering::SeqCst) + 1;
+                ctx.set("a", Arc::new(json!(n)))?;
+                Ok(())
+            }
+        })
         .expect("provider");
     let loads = Arc::new(AtomicUsize::new(0));
     let restarted = Arc::new(AtomicUsize::new(0));
@@ -933,10 +953,13 @@ fn dependency_views_do_not_keep_service_values_alive() {
     let provider_value = value.clone();
     let provider = ctx
         .component_dyn(
-            Arc::new(move |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("tracked", provider_value.clone())?;
-                Ok(())
-            }) as Arc<dyn Component>,
+            Arc::new(provider(
+                &["tracked"],
+                move |ctx: &Context, _: &Value| -> ComponentResult {
+                    ctx.set("tracked", provider_value.clone())?;
+                    Ok(())
+                },
+            )) as Arc<dyn Component>,
             json!(null),
         )
         .expect("provider");

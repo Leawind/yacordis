@@ -10,7 +10,7 @@
 //!     schema = Schema::object().req("uri", Schema::string()).build()
 //! )]
 //! fn database(ctx: &yacordis::Context, config: &serde_json::Value) -> yacordis::ComponentResult {
-//!     ctx.provide("db", std::sync::Arc::new(config.clone()))?;
+//!     ctx.set("db", std::sync::Arc::new(config.clone()))?;
 //!     Ok(())
 //! }
 //! // `Database` is a struct implementing `yacordis::Component`.

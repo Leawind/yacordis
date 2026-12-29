@@ -25,8 +25,7 @@ fn full_binary_component_lifecycle() {
 
     let ctx = Context::new();
 
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide");
+    common::provide_database(&ctx, "pg://host/test");
 
     // A native consumer that only activates once the binary component provides `greeter`.
     let consumer = ctx
@@ -116,8 +115,7 @@ fn pending_until_host_provides_the_dependency() {
     assert_eq!(handle.state(), FiberState::Pending);
     assert!(!ctx.has("greeter"), "body did not run");
 
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://late" })))
-        .expect("provide");
+    common::provide_database(&ctx, "pg://late");
     assert_eq!(handle.state(), FiberState::Active);
     assert!(ctx.has("greeter"));
     handle.dispose();
@@ -128,8 +126,7 @@ fn binary_component_blocking_work() {
     let component =
         Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide");
+    common::provide_database(&ctx, "pg://host/test");
 
     let target = build_options().target_dir.unwrap();
 
@@ -182,8 +179,7 @@ fn cdylib_host_errors_preserve_diagnostic_details() {
         Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
 
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide");
+    common::provide_database(&ctx, "pg://host/test");
     ctx.provide_schema(
         "greeter",
         Schema::object()
@@ -204,14 +200,13 @@ fn cdylib_host_errors_preserve_diagnostic_details() {
     handle.dispose();
 
     let ctx2 = Context::new();
-    ctx2.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide");
+    common::provide_database(&ctx2, "pg://host/test");
     let owner = ctx2
-        .effect("host service", |ctx| {
-            ctx.provide("greeter", Arc::new(json!({ "greeting": "taken" })))?;
+        .provide(&["greeter"], |ctx| {
+            ctx.set("greeter", Arc::new(json!({ "greeting": "taken" })))?;
             Ok(())
         })
-        .expect("pre-provide conflicting service");
+        .expect("install conflicting service");
 
     let handle2 = component
         .install(&ctx2, json!({ "greeting": "hi" }))

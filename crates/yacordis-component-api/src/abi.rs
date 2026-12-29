@@ -19,8 +19,10 @@ use std::os::raw::c_void;
 /// borrowed [`RawSlice`] views; v9 added C-ABI async poll/waker primitives
 /// (`RawWakerFfi`, `RawFuture`, `AsyncCallback`) and host async vtable
 /// functions (`serial_async`, `parallel_async`, `sleep_async`, `on_async`,
-/// `spawn_future`, `effect_async`, `call_rpc_async`).
-pub const ABI_VERSION: u32 = 9;
+/// `spawn_future`, `effect_async`, `call_rpc_async`). v10 removes the
+/// dynamic publication entry. Components declare all service names in
+/// their manifests and publish values through [`HostVTable::set`].
+pub const ABI_VERSION: u32 = 10;
 
 /// The JSON field that references a blob: `{"$blob": <handle>, "len": <bytes>}`.
 pub const BLOB_KEY: &str = "$blob";
@@ -255,9 +257,7 @@ pub struct HostVTable {
     pub once: unsafe extern "C" fn(ctx: u64, name: RawSlice, listener: Callback) -> u64,
     /// Remove a listener/effect handle previously returned by `on`/`once`/`effect`.
     pub dispose_handle: unsafe extern "C" fn(handle: u64) -> i32,
-    /// Provide a JSON service from the context's fiber (0 on success).
-    pub provide: unsafe extern "C" fn(ctx: u64, name: RawSlice, value: RawSlice) -> i32,
-    /// Replace the value of a service provided by the same fiber (0 on success).
+    /// Set a JSON service declared and owned by the calling fiber (0 on success).
     pub set: unsafe extern "C" fn(ctx: u64, name: RawSlice, value: RawSlice) -> i32,
     /// Set an intercept override for a JSON service as an effect of the
     /// context's fiber (0 on success).

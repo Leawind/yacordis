@@ -10,7 +10,6 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde_json::json;
 use yacordis::prelude::*;
@@ -25,8 +24,7 @@ fn dispose_and_unload_leave_no_stale_context_handles() {
     let artifact = unique_artifact("sweep");
     let component = Loader::load_file(&artifact).expect("load");
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide");
+    common::provide_database(&ctx, "pg://host/test");
 
     // The table starts out clean; dead contexts retain the id of the fiber
     // they belonged to instead of collapsing to an unknown key.
@@ -90,9 +88,7 @@ fn dispose_and_unload_leave_no_stale_context_handles() {
     {
         let third_component = Loader::load_file(&artifact).expect("load third");
         let third_ctx = Context::new();
-        third_ctx
-            .provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-            .expect("provide");
+        common::provide_database(&third_ctx, "pg://host/test");
         let log_path = artifact.with_extension("sweep-work.log");
         let _ = std::fs::remove_file(&log_path);
         let third_handle = third_component

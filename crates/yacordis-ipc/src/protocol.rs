@@ -16,7 +16,7 @@ use yacordis_loader::ComponentManifest;
 use crate::error::IpcError;
 
 /// Current version of the yacordis IPC wire protocol.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Default upper bound on a single frame's payload (`json_len + binary_len`).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -194,6 +194,9 @@ pub fn parse_inject(value: &Value) -> Result<(Vec<String>, Vec<String>), IpcErro
 }
 
 /// Parse a component manifest JSON value.
+///
+/// Each service written with `set` must appear in this component's `provides`.
+/// The host reserves the whole list before invoking the guest.
 ///
 /// Accepts `inject` as:
 /// - omitted / `null`

@@ -7,7 +7,6 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
@@ -31,8 +30,7 @@ fn build_options(target_dir: &Path) -> BuildOptions {
 
 fn context() -> Context {
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide database");
+    common::provide_database(&ctx, "pg://host/test");
     ctx
 }
 

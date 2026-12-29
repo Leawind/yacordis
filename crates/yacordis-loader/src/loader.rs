@@ -23,7 +23,7 @@ pub enum LoadError {
     Library(libloading::Error),
     /// A required cordis export symbol is missing.
     Symbol(&'static str, libloading::Error),
-    /// The component's `yacordis_abi_version` differs from the host's.
+    /// The component's exported or manifest ABI differs from the host's.
     AbiMismatch {
         /// The version the component reported.
         found: u32,
@@ -187,7 +187,7 @@ impl ComponentLibrary {
         unsafe { free_manifest_buffer(manifest_buffer) };
         let doc: Value =
             manifest.ok_or_else(|| LoadError::Manifest("manifest is not JSON".to_owned()))?;
-        let parsed = parse_manifest(&doc);
+        let parsed = parse_manifest(&doc)?;
 
         let apply = unsafe {
             library
@@ -414,16 +414,42 @@ impl ComponentLibrary {
     }
 }
 
-/// Parse the JSON manifest shape emitted by
-/// [`yacordis_component_api::__manifest`]. Missing fields (including
-/// `provides` in older manifests) read as empty.
-pub(crate) fn parse_manifest(doc: &Value) -> ComponentManifest {
-    ComponentManifest {
-        name: doc["name"].as_str().map(str::to_owned),
-        required: string_list(&doc["inject"]["required"]),
-        optional: string_list(&doc["inject"]["optional"]),
-        provides: string_list(&doc["provides"]),
+/// Both library exports and child installs must declare their service names.
+pub(crate) fn parse_manifest(doc: &Value) -> Result<ComponentManifest, LoadError> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        abi: u32,
+        name: Option<String>,
+        inject: Dependencies,
+        provides: Vec<String>,
     }
+
+    #[derive(serde::Deserialize)]
+    struct Dependencies {
+        required: Vec<String>,
+        optional: Vec<String>,
+    }
+
+    // Struct deserialization also accepts positional arrays. The ABI requires
+    // named fields for both the manifest and the dependency declaration.
+    if !doc.is_object() || !doc["inject"].is_object() {
+        return Err(LoadError::Manifest(
+            "expected a manifest object with an inject object".to_owned(),
+        ));
+    }
+    let manifest = <Manifest as serde::Deserialize>::deserialize(doc)
+        .map_err(|err| LoadError::Manifest(err.to_string()))?;
+    if manifest.abi != ABI_VERSION {
+        return Err(LoadError::AbiMismatch {
+            found: manifest.abi,
+        });
+    }
+    Ok(ComponentManifest {
+        name: manifest.name,
+        required: manifest.inject.required,
+        optional: manifest.inject.optional,
+        provides: manifest.provides,
+    })
 }
 
 pub(crate) fn inject_of(parsed: &ComponentManifest) -> yacordis::Inject {
@@ -435,18 +461,6 @@ pub(crate) fn inject_of(parsed: &ComponentManifest) -> yacordis::Inject {
         inject = inject.opt(name.clone());
     }
     inject
-}
-
-fn string_list(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .map(|array| {
-            array
-                .iter()
-                .filter_map(|entry| entry.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Options for [`Loader::build`].
@@ -1028,26 +1042,35 @@ mod tests {
     }
 
     #[test]
-    fn parse_manifest_reads_provides_and_defaults_older_manifests_to_empty() {
-        let full = parse_manifest(&serde_json::json!({
+    fn manifest_requires_a_current_abi_and_explicit_service_declarations() {
+        let mut doc = serde_json::json!({
+            "abi": ABI_VERSION,
             "name": "demo",
             "inject": { "required": ["database"], "optional": ["cache"] },
             "provides": ["greeter", "greeter/extra"],
-        }));
+        });
+        let full = parse_manifest(&doc).expect("valid manifest");
         assert_eq!(full.name.as_deref(), Some("demo"));
         assert_eq!(full.required, ["database"]);
         assert_eq!(full.optional, ["cache"]);
         assert_eq!(full.provides, ["greeter", "greeter/extra"]);
 
-        let older = parse_manifest(&serde_json::json!({
-            "name": "legacy",
-            "inject": { "required": [] },
-        }));
-        assert!(older.required.is_empty());
-        assert!(
-            older.provides.is_empty(),
-            "missing provides defaults to empty"
-        );
+        doc["abi"] = serde_json::json!(9);
+        assert!(matches!(
+            parse_manifest(&doc),
+            Err(LoadError::AbiMismatch { found: 9 })
+        ));
+        doc["abi"] = serde_json::json!(ABI_VERSION);
+        doc["provides"] = serde_json::json!(["greeter", null]);
+        assert!(matches!(parse_manifest(&doc), Err(LoadError::Manifest(_))));
+        doc.as_object_mut().unwrap().remove("provides");
+        assert!(matches!(parse_manifest(&doc), Err(LoadError::Manifest(_))));
+        doc["provides"] = serde_json::json!([]);
+        assert!(parse_manifest(&doc).unwrap().provides.is_empty());
+        doc["inject"] = serde_json::json!([[], []]);
+        assert!(matches!(parse_manifest(&doc), Err(LoadError::Manifest(_))));
+        doc["inject"] = serde_json::json!({});
+        assert!(matches!(parse_manifest(&doc), Err(LoadError::Manifest(_))));
     }
 
     #[test]

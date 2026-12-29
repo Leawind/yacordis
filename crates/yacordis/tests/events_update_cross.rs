@@ -58,6 +58,9 @@ impl Probe {
 }
 
 impl Component for Probe {
+    fn provides(&self) -> Vec<String> {
+        vec!["probe/svc".into()]
+    }
     fn name(&self) -> Option<&str> {
         Some("probe")
     }
@@ -69,7 +72,7 @@ impl Component for Probe {
     fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
         self.body_runs.fetch_add(1, Ordering::SeqCst);
         self.seen.lock().unwrap().push(config.clone());
-        ctx.provide("probe/svc", Arc::new(config.clone()))?;
+        ctx.set("probe/svc", Arc::new(config.clone()))?;
         let disposed = self.disposed.clone();
         ctx.effect("probe-body", move |_| {
             Ok(Some(Box::new(move || {

@@ -20,7 +20,7 @@
 //! The [`Component`] / [`AsyncComponent`] traits plus [`Context`] mirror the
 //! shape of the native `yacordis::Component` API, so a component source looks
 //! the same either way; [`register_component!`] (sync) and
-//! [`register_async_component!`] (ABI v9 async) generate the exported symbols.
+//! [`register_async_component!`] (async) generate the exported symbols.
 //!
 //! # Authoring a component
 //!
@@ -32,8 +32,11 @@
 //! impl Component for Greeter {
 //!     fn name(&self) -> Option<&str> { Some("greeter") }
 //!     fn inject(&self) -> Inject { Inject::required(&["database"]) }
+//!     fn provides(&self) -> Vec<String> { vec!["greeter".to_owned()] }
 //!     fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
 //!         let greeting = config["greeting"].as_str().unwrap_or("hello").to_owned();
+//!         ctx.set("greeter", json!({ "greeting": greeting }))
+//!             .map_err(ComponentError::new)?;
 //!         ctx.on("greet", move |_, args| {
 //!             Some(serde_json::json!({ "text": format!("{greeting}, {}!", args["who"]) }))
 //!         }).map_err(ComponentError::new)?;
@@ -141,7 +144,7 @@ macro_rules! register_component {
 }
 
 /// Generate the exported symbols for an [`AsyncComponent`] (`cdylib` using
-/// ABI v9 async poll/waker bridge).
+/// the async poll/waker bridge).
 #[macro_export]
 macro_rules! register_async_component {
     ($component:expr) => {

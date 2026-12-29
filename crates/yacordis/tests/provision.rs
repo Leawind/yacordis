@@ -44,6 +44,111 @@ impl Component for Provider {
 }
 
 #[test]
+fn writes_cannot_create_a_reservation_or_borrow_one_from_another_scope() {
+    let root = Context::new();
+    assert!(matches!(
+        root.set("db", Arc::new(1)),
+        Err(CordisError::NotProvided { .. })
+    ));
+    let invalid = root
+        .component(
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.set("db", Arc::new(0))?;
+                Ok(())
+            },
+            Value::Null,
+        )
+        .unwrap();
+    assert_eq!(invalid.state(), FiberState::Failed);
+    assert!(!root.has("db"));
+
+    let (tx, rx) = mpsc::channel();
+    let first = root
+        .provide(&["db", "db"], move |ctx| {
+            tx.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let owner = rx.try_recv().unwrap();
+    assert!(!root.has("db"));
+    assert!(matches!(
+        root.set("db", Arc::new(0)),
+        Err(CordisError::ForeignService { .. })
+    ));
+    assert!(matches!(
+        owner.isolate("db").set("db", Arc::new(0)),
+        Err(CordisError::NotProvided { .. })
+    ));
+    let waiter = root
+        .provide(&["db"], |ctx| {
+            ctx.set("db", Arc::new(3))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(waiter.snapshot().conflicts, ["db"]);
+    let inner = owner
+        .effect("set the value", |ctx| {
+            ctx.set("db", Arc::new(1))?;
+            ctx.set("db", Arc::new(2))?;
+            Ok(())
+        })
+        .unwrap();
+    inner.dispose();
+    assert_eq!(*root.get::<i32>("db").unwrap(), 2);
+    assert_eq!(waiter.state(), FiberState::Pending);
+    first.dispose();
+    assert_eq!(waiter.state(), FiberState::Active);
+    assert!(matches!(
+        owner.set("db", Arc::new(4)),
+        Err(CordisError::InactiveContext { .. })
+    ));
+    assert_eq!(*root.get::<i32>("db").unwrap(), 3);
+    waiter.dispose();
+    invalid.dispose();
+}
+
+#[test]
+fn overlapping_declarations_include_optional_injections_and_never_register() {
+    let ctx = Context::new();
+    for deps in [Inject::required(&["db"]), Inject::optional(&["db"])] {
+        let err = ctx
+            .inject_provide(deps, &["cache", "db"], |_| panic!("invalid setup ran"))
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot inject and provide"));
+        assert!(ctx.installed_components().is_empty());
+    }
+    let provider = ctx.provide(&["db", "cache"], |_| Ok(())).unwrap();
+    assert!(provider.is_active());
+    provider.dispose();
+}
+
+#[test]
+fn child_providers_are_owned_by_the_installing_effect() {
+    let root = Context::new();
+    let outer = root
+        .effect("temporary provider", |ctx| {
+            ctx.provide(&["temp"], |provider| {
+                provider.set("temp", Arc::new(1))?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let next = root
+        .provide(&["temp"], |provider| {
+            provider.set("temp", Arc::new(2))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(*root.get::<i32>("temp").unwrap(), 1);
+    assert_eq!(next.state(), FiberState::Pending);
+    outer.dispose();
+    assert_eq!(*root.get::<i32>("temp").unwrap(), 2);
+    next.dispose();
+    assert!(!root.has("temp"));
+}
+
+#[test]
 fn requests_are_atomic_and_snapshots_report_live_conflicts_in_declaration_order() {
     let ctx = Context::new();
     let a = ctx.component_dyn(provider(&["a"]), json!("first")).unwrap();
@@ -133,8 +238,8 @@ fn waiting_for_dependencies_reserves_names_and_skips_blocked_competitors() {
         .unwrap();
     assert_eq!(owner.snapshot().missing, ["missing"]);
     assert!(matches!(
-        ctx.provide("a", Arc::new(0)),
-        Err(CordisError::ServiceConflict { .. })
+        ctx.set("a", Arc::new(0)),
+        Err(CordisError::ForeignService { .. })
     ));
     let b = ctx.component_dyn(provider(&["b"]), json!("b")).unwrap();
     let both = ctx
@@ -262,7 +367,7 @@ fn replacement_keeps_the_old_reservation_through_its_last_disposer() {
                         .unwrap();
                 })))
             })?;
-            ctx.provide("a", Arc::new(0u8))?;
+            ctx.set("a", Arc::new(0u8))?;
             Ok(())
         }
     }
@@ -308,7 +413,14 @@ impl ServiceSpec for Count {
 #[test]
 fn typed_requirements_track_type_changes_while_dynamic_consumers_remain_compatible() {
     let ctx = Context::new();
-    ctx.provide("count", Arc::new(10u64)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    ctx.provide(&["count"], move |owner| {
+        owner.set("count", Arc::new(10u64))?;
+        tx.send(owner.clone()).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let owner = rx.try_recv().unwrap();
     let typed = ctx
         .inject(Inject::new().req_service::<Count>(), |ctx| {
             assert!(ctx.service::<Count>().is_some());
@@ -320,9 +432,9 @@ fn typed_requirements_track_type_changes_while_dynamic_consumers_remain_compatib
         .unwrap();
     assert_eq!(typed.snapshot().missing, ["count"]);
     assert!(dynamic.is_active());
-    ctx.set_service::<Count>(Arc::new(10)).unwrap();
+    owner.set_service::<Count>(Arc::new(10)).unwrap();
     assert!(typed.is_active());
-    ctx.set("count", Arc::new(10u64)).unwrap();
+    owner.set("count", Arc::new(10u64)).unwrap();
     assert_eq!(typed.state(), FiberState::Pending);
     assert!(dynamic.is_active());
 }
@@ -431,7 +543,11 @@ impl Service for Guard {
 #[test]
 fn checks_use_the_requesting_context_and_notifications_stay_in_their_realm() {
     let root = Context::new();
-    root.provide("permit", Arc::new(true)).unwrap();
+    root.provide(&["permit"], |c| {
+        c.set("permit", Arc::new(true))?;
+        Ok(())
+    })
+    .unwrap();
     let inside = root.isolate("guard");
     let guard = Arc::new(Guard::default());
     let owner = root.register_service(guard.clone(), Value::Null).unwrap();

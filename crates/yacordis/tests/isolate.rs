@@ -3,11 +3,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use yacordis::prelude::*;
 
-fn provider(uri: &'static str) -> Arc<dyn Component> {
-    Arc::new(move |ctx: &Context, _config: &Value| -> ComponentResult {
-        ctx.provide("database", Arc::new(json!({ "uri": uri })))?;
-        Ok(())
-    })
+fn db_provider(uri: &'static str) -> Arc<dyn Component> {
+    Arc::new(provider(
+        &["database"],
+        move |ctx: &Context, _config: &Value| -> ComponentResult {
+            ctx.set("database", Arc::new(json!({ "uri": uri })))?;
+            Ok(())
+        },
+    ))
 }
 
 #[test]
@@ -15,7 +18,7 @@ fn isolated_subtrees_get_their_own_service_instances() {
     let ctx = Context::new();
 
     let global_db = ctx
-        .component_dyn(provider("global"), json!(null))
+        .component_dyn(db_provider("global"), json!(null))
         .expect("global");
     assert!(global_db.is_active());
     assert_eq!(
@@ -25,7 +28,7 @@ fn isolated_subtrees_get_their_own_service_instances() {
 
     let isolated = ctx.isolate("database");
     let local_db = isolated
-        .component_dyn(provider("local"), json!(null))
+        .component_dyn(db_provider("local"), json!(null))
         .expect("local");
     assert!(local_db.is_active());
 
@@ -73,7 +76,7 @@ fn notify_never_crosses_isolation_groups() {
     assert_eq!(consumer_b.state(), FiberState::Pending);
 
     let db_a = subtree_a
-        .component_dyn(provider("a"), json!(null))
+        .component_dyn(db_provider("a"), json!(null))
         .expect("db a");
     assert!(consumer_a.is_active());
     assert_eq!(
@@ -86,7 +89,7 @@ fn notify_never_crosses_isolation_groups() {
     assert_eq!(consumer_a.state(), FiberState::Pending);
 
     let db_b = subtree_b
-        .component_dyn(provider("b"), json!(null))
+        .component_dyn(db_provider("b"), json!(null))
         .expect("db b");
     assert!(consumer_b.is_active());
     assert_eq!(consumer_a.state(), FiberState::Pending);
@@ -98,24 +101,32 @@ fn conflicts_apply_within_one_isolation_group() {
     let ctx = Context::new();
 
     let first = ctx
-        .component_dyn(provider("one"), json!(null))
+        .component_dyn(db_provider("one"), json!(null))
         .expect("first");
     assert!(first.is_active());
 
-    // Same name, same (default) isolation group: the second install fails.
+    // The owner holds the claim until disposal.
     let second = ctx
-        .component_dyn(provider("two"), json!(null))
+        .component_dyn(db_provider("two"), json!(null))
         .expect("handle");
-    assert_eq!(second.state(), FiberState::Failed);
+    assert_eq!(second.state(), FiberState::Pending);
+    assert_eq!(second.snapshot().conflicts, ["database"]);
 
     // A derived isolate is a different group: it works there.
     let isolated = ctx.isolate("database");
     let third = isolated
-        .component_dyn(provider("three"), json!(null))
+        .component_dyn(db_provider("three"), json!(null))
         .expect("third");
     assert!(third.is_active());
     assert_eq!(
         isolated.get::<Value>("database").expect("isolated")["uri"],
+        json!("three")
+    );
+    first.dispose();
+    assert!(second.is_active());
+    assert_eq!(ctx.get::<Value>("database").unwrap()["uri"], json!("two"));
+    assert_eq!(
+        isolated.get::<Value>("database").unwrap()["uri"],
         json!("three")
     );
 }
@@ -136,7 +147,7 @@ fn isolation_composes_with_the_ffi_channel() {
         .expect("consumer");
 
     let handle = isolated
-        .component_dyn(provider("isolated"), json!(null))
+        .component_dyn(db_provider("isolated"), json!(null))
         .expect("install");
     assert!(consumer.is_active());
     assert!(isolated.get_raw("database").is_some());
@@ -163,7 +174,10 @@ fn derived_views_keep_json_and_typed_intercepts_with_their_service_key() {
     let b = root.isolate("database").isolate("options");
     for scope in [&root, &a, &b] {
         scope
-            .provide("database", Arc::new(json!({"port": 80})))
+            .provide(&["database"], |c| {
+                c.set("database", Arc::new(json!({"port": 80})))?;
+                Ok(())
+            })
             .unwrap();
     }
     let layer = a
@@ -242,7 +256,7 @@ fn service_events_stay_in_their_isolation_group() {
     // A provide inside the isolated group: the shared observer must not
     // see it, the group's own observer must.
     let local_db = isolated
-        .component_dyn(provider("local"), json!(null))
+        .component_dyn(db_provider("local"), json!(null))
         .expect("local db");
     assert!(local_db.is_active());
     assert!(
@@ -265,10 +279,13 @@ fn service_events_stay_in_their_isolation_group() {
     seen_from_shared.lock().unwrap().clear();
     seen_from_group.lock().unwrap().clear();
     ctx.component_dyn(
-        Arc::new(|ctx: &Context, _: &Value| -> ComponentResult {
-            ctx.provide("other", Arc::new(json!({})))?;
-            Ok(())
-        }),
+        Arc::new(provider(
+            &["other"],
+            |ctx: &Context, _: &Value| -> ComponentResult {
+                ctx.set("other", Arc::new(json!({})))?;
+                Ok(())
+            },
+        )),
         json!(null),
     )
     .expect("shared provider");
@@ -341,7 +358,7 @@ fn derived_isolate_contexts_on_one_fiber_keep_service_events_scoped() {
     // Both derived contexts share the root fiber; only their registration
     // context's isolate map may decide which service events they observe.
     let local_a = group_a
-        .component_dyn(provider("a"), json!(null))
+        .component_dyn(db_provider("a"), json!(null))
         .expect("group a provider");
     assert!(local_a.is_active());
     assert!(a_on.lock().unwrap().contains(&"database".to_owned()));
@@ -358,7 +375,7 @@ fn derived_isolate_contexts_on_one_fiber_keep_service_events_scoped() {
     a_on.lock().unwrap().clear();
     a_legacy.lock().unwrap().clear();
     let local_b = group_b
-        .component_dyn(provider("b"), json!(null))
+        .component_dyn(db_provider("b"), json!(null))
         .expect("group b provider");
     assert!(local_b.is_active());
     assert!(

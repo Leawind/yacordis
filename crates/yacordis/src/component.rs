@@ -147,7 +147,7 @@ pub trait Component: Send + Sync + 'static {
     /// Reserve these services together in this fiber's isolation groups.
     /// Conflicts keep the fiber pending until every name is free. Ownership
     /// survives validation, failure and restart, but each execution publishes
-    /// the value with [`Context::provide`] or [`Context::set`]. A name cannot
+    /// the value with [`Context::set`]. A name cannot
     /// also be injected by this fiber.
     fn provides(&self) -> Vec<String> {
         Vec::new()
@@ -345,23 +345,48 @@ impl<C: TypedComponent> Component for TypedAdapter<C> {
     }
 }
 
-/// A component that only depends on services:
-/// `ctx.inject(Inject::required(&["database"]), |ctx| { … })`.
-pub(crate) struct InjectClosure<F> {
-    pub(crate) inject: Inject,
-    pub(crate) f: F,
+/// Create a config-aware closure component that reserves a group of services.
+/// Use [`Context::provide`] to install a callback directly without a config.
+pub fn provider<F>(names: &[&str], f: F) -> impl Component
+where
+    F: Fn(&Context, &Value) -> ComponentResult + Send + Sync + 'static,
+{
+    DeclaredComponent::new(Inject::none(), names, f)
 }
 
-impl<F> Component for InjectClosure<F>
+pub(crate) struct DeclaredComponent<F> {
+    inject: Inject,
+    provides: Vec<String>,
+    f: F,
+}
+
+impl<F> DeclaredComponent<F>
 where
-    F: Fn(&Context) -> ComponentResult + Send + Sync + 'static,
+    F: Fn(&Context, &Value) -> ComponentResult + Send + Sync + 'static,
+{
+    pub(crate) fn new(inject: Inject, names: &[&str], f: F) -> Self {
+        Self {
+            inject,
+            provides: names.iter().map(|name| (*name).to_owned()).collect(),
+            f,
+        }
+    }
+}
+
+impl<F> Component for DeclaredComponent<F>
+where
+    F: Fn(&Context, &Value) -> ComponentResult + Send + Sync + 'static,
 {
     fn inject(&self) -> Inject {
         self.inject.clone()
     }
 
-    fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
-        (self.f)(ctx)
+    fn provides(&self) -> Vec<String> {
+        self.provides.clone()
+    }
+
+    fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
+        (self.f)(ctx, config)
     }
 }
 

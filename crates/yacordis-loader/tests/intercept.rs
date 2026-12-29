@@ -24,10 +24,12 @@ fn read_cfg(ctx: &Context) -> serde_json::Value {
 fn intercept_is_an_effect_visible_to_the_component_and_reverted_on_restart() {
     let component = Loader::load_file(unique_artifact("effects")).expect("load demo component");
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide database");
-    ctx.provide("cfg", Arc::new(json!({ "host": "localhost", "port": 80 })))
-        .expect("provide cfg");
+    common::provide_database(&ctx, "pg://host/test");
+    ctx.provide(&["cfg"], |ctx| {
+        ctx.set("cfg", Arc::new(json!({ "host": "localhost", "port": 80 })))?;
+        Ok(())
+    })
+    .expect("install cfg provider");
 
     let handle = component
         .install(

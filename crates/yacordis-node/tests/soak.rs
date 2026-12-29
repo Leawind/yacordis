@@ -224,7 +224,7 @@ fn repeated_node_ipc_cycles_keep_memory_cpu_blobs_and_objects_stable() {
 export const name = 'soak-v1'
 export const provides = ['soak-svc']
 export function apply(ctx, config) {
-  ctx.provideService('soak-svc', {
+  ctx.setRpc('soak-svc', {
     async echo(n) {
       return { ver: 1, n, tag: config.tag }
     },
@@ -243,7 +243,7 @@ export function apply(ctx, config) {
 export const name = 'soak-v2'
 export const provides = ['soak-svc']
 export function apply(ctx, config) {
-  ctx.provideService('soak-svc', {
+  ctx.setRpc('soak-svc', {
     async echo(n) {
       return { ver: 2, n, tag: config.tag }
     },

@@ -13,6 +13,10 @@ impl AsyncComponent for AsyncDemo {
         Some("async-demo")
     }
 
+    fn provides(&self) -> Vec<String> {
+        vec!["async_ready".to_owned()]
+    }
+
     fn apply(
         &self,
         ctx: Context,
@@ -101,7 +105,7 @@ impl AsyncComponent for AsyncDemo {
                 .map_err(ComponentError::new)?;
             }
 
-            ctx.provide("async_ready", json!({ "status": "active" }))
+            ctx.set("async_ready", json!({ "status": "active" }))
                 .map_err(ComponentError::new)?;
             Ok(())
         })

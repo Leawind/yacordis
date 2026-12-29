@@ -9,7 +9,6 @@
 mod common;
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -18,8 +17,7 @@ use yacordis_loader::{LoadError, Loader};
 
 fn context() -> Context {
     let ctx = Context::new();
-    ctx.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
-        .expect("provide database");
+    common::provide_database(&ctx, "pg://host/test");
     ctx
 }
 

@@ -116,20 +116,23 @@ fn dependents_follow_their_provider_through_install_cycles() {
         uri: String,
     }
 
-    let provider = {
+    let database: Arc<dyn Component> = Arc::new({
         let log = log.clone();
-        move |ctx: &Context, config: &Value| -> ComponentResult {
-            let uri = config["uri"].as_str().unwrap_or_default().to_owned();
-            let log = log.clone();
-            ctx.effect("provider/tracker", move |_| {
-                push(&log, "provider:live");
+        provider(
+            &["database"],
+            move |ctx: &Context, config: &Value| -> ComponentResult {
+                let uri = config["uri"].as_str().unwrap_or_default().to_owned();
                 let log = log.clone();
-                Ok(Some(dispose_log(&log, "provider:gone")))
-            })?;
-            ctx.provide("database", Arc::new(Database { uri }))?;
-            Ok(())
-        }
-    };
+                ctx.effect("provider/tracker", move |_| {
+                    push(&log, "provider:live");
+                    let log = log.clone();
+                    Ok(Some(dispose_log(&log, "provider:gone")))
+                })?;
+                ctx.set("database", Arc::new(Database { uri }))?;
+                Ok(())
+            },
+        )
+    });
 
     struct ConsumerComponent(Log);
     impl Component for ConsumerComponent {
@@ -159,9 +162,8 @@ fn dependents_follow_their_provider_through_install_cycles() {
     assert_eq!(consumer_fiber.state(), FiberState::Pending);
     assert!(logged(&log).is_empty());
 
-    let provider_arc = Arc::new(provider.clone()) as Arc<dyn Component>;
     let provider_fiber = ctx
-        .component_dyn(provider_arc, json!({"uri": "pg://x"}))
+        .component_dyn(database.clone(), json!({"uri": "pg://x"}))
         .expect("install provider");
     assert!(provider_fiber.is_active());
     assert!(consumer_fiber.is_active());
@@ -180,10 +182,7 @@ fn dependents_follow_their_provider_through_install_cycles() {
     );
 
     let again = ctx
-        .component_dyn(
-            Arc::new(provider.clone()) as Arc<dyn Component>,
-            json!({"uri": "pg://y"}),
-        )
+        .component_dyn(database, json!({"uri": "pg://y"}))
         .expect("reinstall provider");
     assert!(consumer_fiber.is_active());
     assert!(logged(&log).contains(&"consumer:live(pg://y)".to_owned()));
@@ -206,13 +205,10 @@ fn optional_dependencies_do_not_block() {
     assert!(handle.is_active());
 
     let provider = ctx
-        .component(
-            |ctx: &Context, _cfg: &Value| -> ComponentResult {
-                ctx.provide("assets", Arc::new(Assets))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["assets"], |ctx| {
+            ctx.set("assets", Arc::new(Assets))?;
+            Ok(())
+        })
         .expect("install assets");
     assert!(ctx.has("assets"));
     provider.dispose();
@@ -224,8 +220,15 @@ fn optional_dependencies_do_not_block() {
 fn service_access_channels_and_set_rules() {
     let ctx = Context::new();
 
-    ctx.provide("root-svc", Arc::new(42_u32))
-        .expect("root provide");
+    let (owner_tx, owner_rx) = std::sync::mpsc::channel();
+    let first = ctx
+        .provide(&["root-svc"], move |c| {
+            c.set("root-svc", Arc::new(42_u32))?;
+            owner_tx.send(c.clone()).unwrap();
+            Ok(())
+        })
+        .expect("install owner");
+    let owner = owner_rx.try_recv().unwrap();
     assert_eq!(ctx.get::<u32>("root-svc").map(|v| *v), Some(42));
     assert_eq!(ctx.get::<String>("root-svc"), None, "type mismatch -> None");
     assert!(ctx.has("root-svc"));
@@ -234,7 +237,8 @@ fn service_access_channels_and_set_rules() {
         ctx.set("missing", Arc::new(1_u32)),
         Err(CordisError::NotProvided { .. })
     ));
-    ctx.set("root-svc", Arc::new(43_u32))
+    owner
+        .set("root-svc", Arc::new(43_u32))
         .expect("set own service");
     assert_eq!(ctx.get::<u32>("root-svc").map(|v| *v), Some(43));
 
@@ -251,16 +255,16 @@ fn service_access_channels_and_set_rules() {
     assert!(other.is_active());
 
     let dupe = ctx
-        .component(
-            |ctx: &Context, _cfg: &Value| -> ComponentResult {
-                ctx.provide_raw("root-svc", Arc::new(1_u32))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["root-svc"], |ctx| {
+            ctx.set("root-svc", Arc::new(1_u32))?;
+            Ok(())
+        })
         .expect("install");
-    assert_eq!(dupe.state(), FiberState::Failed);
-    assert!(dupe.error().is_some());
+    assert_eq!(dupe.state(), FiberState::Pending);
+    assert_eq!(dupe.snapshot().conflicts, ["root-svc"]);
+    first.dispose();
+    assert!(dupe.is_active());
+    assert_eq!(ctx.get::<u32>("root-svc").map(|v| *v), Some(1));
 }
 
 #[test]
@@ -374,27 +378,30 @@ fn update_restarts_and_clears_failures() {
     }
     let broker = {
         let log = log.clone();
-        move |ctx: &Context, config: &Value| -> ComponentResult {
-            let url = config["url"].as_str().ok_or_else(|| {
-                ComponentError::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "missing url",
-                ))
-            })?;
-            let log = log.clone();
-            let url_for_effect = url.to_owned();
-            ctx.effect("broker", move |_| {
-                push(&log, &format!("broker:live({url_for_effect})"));
-                Ok(Some(dispose_log(&log, "broker:down")))
-            })?;
-            ctx.provide(
-                "broker",
-                Arc::new(Broker {
-                    url: url.to_owned(),
-                }),
-            )?;
-            Ok(())
-        }
+        provider(
+            &["broker"],
+            move |ctx: &Context, config: &Value| -> ComponentResult {
+                let url = config["url"].as_str().ok_or_else(|| {
+                    ComponentError::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "missing url",
+                    ))
+                })?;
+                let log = log.clone();
+                let url_for_effect = url.to_owned();
+                ctx.effect("broker", move |_| {
+                    push(&log, &format!("broker:live({url_for_effect})"));
+                    Ok(Some(dispose_log(&log, "broker:down")))
+                })?;
+                ctx.set(
+                    "broker",
+                    Arc::new(Broker {
+                        url: url.to_owned(),
+                    }),
+                )?;
+                Ok(())
+            },
+        )
     };
 
     let fiber = ctx
@@ -436,26 +443,32 @@ fn multiple_instances_are_independent() {
         #[allow(dead_code)]
         id: u32,
     }
-    let worker = |ctx: &Context, config: &Value| -> ComponentResult {
-        ctx.provide(
-            "worker",
-            Arc::new(Worker {
-                id: config["id"].as_u64().unwrap_or(0) as u32,
-            }),
-        )?;
-        Ok(())
-    };
+    let worker = provider(
+        &["worker"],
+        |ctx: &Context, config: &Value| -> ComponentResult {
+            ctx.set(
+                "worker",
+                Arc::new(Worker {
+                    id: config["id"].as_u64().unwrap_or(0) as u32,
+                }),
+            )?;
+            Ok(())
+        },
+    );
 
     let a = ctx.component(worker, json!({"id": 1})).expect("a");
-    let worker2 = |ctx: &Context, config: &Value| -> ComponentResult {
-        ctx.provide(
-            "worker2",
-            Arc::new(Worker {
-                id: config["id"].as_u64().unwrap_or(0) as u32,
-            }),
-        )?;
-        Ok(())
-    };
+    let worker2 = provider(
+        &["worker2"],
+        |ctx: &Context, config: &Value| -> ComponentResult {
+            ctx.set(
+                "worker2",
+                Arc::new(Worker {
+                    id: config["id"].as_u64().unwrap_or(0) as u32,
+                }),
+            )?;
+            Ok(())
+        },
+    );
     let _ = ctx.component(worker2, json!({"id": 2})).expect("b");
 
     assert!(a.is_active());
@@ -480,7 +493,11 @@ fn inject_sugar_gates_on_dependencies() {
     assert_eq!(handle.state(), FiberState::Pending);
     assert!(!*gate.lock().unwrap());
 
-    ctx.provide("gate", Arc::new(true)).expect("provide gate");
+    ctx.provide(&["gate"], |c| {
+        c.set("gate", Arc::new(true))?;
+        Ok(())
+    })
+    .expect("provide gate");
     assert!(handle.is_active());
     assert!(*gate.lock().unwrap());
 }
@@ -492,14 +509,11 @@ fn reentrant_registration_from_listeners_and_bodies() {
     let installer = ctx
         .on("boot", |ctx: &Context, _| {
             let inner = ctx
-                .component(
-                    |ctx: &Context, _cfg: &Value| -> ComponentResult {
-                        ctx.provide("inner-svc", Arc::new("inner".to_owned()))?;
-                        ctx.on("inner-evt", |_, _| Some(json!("inner-listener")))?;
-                        Ok(())
-                    },
-                    json!(null),
-                )
+                .provide(&["inner-svc"], |ctx| {
+                    ctx.set("inner-svc", Arc::new("inner".to_owned()))?;
+                    ctx.on("inner-evt", |_, _| Some(json!("inner-listener")))?;
+                    Ok(())
+                })
                 .expect("inner install");
             assert!(inner.is_active());
             None
@@ -611,13 +625,10 @@ fn internal_events_report_lifecycle() {
 
     struct S;
     let svc = ctx
-        .component(
-            |ctx: &Context, _cfg: &Value| -> ComponentResult {
-                ctx.provide("svc", Arc::new(S))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["svc"], |ctx| {
+            ctx.set("svc", Arc::new(S))?;
+            Ok(())
+        })
         .expect("install svc");
     svc.dispose();
 
@@ -783,24 +794,21 @@ fn required_dependency_gates_on_provider_activation() {
     let runs_for_body = runs.clone();
     let child_state = child_state_at_install.clone();
     let parent = ctx
-        .component(
-            move |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("svc", Arc::new(json!({ "v": 1 })))?;
-                // The provider is mid-body (still Pending): a required
-                // dependency must not count as satisfied yet.
-                let runs_inner = runs_for_body.clone();
-                let child = ctx.inject(Inject::required(&["svc"]), move |ctx| {
-                    runs_inner
-                        .lock()
-                        .unwrap()
-                        .push(ctx.get::<Value>("svc").is_some());
-                    Ok(())
-                })?;
-                *child_state.lock().unwrap() = Some(child.state());
+        .provide(&["svc"], move |ctx| {
+            ctx.set("svc", Arc::new(json!({ "v": 1 })))?;
+            // The provider is mid-body (still Pending): a required
+            // dependency must not count as satisfied yet.
+            let runs_inner = runs_for_body.clone();
+            let child = ctx.inject(Inject::required(&["svc"]), move |ctx| {
+                runs_inner
+                    .lock()
+                    .unwrap()
+                    .push(ctx.get::<Value>("svc").is_some());
                 Ok(())
-            },
-            json!(null),
-        )
+            })?;
+            *child_state.lock().unwrap() = Some(child.state());
+            Ok(())
+        })
         .expect("install parent");
 
     assert!(parent.is_active());

@@ -41,7 +41,10 @@ fn separate_runtimes_never_share_the_root_scope() {
     let b = Context::new();
     a.effect("owned by a", |_| {
         b.on("probe", |_, _| Some(Value::Bool(true)))?;
-        b.provide("db", Arc::new(1_u8))?;
+        b.provide(&["db"], |c| {
+            c.set("db", Arc::new(1_u8))?;
+            Ok(())
+        })?;
         Ok(())
     })
     .unwrap()
@@ -341,15 +344,12 @@ fn service_held_emitter_registers_under_the_subscriber_owner() {
     let log: Log = Arc::default();
     let slot_for_provider = slot.clone();
     let provider = ctx
-        .component(
-            move |ctx: &Context, _: &Value| -> ComponentResult {
-                let emitter = EventEmitter::new(ctx);
-                *slot_for_provider.lock().unwrap() = Some(emitter.clone());
-                ctx.provide_raw("emitter", Arc::new(emitter))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["emitter"], move |ctx| {
+            let emitter = EventEmitter::new(ctx);
+            *slot_for_provider.lock().unwrap() = Some(emitter.clone());
+            ctx.set("emitter", Arc::new(emitter))?;
+            Ok(())
+        })
         .expect("install provider");
     let emitter = slot.lock().unwrap().clone().expect("held emitter");
 
@@ -653,13 +653,10 @@ fn host_scoped_events_do_not_collide_with_global_names() {
         .expect("host service listener");
 
     let provider = ctx
-        .component(
-            |ctx: &Context, _: &Value| -> ComponentResult {
-                ctx.provide("svc", Arc::new(json!(1)))?;
-                Ok(())
-            },
-            json!(null),
-        )
+        .provide(&["svc"], |ctx| {
+            ctx.set("svc", Arc::new(json!(1)))?;
+            Ok(())
+        })
         .expect("install provider");
     let service_events = logged(&log);
     assert!(

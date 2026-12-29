@@ -30,8 +30,12 @@ impl Component for DemoComponent {
         }
 
         // A JSON service, visible to the host and to other components.
-        ctx.provide("greeter", json!({ "greeting": greeting }))
+        ctx.set("greeter", json!({ "greeting": greeting }))
             .map_err(ComponentError::new)?;
+        if config["undeclared"].as_bool().unwrap_or(false) {
+            ctx.set("undeclared", json!(true))
+                .map_err(ComponentError::new)?;
+        }
 
         // Optional service intercept layers: registered as effects of this
         // fiber, so update/restart/dispose reverts them.
@@ -107,13 +111,10 @@ impl Component for DemoComponent {
         // Child component install: exercises the component-code install
         // path (a nested adapter on the same lease, tracked for unload).
         if config["child"].as_bool().unwrap_or(false) {
-            ctx.component(
-                |ctx: &Context, _: &Value| -> ComponentResult {
-                    ctx.provide("greeter/child", json!({ "from": "child" }))
-                        .map_err(ComponentError::new)
-                },
-                &json!(null),
-            )
+            ctx.provide(&["greeter/child"], |ctx| {
+                ctx.set("greeter/child", json!({ "from": "child" }))
+                    .map_err(ComponentError::new)
+            })
             .map_err(ComponentError::new)?;
         }
 
