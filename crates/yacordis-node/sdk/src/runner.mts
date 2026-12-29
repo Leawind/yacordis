@@ -51,7 +51,7 @@ interface PendingReply {
 
 interface InvokeStore {
   frameId: number
-  signal: AbortSignal
+  controller: AbortController
   pendingOps: Promise<unknown>[]
   callerCtx: Context | undefined
 }
@@ -149,7 +149,7 @@ class GuestRuntime {
   #nextCtxId = 2
   #pendingReplies = new Map<number, PendingReply>()
   #callbacks = new Map<number, unknown>()
-  #frameControllers = new Map<number, AbortController>()
+  #frames = new Map<number, InvokeStore>()
   #ctxControllers = new Map<number, AbortController>()
   #rootComponent: NormalizedComponent
   #maxFrameBytes: number = MAX_FRAME_BYTES
@@ -185,8 +185,19 @@ class GuestRuntime {
   }
 
   currentCaller(): Context | undefined {
-    const store = this.#als.getStore()
-    return store ? store.callerCtx : undefined
+    return this.#als.getStore()?.callerCtx
+  }
+
+  #endFrame(frameId: number, cancelled = false): void {
+    const store = this.#frames.get(frameId)
+    if (!store) return
+    this.#frames.delete(frameId)
+    // Timers spawned inside the callback inherit its AsyncLocalStorage store.
+    // They must not retain a stale caller, frame ID or completed operations.
+    store.frameId = 0
+    store.callerCtx = undefined
+    store.pendingOps.length = 0
+    if (cancelled) store.controller.abort()
   }
 
   nextContextId(): number {
@@ -236,6 +247,9 @@ class GuestRuntime {
       return Promise.reject(new Error('component host is shutting down'))
     }
     const store = this.#als.getStore()
+    if (store?.controller.signal.aborted) {
+      return Promise.reject(new Error('component invocation cancelled'))
+    }
     const frameId = store ? store.frameId : 0
     const reqId = this.#nextReqId++
     return new Promise((resolve, reject) => {
@@ -267,9 +281,14 @@ class GuestRuntime {
 
   callOptimistic(op: string, params: Record<string, unknown>, ctxId: number): Promise<unknown> {
     const promise = this.call(op, params, ctxId)
-    promise.catch(() => {})
+    // A rejected operation may fail before the host constructs a callback
+    // handle, so its usual drop_callback notification is not guaranteed.
+    const callbackId = params.callback_id ?? params.rpc_callback_id
+    promise.catch(() => {
+      if (typeof callbackId === 'number') this.#callbacks.delete(callbackId)
+    })
     const store = this.#als.getStore()
-    if (store && Array.isArray(store.pendingOps)) {
+    if (store?.frameId) {
       store.pendingOps.push(promise)
     }
     return promise
@@ -320,10 +339,7 @@ class GuestRuntime {
       }
       case 'cancel': {
         const msg = header as CancelMessage
-        if (msg.frame_id) {
-          this.#frameControllers.get(msg.frame_id)?.abort()
-          this.#frameControllers.delete(msg.frame_id)
-        }
+        if (msg.frame_id) this.#endFrame(msg.frame_id, true)
         if (msg.ctx_id !== undefined) {
           // The host cancels an apply by its execution id. Disposers and
           // isolated contexts already hold the same AbortSignal directly.
@@ -362,18 +378,18 @@ class GuestRuntime {
       args,
     } = msg
     const frameController = new AbortController()
-    this.#frameControllers.set(frameId, frameController)
     const pendingOps: Promise<unknown>[] = []
     // Caller ids are minted for this invocation only, including RPC calls.
     const callerCtx = callerCtxId !== undefined
-      ? this.#makeContext(callerCtxId, this.#ctxControllers.get(callerCtxId)?.signal ?? frameController.signal)
+      ? this.#makeContext(callerCtxId, frameController.signal)
       : undefined
     const store: InvokeStore = {
       frameId,
-      signal: frameController.signal,
+      controller: frameController,
       pendingOps,
       callerCtx,
     }
+    this.#frames.set(frameId, store)
 
     try {
       const outcome = await this.#als.run(store, async () => {
@@ -425,6 +441,9 @@ class GuestRuntime {
             throw new Error(`unknown middleware callback id ${callbackId}`)
           }
           const next = async (...nextArgs: unknown[]) => {
+            if (!store.frameId || this.#als.getStore() !== store) {
+              throw new Error('middleware next() is only valid in its original invocation')
+            }
             const nextValue = nextArgs.length > 0 ? nextArgs[0] : args
             return await this.call('middleware_next', { value: nextValue }, ctxId)
           }
@@ -468,7 +487,7 @@ class GuestRuntime {
         })
       }
     } finally {
-      this.#frameControllers.delete(frameId)
+      this.#endFrame(frameId)
     }
   }
 
@@ -531,9 +550,7 @@ class GuestRuntime {
   #shutdown(): void {
     if (this.#shuttingDown) return
     this.#shuttingDown = true
-    for (const controller of this.#frameControllers.values()) {
-      controller.abort()
-    }
+    for (const frameId of this.#frames.keys()) this.#endFrame(frameId, true)
     for (const controller of this.#ctxControllers.values()) {
       controller.abort()
     }

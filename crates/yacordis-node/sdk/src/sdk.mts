@@ -363,7 +363,10 @@ export interface MiddlewareOptions {
   scope?: 'global' | 'fiber'
 }
 
-/** Middleware handler participating in {@link Context.waterfall}. */
+/**
+ * Middleware participating in {@link Context.waterfall}. The third argument
+ * is the dispatch context. Call `next` at most once during this invocation.
+ */
 export type MiddlewareHandler<Value = any, Ret = Value> = (
   value: Value,
   next: (nextValue?: Value) => Promise<Value>,
@@ -478,7 +481,7 @@ export interface RpcServiceOptions {
 export interface RpcMethodContext {
   /** Provider's own context. */
   readonly ctx: Context
-  /** Transient context scoped to the remote caller's fiber (if present). */
+  /** Dispatch context for this call, also available as `this.ctx.caller`. */
   readonly caller?: Context
   /** Provider fiber's cancellation signal. */
   readonly signal: AbortSignal
@@ -501,7 +504,10 @@ export type RpcProxy<T = Record<string, (...args: any[]) => Promise<any>>> = {
 /** Log level accepted by {@link Context.log}. */
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | number
 
-/** Event listener signature for {@link Context.on} and {@link Context.once}. */
+/**
+ * Listener for {@link Context.on} and {@link Context.once}. The second
+ * argument is the dispatch context, with the dispatcher's service bindings.
+ */
 export type EventListener<Args = any, Ret = any> = (
   args: Args,
   caller?: Context,
@@ -924,7 +930,12 @@ export class Context {
     return this.#fiber
   }
 
-  /** Transient context of the caller fiber during a listener, middleware, or RPC call. */
+  /**
+   * Dispatch context during a listener, middleware or RPC invocation.
+   * This follows the current async call, including across `await`. After the
+   * callback returns, background tasks see `undefined`. Register effects on
+   * the caller to tie their lifetime to its fiber.
+   */
   get caller(): Context | undefined {
     return this.#runtime.currentCaller()
   }

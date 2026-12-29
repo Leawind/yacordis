@@ -53,10 +53,10 @@ impl IpcComponent {
         inject: Inject,
         provides: Vec<String>,
         session: Arc<IpcSession>,
-        callback_id: u64,
+        cb: GuestCallback,
         lease: Arc<SessionLease>,
     ) -> Arc<Self> {
-        let cb = GuestCallback::new(Arc::clone(&session), callback_id);
+        let callback_id = cb.id();
         Arc::new_cyclic(|weak| {
             lease.register_adapter(weak.clone());
             Self {
@@ -95,10 +95,10 @@ impl IpcComponent {
         let cleanup = session.clone();
         if let Err(err) = ctx.effect("yacordis-ipc/context-cleanup", move |_| {
             Ok(EffectOutcome::One(Box::new(move || {
-                cleanup.release_execution(ctx_id, false)
+                cleanup.release_execution(ctx_id)
             })))
         }) {
-            session.release_execution(ctx_id, false);
+            session.release_execution(ctx_id);
             return Err(ComponentError::new(err.to_string()));
         }
         Ok(ApplyGuard { session, ctx_id })

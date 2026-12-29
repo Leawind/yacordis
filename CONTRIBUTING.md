@@ -31,7 +31,7 @@ Formatting: `dprint fmt` / `dprint check` (configured in `dprint.json`).
 | event sources                               | host-scoped `EventEmitter` and component/service sources  | isolated `EventEmitter` namespaces; `Event` (JSON-bridgeable), `NativeEvent` (zero-serde), and `Cascade`; `emit`/`bail` (sync) and `on_async`/`on_dual`/`serial`/`parallel`/`middleware_async`/`waterfall_async` (async)           |
 | execution cancellation                      | `fiber.signal` and task draining                          | per-execution `FiberHandle::signal`; structured cancellation drops in-flight `Validating`/`Loading` futures and rolls back partial effects; pluggable `WorkExecutor` drains `run_blocking` / `spawn` before rollback               |
 | component install / remove                  | `ctx.use()` / `dispose()`                                 | `ctx.component()` / `component_dyn()` / `component_typed()` / `component_async()` returning an idempotent `FiberHandle` (`dispose` / `dispose_async`); `ComponentIdentity::Instance` or `ComponentIdentity::Type` (`#[component]`) |
-| dynamic loader                              | `@cordisjs/loader`                                        | `yacordis-loader` (in-process cdylib + C ABI v10 with async poll/waker bridge) and `yacordis-ipc` / `yacordis-node` (out-of-process full-duplex async IPC)                                                                         |
+| dynamic loader                              | `@cordisjs/loader`                                        | `yacordis-loader` (in-process cdylib + C ABI v11 with async poll/waker bridge) and `yacordis-ipc` / `yacordis-node` (out-of-process full-duplex async IPC)                                                                         |
 
 ## Lifecycle and service ownership
 
@@ -49,6 +49,16 @@ Cordis [#503](https://github.com/cordiverse/cordis/pull/503) separates reservati
 - The loader and IPC host wait for fibers on the affected lease. They retain their final entry and reference checks. IPC execution resources stay valid through guest cleanup and are released before the next execution.
 
 Keep the observable cases in `tests/provision.rs`, `tests/async_lifecycle.rs`, the loader's `tests/provides.rs` and the Node integration tests in sync when following upstream. Run the `core_bench` benchmark for notification fan-out, isolated subscribers, publication batches, replacement and dependency chains.
+
+## Event contexts
+
+The registering fiber owns the subscription and receives listener errors. The context dispatching each event determines the caller's service view. Forwarding an event through the listener's own context changes the dispatcher for that hop.
+
+- Rust listeners receive the dispatch context as their first argument. Its `caller()` is an optional earlier attribution attached with `with_caller`. An emitter preserves the bound view without keeping the runtime alive. Work completion also preserves the view and can collect effects into a scope while it remains open.
+- A cdylib listener receives its registration context. During the call, `ctx.caller()` exposes the dispatcher's `get` and `has` operations. Return, cancellation or dropping the listener future revokes this read-only view. Registrations and work stay with the listening component.
+- A Node listener closes over its registration context. Its caller argument and `ctx.caller` refer to the current dispatcher. A callback registered through that argument belongs to the dispatcher's fiber and retains its context until disposal. If such registrations outlive the guest component, unload returns `UnloadError::CallerRegistrationsAlive`.
+
+The cross-runtime tests in `crates/yacordis-node/tests/provider_parity.rs` exercise both forwarding choices with a separate database service in each isolation group.
 
 ## Intentional Divergences from cordis v4
 
@@ -70,4 +80,4 @@ These are deliberate design choices; do not change them back to TS behavior:
 - Mechanical I1–I3 verification: `yacordis-loader` combines bundled `ast-grep` rules, semantic `cargo clippy -D clippy::disallowed_methods` (`lint_clippy` / `check_source`, catching aliased imports), unload-time rogue OS thread detection (`UnloadError::RogueThreads`), and runtime resource auditing (`LibraryAudit`).
 - Verified unload: `ComponentLibrary::unload(_async)` and `IpcComponentHost::unload(_async)` unmap or shut down only after proving quiescence, zero in-flight entries or live async futures, zero rogue OS threads originating in the cdylib image, and no live fibers or external adapters; refusals name the violation and degrade to keep-mapped.
 - Materialized loading (`load_materialized` / `load_materialized_ephemeral`) maps a copy rather than the producer's artifact path so rebuilds never hit Windows image locks or Unix in-place truncation.
-- Cross-boundary data: C ABI (`yacordis-component-api`, `ABI_VERSION = 10`) passes synchronous read-only inputs as borrowed `RawSlice` views, outputs as host-allocated `RawBuffer`s, async futures/wakers via Miri-clean `RawFuture` / `RawWakerFfi` / `AsyncCallback`, and bulk binary payloads by `$blob` reference (`UnsafeCell` aliasing rests on single-writer-until-serialization, read-only thereafter). Out-of-process hosts (`yacordis-ipc`, `yacordis-node`) multiplex async invocations non-blockingly over `AsyncFrameChannel` while preserving explicit `Context.scope` effect attribution and atomic rollback.
+- Cross-boundary data: C ABI (`yacordis-component-api`, `ABI_VERSION = 11`) passes synchronous read-only inputs as borrowed `RawSlice` views, outputs as host-allocated `RawBuffer`s, async futures/wakers via Miri-clean `RawFuture` / `RawWakerFfi` / `AsyncCallback`, and bulk binary payloads by `$blob` reference (`UnsafeCell` aliasing rests on single-writer-until-serialization, read-only thereafter). Out-of-process hosts (`yacordis-ipc`, `yacordis-node`) multiplex async invocations non-blockingly over `AsyncFrameChannel` while preserving explicit `Context.scope` effect attribution and atomic rollback.

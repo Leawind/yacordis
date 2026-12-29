@@ -55,6 +55,21 @@ await provider.dispose()
 
 Two calls to `Symbol('tenant')` create distinct groups. Keep the symbol at module scope to reuse it across component restarts. Modules in the same worker can import the same symbol or use `Symbol.for('tenant')`. Each worker has its own namespace, even for registered symbols. Prefer `Symbol()` for short-lived groups because the JavaScript registry keeps `Symbol.for` keys alive.
 
+## Event callers
+
+The context captured at registration keeps its service bindings. The listener's second argument and `ctx.caller` both refer to the context that dispatched the event. Middleware receives it as the third argument, and RPC methods receive it as `this.caller`.
+
+```ts
+ctx.on('describe', async (_, caller) => ({
+  listener: await ctx.get('tenant'),
+  sender: await caller?.get('tenant'),
+}))
+```
+
+`ctx.caller` follows the current invocation across `await`, including nested and concurrent calls. A background task running after the callback finishes sees `undefined`. Use middleware's `next` only within its original invocation.
+
+Registering a listener or effect through `caller` or `caller.isolate(...)` attaches it to the dispatcher's fiber. Its captured context remains usable for that registration's lifetime. Avoid saving a caller for unrelated later work. A caller-owned registration can outlive the component that created it. Dispose it or its owning fiber before unloading the worker.
+
 ## Type declarations
 
 Augment `Services` and `Events` for end-to-end type inference.

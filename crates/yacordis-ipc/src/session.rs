@@ -60,22 +60,26 @@ enum LifecycleHandle {
     Fiber(FiberHandle),
 }
 
-impl LifecycleHandle {
-    fn is_live(&self) -> bool {
-        match self {
-            Self::Effect(handle) => handle.is_alive(),
-            Self::Fiber(handle) => handle.state() != FiberState::Disposed,
-        }
-    }
-}
-
 /// An apply gets a fresh id even when its fiber survives a reload. Index by
 /// that id so that late cleanup cannot revoke a newer execution's handles.
 #[derive(Default)]
 struct Execution {
+    // Zero for apply. A caller starts with one lease for the current frame.
+    // Guest callbacks registered through it or a derived context can extend it.
+    caller_leases: usize,
     derived: Vec<u64>,
     handles: HashSet<u64>,
     transfers: Option<Arc<Mutex<Transfers>>>,
+}
+
+// Dropping a context or effect can recursively release guest callbacks.
+// Move them out of the table lock. Ordinary calls have no derived entries or
+// handles, so their two empty vectors require no allocation.
+struct RetiredExecution {
+    _root: Option<ContextEntry>,
+    _derived: Vec<ContextEntry>,
+    _handles: Vec<LifecycleHandle>,
+    _transfers: Option<Arc<Mutex<Transfers>>>,
 }
 
 #[derive(Default)]
@@ -86,11 +90,6 @@ struct Resources {
     // lazily instead of retaining an entry for every short-lived label.
     isolate_namespace: Option<IsolateNamespace>,
     handles: HashMap<u64, (u64, LifecycleHandle)>,
-    // A callback's transient caller may register an effect on another fiber
-    // whose lifetime exceeds the call. Keep its early-disposal handle until
-    // disposal and periodically prune the ones implicitly reverted.
-    detached: HashSet<u64>,
-    next_sweep: usize,
 }
 
 impl Resources {
@@ -105,7 +104,7 @@ impl Resources {
             .label(id))
     }
 
-    fn register(&mut self, ctx_id: u64, ctx: Context) {
+    fn register(&mut self, ctx_id: u64, ctx: Context, transient: bool) {
         self.contexts.insert(
             ctx_id,
             ContextEntry {
@@ -113,7 +112,23 @@ impl Resources {
                 root_ctx_id: ctx_id,
             },
         );
-        self.executions.insert(ctx_id, Execution::default());
+        self.executions.insert(
+            ctx_id,
+            Execution {
+                caller_leases: usize::from(transient),
+                ..Execution::default()
+            },
+        );
+    }
+
+    fn retain_caller(&mut self, ctx_id: u64) -> Option<u64> {
+        let root = self.contexts.get(&ctx_id)?.root_ctx_id;
+        let execution = self.executions.get_mut(&root)?;
+        if execution.caller_leases == 0 {
+            return None;
+        }
+        execution.caller_leases += 1;
+        Some(root)
     }
 
     fn derive(&mut self, ctx_id: u64, new_id: u64, ctx: Context) -> Result<(), String> {
@@ -153,8 +168,6 @@ impl Resources {
         let (root, handle) = self.handles.remove(&id)?;
         if let Some(exec) = self.executions.get_mut(&root) {
             exec.handles.remove(&id);
-        } else {
-            self.detached.remove(&id);
         }
         Some(handle)
     }
@@ -174,35 +187,27 @@ impl Resources {
             .clone())
     }
 
-    fn release(&mut self, root: u64, transient: bool) -> Option<Execution> {
+    fn release(&mut self, root: u64) -> Option<RetiredExecution> {
+        let execution = self.executions.get_mut(&root)?;
+        if execution.caller_leases > 1 {
+            execution.caller_leases -= 1;
+            return None;
+        }
         let execution = self.executions.remove(&root)?;
-        self.contexts.remove(&root);
-        for id in &execution.derived {
-            self.contexts.remove(id);
-        }
-        for id in &execution.handles {
-            if transient && self.get(id).is_some_and(LifecycleHandle::is_live) {
-                self.detached.insert(*id);
-            } else {
-                self.handles.remove(id);
-            }
-        }
-        if self.detached.len() >= self.next_sweep.max(64) {
-            self.detached.retain(|id| {
-                if self
-                    .handles
-                    .get(id)
-                    .is_some_and(|(_, handle)| handle.is_live())
-                {
-                    true
-                } else {
-                    self.handles.remove(id);
-                    false
-                }
-            });
-            self.next_sweep = self.detached.len() * 2;
-        }
-        Some(execution)
+        Some(RetiredExecution {
+            _root: self.contexts.remove(&root),
+            _derived: execution
+                .derived
+                .into_iter()
+                .filter_map(|id| self.contexts.remove(&id))
+                .collect(),
+            _handles: execution
+                .handles
+                .into_iter()
+                .filter_map(|id| self.handles.remove(&id).map(|(_, handle)| handle))
+                .collect(),
+            _transfers: execution.transfers,
+        })
     }
 }
 
@@ -467,16 +472,17 @@ fn block_on_sync<F: Future>(fut: F) -> F::Output {
     }
 }
 
-/// Removes a transient caller `Context` entry as soon as a listener or
-/// middleware invocation returns, avoiding strong reference leaks.
+/// Keep the caller's context IDs valid until both the dispatch and any
+/// registrations made through those IDs have ended.
 struct CallerContextGuard {
     session: Arc<IpcSession>,
     ctx_id: u64,
+    _registration: Option<Arc<()>>,
 }
 
 impl Drop for CallerContextGuard {
     fn drop(&mut self) {
-        self.session.release_execution(self.ctx_id, true);
+        self.session.release_execution(self.ctx_id);
     }
 }
 
@@ -484,6 +490,7 @@ impl Drop for CallerContextGuard {
 pub(crate) struct GuestCallback {
     session: Arc<IpcSession>,
     callback_id: u64,
+    caller: Option<CallerContextGuard>,
 }
 
 impl GuestCallback {
@@ -491,6 +498,29 @@ impl GuestCallback {
         Self {
             session,
             callback_id,
+            caller: None,
+        }
+    }
+
+    fn registered(session: &Arc<IpcSession>, callback_id: u64, ctx_id: u64) -> Self {
+        let root = session.resources.lock().unwrap().retain_caller(ctx_id);
+        Self {
+            session: session.clone(),
+            callback_id,
+            caller: root.map(|ctx_id| CallerContextGuard {
+                session: session.clone(),
+                ctx_id,
+                _registration: Some(session.lease.retain_caller_registration()),
+            }),
+        }
+    }
+
+    // Even an empty effect has a live early-disposal handle. Keep the lease
+    // until disposal, but release the guest's setup callback immediately.
+    fn empty_effect(mut self) -> EffectOutcome {
+        match self.caller.take() {
+            Some(guard) => EffectOutcome::One(Box::new(move || drop(guard))),
+            None => EffectOutcome::None,
         }
     }
 
@@ -684,24 +714,26 @@ impl IpcSession {
     /// execution.
     pub(crate) fn register_execution_context(&self, ctx: Context) -> u64 {
         let ctx_id = self.next_ctx_id.fetch_add(2, Ordering::Relaxed);
-        self.resources.lock().unwrap().register(ctx_id, ctx);
+        self.resources.lock().unwrap().register(ctx_id, ctx, false);
         ctx_id
     }
 
     fn register_caller_context(self: &Arc<Self>, ctx: Context) -> (u64, CallerContextGuard) {
-        let ctx_id = self.register_execution_context(ctx);
+        let ctx_id = self.next_ctx_id.fetch_add(2, Ordering::Relaxed);
+        self.resources.lock().unwrap().register(ctx_id, ctx, true);
         (
             ctx_id,
             CallerContextGuard {
                 session: Arc::clone(self),
                 ctx_id,
+                _registration: None,
             },
         )
     }
 
-    pub(crate) fn release_execution(&self, ctx_id: u64, transient: bool) {
+    pub(crate) fn release_execution(&self, ctx_id: u64) {
         // Drop staged buffers and release any read pins outside the table lock.
-        let released = self.resources.lock().unwrap().release(ctx_id, transient);
+        let released = self.resources.lock().unwrap().release(ctx_id);
         drop(released);
     }
 
@@ -932,7 +964,7 @@ impl IpcSession {
                             .disposers
                             .into_iter()
                             .map(|disposer_id| {
-                                let cb = GuestCallback::new(Arc::clone(self), disposer_id);
+                                let cb = GuestCallback::registered(self, disposer_id, ctx_id);
                                 let session = Arc::clone(self);
                                 Box::new(move || {
                                     let _ = session.invoke(
@@ -1054,9 +1086,10 @@ impl IpcSession {
                                 .disposers
                                 .into_iter()
                                 .map(|disposer_id| {
-                                    let cb = Arc::new(GuestCallback::new(
-                                        Arc::clone(&session),
+                                    let cb = Arc::new(GuestCallback::registered(
+                                        &session,
                                         disposer_id,
+                                        ctx_id,
                                     ));
                                     let disp_session = Arc::clone(&session);
                                     Box::new(move || {
@@ -1515,7 +1548,7 @@ impl IpcSession {
                 let handle_id = call.params["handle_id"]
                     .as_u64()
                     .ok_or_else(|| "effect requires numeric `handle_id`".to_owned())?;
-                let cb = GuestCallback::new(Arc::clone(self), callback_id);
+                let cb = GuestCallback::registered(self, callback_id, call.ctx_id);
                 let session = Arc::clone(self);
                 let effect_ctx_id = call.ctx_id;
                 let handle = ctx
@@ -1534,7 +1567,7 @@ impl IpcSession {
                             AsyncInvocation::Disposers(disposers) => {
                                 Ok(EffectOutcome::AsyncMany(disposers))
                             }
-                            AsyncInvocation::Ok { .. } => Ok(EffectOutcome::None),
+                            AsyncInvocation::Ok { .. } => Ok(cb.empty_effect()),
                             AsyncInvocation::Failed(message) => Err(message.into()),
                         }
                     })
@@ -1566,7 +1599,7 @@ impl IpcSession {
                     inject_of(&manifest),
                     manifest.provides.clone(),
                     Arc::clone(self),
-                    callback_id,
+                    GuestCallback::registered(self, callback_id, call.ctx_id),
                     Arc::clone(&self.lease),
                 );
                 let handle = ctx
@@ -1798,7 +1831,7 @@ impl IpcSession {
                 let callback_id = call.params[callback_key]
                     .as_u64()
                     .ok_or_else(|| format!("{op} requires numeric `{callback_key}`"))?;
-                let cb = Arc::new(GuestCallback::new(Arc::clone(self), callback_id));
+                let cb = Arc::new(GuestCallback::registered(self, callback_id, call.ctx_id));
                 let cb_sync = Arc::clone(&cb);
                 let cb_async = cb;
                 let session_sync = Arc::clone(self);
@@ -1943,7 +1976,7 @@ impl IpcSession {
                     .as_u64()
                     .ok_or_else(|| "middleware requires numeric `handle_id`".to_owned())?;
                 let prepend = call.params["prepend"].as_bool().unwrap_or(false);
-                let cb = Arc::new(GuestCallback::new(Arc::clone(self), callback_id));
+                let cb = Arc::new(GuestCallback::registered(self, callback_id, call.ctx_id));
                 let cb_sync = Arc::clone(&cb);
                 let cb_async = cb;
                 let session_sync = Arc::clone(self);
@@ -2041,14 +2074,14 @@ impl IpcSession {
                 let handle_id = call.params["handle_id"]
                     .as_u64()
                     .ok_or_else(|| "effect requires numeric `handle_id`".to_owned())?;
-                let cb = GuestCallback::new(Arc::clone(self), callback_id);
+                let cb = GuestCallback::registered(self, callback_id, call.ctx_id);
                 let session = Arc::clone(self);
                 let effect_ctx_id = call.ctx_id;
                 let handle = ctx
                     .effect(label, move |_| {
                         match session.invoke("effect", cb.id(), effect_ctx_id, None, &Value::Null) {
                             Invocation::Disposers(disposers) => Ok(EffectOutcome::Many(disposers)),
-                            Invocation::Ok { .. } => Ok(EffectOutcome::None),
+                            Invocation::Ok { .. } => Ok(cb.empty_effect()),
                             Invocation::Failed(message) => Err(message.into()),
                         }
                     })
@@ -2078,7 +2111,7 @@ impl IpcSession {
                     inject_of(&manifest),
                     manifest.provides.clone(),
                     Arc::clone(self),
-                    callback_id,
+                    GuestCallback::registered(self, callback_id, call.ctx_id),
                     Arc::clone(&self.lease),
                 );
                 let handle = ctx
@@ -2420,6 +2453,9 @@ fn required_str(params: &Value, key: &str) -> Result<String, String> {
 struct BackgroundHostCall {
     call: HostCall,
     ctx_override: Option<(u64, Context)>,
+    // Preserve the caller execution while the background worker is queued.
+    // A Context clone alone cannot support a later derive or registration.
+    _caller: Option<CallerContextGuard>,
 }
 
 fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<BackgroundHostCall>) {
@@ -2505,10 +2541,27 @@ fn dispatch_frame(
             }
             // Snapshot the context in wire arrival order before any subsequent
             // `invoke_result` frame unblocks teardown and removes `ctx_id`.
-            let ctx_override = session
-                .context_entry(call.ctx_id)
-                .map(|entry| (call.ctx_id, entry.ctx));
-            let _ = bg_tx.send(BackgroundHostCall { call, ctx_override });
+            let pending = {
+                let mut resources = session.resources.lock().unwrap();
+                let ctx_override = resources
+                    .contexts
+                    .get(&call.ctx_id)
+                    .map(|entry| (call.ctx_id, entry.ctx.clone()));
+                let caller =
+                    resources
+                        .retain_caller(call.ctx_id)
+                        .map(|ctx_id| CallerContextGuard {
+                            session: session.clone(),
+                            ctx_id,
+                            _registration: None,
+                        });
+                BackgroundHostCall {
+                    call,
+                    ctx_override,
+                    _caller: caller,
+                }
+            };
+            let _ = bg_tx.send(pending);
             None
         }
         "invoke_result" => {
@@ -2677,11 +2730,11 @@ mod tests {
     fn execution_cleanup_reclaims_derived_handles_and_incomplete_transfers() {
         let mut resources = Resources::default();
         let ctx = Context::new();
-        resources.register(1, ctx.clone());
+        resources.register(1, ctx.clone(), false);
         for i in 1..=100 {
             let root = 2 * i + 1;
             let derived = root + 1;
-            resources.register(root, ctx.clone());
+            resources.register(root, ctx.clone(), false);
             resources
                 .derive(root, derived, ctx.isolate("local"))
                 .unwrap();
@@ -2698,7 +2751,7 @@ mod tests {
             let off = ctx.on("ping", |_, _| None).unwrap();
             resources.insert_handle(derived, i, LifecycleHandle::Effect(off.clone()));
             off.dispose();
-            resources.release(root, false);
+            resources.release(root);
             assert!(staging.upgrade().is_none());
             assert_eq!(resources.contexts.len(), 1);
             assert_eq!(resources.executions.len(), 1);
@@ -2708,17 +2761,25 @@ mod tests {
     }
 
     #[test]
-    fn transient_caller_retains_its_early_disposal_handle() {
+    fn caller_registrations_keep_derived_ids_until_the_final_lease_ends() {
         let mut resources = Resources::default();
         let ctx = Context::new();
-        resources.register(1, ctx.clone());
+        resources.register(1, ctx.clone(), true);
+        resources.derive(1, 2, ctx.isolate("local")).unwrap();
+        assert_eq!(resources.retain_caller(2), Some(1));
+        assert_eq!(resources.retain_caller(1), Some(1));
         let off = ctx.on("ping", |_, _| None).unwrap();
-        resources.insert_handle(1, 7, LifecycleHandle::Effect(off));
-        resources.release(1, true);
+        resources.insert_handle(2, 7, LifecycleHandle::Effect(off));
+        assert!(resources.release(1).is_none());
         let Some(LifecycleHandle::Effect(off)) = resources.take_handle(7) else {
             panic!("caller still owns its live subscription")
         };
         off.dispose();
-        assert!(resources.detached.is_empty());
+        assert!(resources.release(1).is_none());
+        assert!(resources.contexts.contains_key(&2));
+        assert!(resources.release(1).is_some());
+        assert!(resources.contexts.is_empty());
+        assert!(resources.handles.is_empty());
+        assert!(resources.executions.is_empty());
     }
 }

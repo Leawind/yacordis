@@ -17,7 +17,7 @@ use crate::protocol::{
     ENV_ENDPOINT, ENV_PROTOCOL, ENV_TOKEN, MAX_FRAME_BYTES, PROTOCOL_VERSION, constant_time_eq,
     generate_token, inject_of, parse_manifest, read_frame, write_frame,
 };
-use crate::session::{DisconnectCallback, IpcSession, LogSink};
+use crate::session::{DisconnectCallback, GuestCallback, IpcSession, LogSink};
 use crate::transport::{Listener, TransportKind};
 
 /// Options controlling how an [`IpcComponentHost`] spawns and supervises a
@@ -509,8 +509,8 @@ impl IpcComponentHost {
             manifest.name.clone(),
             inject_of(&manifest),
             manifest.provides.clone(),
-            session,
-            callback_id,
+            session.clone(),
+            GuestCallback::new(session, callback_id),
             Arc::clone(&self.lease),
         );
         Ok(IpcModuleComponent {

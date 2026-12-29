@@ -15,3 +15,9 @@ Use the `set` host call with `{ "name": "cache", "value": { "limit": 64 } }` to 
 The `isolate` host call derives a context for one service. For example, `{ "name": "cache", "new_ctx_id": 2, "label_id": 0 }` selects group `0` for `cache` in this session. Omit `label_id` to create a fresh group on every call. Use a fresh, positive even `new_ctx_id` for each derived context.
 
 An explicit `label_id` must be an unsigned 32-bit integer. The same service name and ID select the same group across modules and component restarts within one session. Each session has a disjoint range of host labels. Allocate IDs monotonically because a context can outlive its guest label. No registration or release message is needed.
+
+## Callback contexts
+
+For listeners, middleware and event-backed RPC, `invoke.ctx_id` identifies the registration context and `invoke.caller_ctx_id` identifies the dispatch context. Each dispatch gets its own caller ID. Keep that binding local to its invocation, including when awaiting nested calls.
+
+The host releases caller IDs and derived contexts at the end of the invocation unless the guest registers callbacks through them. Those callbacks keep their registration context alive until disposal. The host refuses to unload while registrations on another fiber still need the worker, even after the registering component has stopped.

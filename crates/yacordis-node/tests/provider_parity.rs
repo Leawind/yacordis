@@ -8,8 +8,23 @@ use std::sync::{Arc, Mutex};
 use common::{TempPluginDir, block_on};
 use serde_json::{Value, json};
 use yacordis::prelude::*;
-use yacordis_loader::{BuildOptions, Loader};
+use yacordis_loader::{BuildOptions, ComponentLibrary, Loader};
 use yacordis_node::NodeLoader;
+
+fn demo_library() -> ComponentLibrary {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let target = root.join("../../target/loader-fixtures");
+    let image = Loader::build(
+        root.join("../yacordis-loader/tests/fixtures/demo-component"),
+        &BuildOptions {
+            offline: true,
+            lint: false,
+            target_dir: Some(target.clone()),
+        },
+    )
+    .unwrap();
+    Loader::load_materialized_ephemeral(image, target.join("parity")).unwrap()
+}
 
 struct Greeter;
 
@@ -99,16 +114,7 @@ fn competing_providers_publish_and_withdraw_in_the_same_order() {
         native.iter().filter(|entry| entry[1] == "active").count(),
         3
     );
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let library = Loader::build_and_load(
-        root.join("../yacordis-loader/tests/fixtures/demo-component"),
-        &BuildOptions {
-            offline: true,
-            lint: false,
-            target_dir: Some(root.join("../../target/loader-fixtures")),
-        },
-    )
-    .unwrap();
+    let library = demo_library();
     let ffi = block_on(scenario(|c, config| library.install(c, config).unwrap()));
     library.unload().unwrap();
     assert_eq!(ffi, native);
@@ -126,4 +132,62 @@ export function apply(ctx, config) { ctx.set('greeter', config) }
     let ipc = block_on(scenario(|c, config| host.install(c, config).unwrap()));
     block_on(host.unload_async()).unwrap();
     assert_eq!(ipc, native);
+}
+
+#[test]
+fn node_can_forward_a_native_event_as_itself_or_as_its_caller_to_a_cdylib() {
+    let root = Context::new();
+    let branch = |uri: &'static str| {
+        let ctx = root.isolate("database");
+        let db = ctx
+            .provide(&["database"], move |c| {
+                c.set("database", Arc::new(json!({ "uri": uri })))?;
+                Ok(())
+            })
+            .unwrap();
+        (ctx, db)
+    };
+    let (source, a) = branch("rust");
+    let (relay, b) = branch("node");
+    let (sink, c) = branch("cdylib");
+    let library = demo_library();
+    let receiver = library
+        .install(&sink, json!({ "event_probe": "receiver" }))
+        .unwrap();
+    let dir = TempPluginDir::new("event-relay");
+    let entry = dir.write(
+        "relay.mjs",
+        r#"
+export function apply(ctx) {
+  ctx.on('relay', async (_, caller) => [
+    await ctx.serial('probe/views'),
+    await caller.bail('probe/views'),
+    (await ctx.caller.get('database')).uri,
+  ])
+}
+"#,
+    );
+    let host = NodeLoader::load_file(entry).unwrap();
+    let forwarder = host.install(&relay, Value::Null).unwrap();
+    let expected = json!([
+        { "owner": "cdylib", "caller": "node" },
+        { "owner": "cdylib", "caller": "rust" },
+        "rust"
+    ]);
+    // A prior attribution must not replace the immediate dispatcher.
+    let emitter = source.with_caller(sink).events();
+    assert_eq!(emitter.bail("relay", &Value::Null), Some(expected.clone()));
+    assert_eq!(
+        block_on(emitter.serial("relay", &Value::Null)),
+        Some(expected)
+    );
+    forwarder.dispose();
+    assert_eq!(host.resource_counts(), (0, 0));
+    host.unload().unwrap();
+    assert_eq!(emitter.bail("relay", &Value::Null), None);
+    receiver.dispose();
+    library.unload().unwrap();
+    for db in [a, b, c] {
+        db.dispose();
+    }
 }

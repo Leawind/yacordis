@@ -16,6 +16,10 @@ struct GateState {
 /// out-of-process component host session.
 pub(crate) struct SessionLease {
     gate: Mutex<GateState>,
+    // A registration on a dispatching fiber can outlive all of our adapters.
+    // Clones are issued only inside a gated host call and dropped without
+    // taking the gate, including when a caller tears down its own effects.
+    caller_registrations: Arc<()>,
     adapters: Mutex<Vec<Weak<IpcComponent>>>,
     pub(crate) fibers: FiberLedger,
 }
@@ -27,6 +31,7 @@ impl SessionLease {
                 closed: false,
                 in_flight: HashMap::new(),
             }),
+            caller_registrations: Arc::new(()),
             adapters: Mutex::new(Vec::new()),
             fibers: FiberLedger::default(),
         })
@@ -63,6 +68,10 @@ impl SessionLease {
         adapters.push(adapter);
     }
 
+    pub(crate) fn retain_caller_registration(&self) -> Arc<()> {
+        self.caller_registrations.clone()
+    }
+
     pub(crate) fn check_in_flight(&self) -> Result<(), UnloadError> {
         let gate = self.gate.lock().unwrap();
         if gate.in_flight.is_empty() {
@@ -79,6 +88,9 @@ impl SessionLease {
     /// Returns `Ok(true)` if this call closed the gate, `Ok(false)` if it was
     /// already closed, or `Err(UnloadError)` naming what blocked unloading.
     pub(crate) fn try_close(&self, root_adapter: &Arc<IpcComponent>) -> Result<bool, UnloadError> {
+        // An upgraded adapter could become the last reference while we
+        // inspect it. Its callback destructor may re-enter the gate.
+        let mut inspected = Vec::new();
         let mut gate = self.gate.lock().unwrap();
         if gate.closed {
             return Ok(false);
@@ -89,6 +101,12 @@ impl SessionLease {
             });
         }
         self.fibers.check_empty()?;
+        let registrations = Arc::strong_count(&self.caller_registrations) - 1;
+        if registrations != 0 {
+            return Err(UnloadError::CallerRegistrationsAlive {
+                count: registrations,
+            });
+        }
         {
             let mut adapters = self.adapters.lock().unwrap();
             adapters.retain(|entry| entry.strong_count() > 0);
@@ -103,6 +121,7 @@ impl SessionLease {
                         // `arc` upgraded here; anything more is held outside.
                         alive.push(arc.display_name());
                     }
+                    inspected.push(arc);
                 }
             }
             if !alive.is_empty() {

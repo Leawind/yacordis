@@ -57,6 +57,12 @@ pub enum UnloadError {
         /// e.g. `["demo-greeter"]`.
         components: Vec<String>,
     },
+    /// Guest callbacks registered on dispatching fibers still need this host,
+    /// even after the guest component itself has been disposed.
+    CallerRegistrationsAlive {
+        /// Number of registrations still holding the caller's context.
+        count: usize,
+    },
     /// One or more live OS threads still have their start address inside the
     /// library's mapped executable image (an I1 violation such as raw
     /// `std::thread::spawn` or a private Tokio runtime). Unmapping would cause
@@ -107,6 +113,10 @@ impl std::fmt::Display for UnloadError {
                 }
                 write!(f, "); dispose their fibers first")
             }
+            UnloadError::CallerRegistrationsAlive { count } => write!(
+                f,
+                "cannot unload while {count} caller-owned registration(s) remain. Dispose the registrations or their callers first"
+            ),
             UnloadError::RogueThreads { count } => {
                 write!(
                     f,
