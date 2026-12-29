@@ -21,9 +21,9 @@ use std::task::{Context as TaskContext, Poll};
 use serde_json::{Value, json};
 
 use crate::async_rt::{BoxFuture, JoinAll, MaybeAsync};
-use crate::context::{Context, Core};
+use crate::context::{Context, Core, WeakContext};
 use crate::cow_map::CowMap;
-use crate::effect::{EffectHandle, WeakEffectHandle, attach_effect, attach_effect_ctx};
+use crate::effect::{EffectHandle, attach_effect, attach_effect_ctx};
 use crate::error::CordisError;
 use crate::fiber::Fiber;
 use crate::isolate::{IsolateMap, ServiceKey};
@@ -642,8 +642,8 @@ fn claim_hook(bus: &Arc<EventBus>, name: &str, hook: &Hook) -> bool {
     }
 }
 
-fn report_hook_panic(hook: &Hook, message: String) {
-    if let Some(fiber) = hook.owner.upgrade() {
+fn report_hook_panic(owner: &Weak<Fiber>, message: String) {
+    if let Some(fiber) = owner.upgrade() {
         let core = fiber.ctx().core;
         crate::registry::report_error(&core, &fiber, format!("listener panicked: {message}"));
     }
@@ -665,6 +665,31 @@ impl<F: Future> Future for CatchHookPanic<F> {
     }
 }
 
+// An async listener can panic before it returns its future. Guard construction
+// just like a synchronous listener, independently of how the future is polled.
+fn invoke_hook<T>(hook: &Hook, f: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            report_hook_panic(&hook.owner, crate::effect::panic_message(&payload));
+            None
+        }
+    }
+}
+
+async fn poll_listener(
+    owner: &Weak<Fiber>,
+    future: BoxFuture<'static, Option<EventReturn>>,
+) -> Option<EventReturn> {
+    match CatchHookPanic(future).await {
+        Ok(value) => value,
+        Err(message) => {
+            report_hook_panic(owner, message);
+            None
+        }
+    }
+}
+
 fn call_hook(
     bus: &Arc<EventBus>,
     name: &str,
@@ -675,39 +700,27 @@ fn call_hook(
     if !claim_hook(bus, name, hook) {
         return None;
     }
-    let sync_listener = match &hook.listener {
-        HookFn::Sync(listener) | HookFn::Dual { sync: listener, .. } => listener,
-        HookFn::Async(async_fn) => {
-            // Fire-and-forget async listener during synchronous `emit` when
-            // JSON payload is available; tied to the owning fiber so unload
-            // cancels it cleanly.
-            if let Some(json_val) = args.as_json(&ctx.core, ctx).cloned() {
-                let owned = OwnedEventPayload::from_json(json_val);
-                let fut = (async_fn)(ctx.clone(), owned);
-                let owner = hook.owner.clone();
-                if let Some(fiber) = owner.upgrade() {
-                    let owner_ctx = fiber.ctx();
-                    let _ = owner_ctx.spawn(format!("async-listener({name})"), async move {
-                        if let Err(msg) = CatchHookPanic(fut).await {
-                            if let Some(f) = owner.upgrade() {
-                                let core = f.ctx().core;
-                                crate::registry::report_error(
-                                    &core,
-                                    &f,
-                                    format!("listener panicked: {msg}"),
-                                );
-                            }
-                        }
-                    });
-                }
-            }
-            return None;
+    match &hook.listener {
+        HookFn::Sync(listener) | HookFn::Dual { sync: listener, .. } => {
+            invoke_hook(hook, || listener(ctx, args)).flatten()
         }
-    };
-    match catch_unwind(AssertUnwindSafe(|| (sync_listener)(ctx, args))) {
-        Ok(value) => value,
-        Err(payload) => {
-            report_hook_panic(hook, crate::effect::panic_message(&payload));
+        HookFn::Async(listener) => {
+            // A synchronous dispatch cannot wait for a result. Run the future
+            // on its owner's fiber, with the dispatcher's context as input.
+            let fiber = hook.owner.upgrade()?;
+            let fut = invoke_hook(hook, || {
+                let json = args.as_json(&ctx.core, ctx)?;
+                Some(listener(
+                    ctx.clone(),
+                    OwnedEventPayload::from_json(json.clone()),
+                ))
+            })??;
+            let owner = hook.owner.clone();
+            let _ = fiber
+                .ctx()
+                .spawn(format!("async-listener({name})"), async move {
+                    poll_listener(&owner, fut).await;
+                });
             None
         }
     }
@@ -726,31 +739,11 @@ async fn call_hook_async(
     match &hook.listener {
         HookFn::Sync(listener) => {
             let borrowed = payload.as_borrowed();
-            match catch_unwind(AssertUnwindSafe(|| (listener)(ctx, &borrowed))) {
-                Ok(value) => value,
-                Err(p) => {
-                    report_hook_panic(hook, crate::effect::panic_message(&p));
-                    None
-                }
-            }
+            invoke_hook(hook, || listener(ctx, &borrowed)).flatten()
         }
         HookFn::Async(async_fn) | HookFn::Dual { async_fn, .. } => {
-            let fut = match catch_unwind(AssertUnwindSafe(|| {
-                (async_fn)(ctx.clone(), Arc::clone(payload))
-            })) {
-                Ok(fut) => fut,
-                Err(p) => {
-                    report_hook_panic(hook, crate::effect::panic_message(&p));
-                    return None;
-                }
-            };
-            match CatchHookPanic(fut).await {
-                Ok(value) => value,
-                Err(msg) => {
-                    report_hook_panic(hook, msg);
-                    None
-                }
-            }
+            let fut = invoke_hook(hook, || async_fn(ctx.clone(), Arc::clone(payload)))?;
+            poll_listener(&hook.owner, fut).await
         }
     }
 }
@@ -787,28 +780,15 @@ async fn parallel_bus(
         match &hook.listener {
             HookFn::Sync(listener) => {
                 let borrowed = payload.as_borrowed();
-                if let Err(p) = catch_unwind(AssertUnwindSafe(|| {
-                    let _ = (listener)(ctx, &borrowed);
-                })) {
-                    report_hook_panic(hook, crate::effect::panic_message(&p));
-                }
+                let _ = invoke_hook(hook, || listener(ctx, &borrowed));
             }
             HookFn::Async(async_fn) | HookFn::Dual { async_fn, .. } => {
-                let hook = Arc::clone(hook);
-                let fut = match catch_unwind(AssertUnwindSafe(|| {
-                    (async_fn)(ctx.clone(), Arc::clone(&payload))
-                })) {
-                    Ok(fut) => fut,
-                    Err(p) => {
-                        report_hook_panic(&hook, crate::effect::panic_message(&p));
-                        continue;
-                    }
-                };
-                pending.push(Box::pin(async move {
-                    if let Err(msg) = CatchHookPanic(fut).await {
-                        report_hook_panic(&hook, msg);
-                    }
-                }));
+                if let Some(fut) = invoke_hook(hook, || async_fn(ctx.clone(), Arc::clone(&payload)))
+                {
+                    pending.push(Box::pin(async move {
+                        poll_listener(&hook.owner, fut).await;
+                    }));
+                }
             }
         }
     }
@@ -1827,6 +1807,10 @@ pub trait Event {
 }
 
 /// Pure in-process strongly-typed event requiring no `serde` bounds.
+///
+/// `emit_native` and `bail_native` borrow the payload and call only synchronous
+/// listeners. Use `serial_native` or `parallel_native` to hand ownership to
+/// the dispatcher and include asynchronous listeners.
 pub trait NativeEvent {
     /// The string key this event dispatches under.
     const NAME: &'static str;
@@ -1905,15 +1889,12 @@ where
 /// within that same dispatch. Listener panics are reported as component
 /// errors attributed to the fiber that registered the listener.
 ///
-/// The emitter captures [`Context`] for its owner and dispatch context.
+/// The emitter remembers the bound [`Context`], including isolation and caller,
+/// without keeping the runtime or an enclosing effect alive.
 /// Use [`EventEmitter::with_label`] to customize the effect-label prefix.
 #[derive(Clone)]
 pub struct EventEmitter {
-    core: Weak<Core>,
-    fiber: Weak<Fiber>,
-    fiber_id: u64,
-    isolate: IsolateMap,
-    scope: Option<WeakEffectHandle>,
+    ctx: WeakContext,
     bus: Arc<EventBus>,
     label: Arc<str>,
 }
@@ -1927,11 +1908,7 @@ impl EventEmitter {
     /// Create an event source with a custom effect-label prefix.
     pub fn with_label(ctx: &Context, label: impl Into<String>) -> Self {
         Self {
-            core: Arc::downgrade(&ctx.core),
-            fiber: ctx.fiber.clone(),
-            fiber_id: ctx.fiber_id,
-            isolate: ctx.isolate.clone(),
-            scope: ctx.scope.as_ref().map(EffectHandle::downgrade),
+            ctx: ctx.downgrade(),
             bus: EventBus::new(),
             label: Arc::from(label.into().as_str()),
         }
@@ -1939,48 +1916,33 @@ impl EventEmitter {
 
     pub(crate) fn from_bus(ctx: &Context, bus: Arc<EventBus>, label: &str) -> Self {
         Self {
-            core: Arc::downgrade(&ctx.core),
-            fiber: ctx.fiber.clone(),
-            fiber_id: ctx.fiber_id,
-            isolate: ctx.isolate.clone(),
-            scope: ctx.scope.as_ref().map(EffectHandle::downgrade),
+            ctx: ctx.downgrade(),
             bus,
             label: Arc::from(label),
         }
     }
 
     /// Create a view of this source that shares the same events but binds
-    /// listener ownership to `ctx`'s fiber.
+    /// dispatch to `ctx` and listener ownership to its fiber.
     ///
     /// A subscriber that receives an emitter held by a service or another
     /// host uses this view so its listeners follow its own fiber's lifetime
     /// instead of the emitter constructor's. Returns `None` when `ctx`
     /// belongs to a different runtime.
     pub fn bind(&self, ctx: &Context) -> Option<Self> {
-        let core = self.core.upgrade()?;
+        let core = self.ctx.core.upgrade()?;
         if !Arc::ptr_eq(&core, &ctx.core) {
             return None;
         }
         Some(Self {
-            core: Arc::downgrade(&ctx.core),
-            fiber: ctx.fiber.clone(),
-            fiber_id: ctx.fiber_id,
-            isolate: ctx.isolate.clone(),
-            scope: ctx.scope.as_ref().map(EffectHandle::downgrade),
+            ctx: ctx.downgrade(),
             bus: self.bus.clone(),
             label: self.label.clone(),
         })
     }
 
     fn context(&self) -> Option<Context> {
-        Some(Context {
-            core: self.core.upgrade()?,
-            fiber: self.fiber.clone(),
-            fiber_id: self.fiber_id,
-            isolate: self.isolate.clone(),
-            scope: self.scope.as_ref().and_then(WeakEffectHandle::upgrade),
-            caller: None,
-        })
+        self.ctx.upgrade()
     }
 
     fn active_context(&self, action: &'static str) -> Result<Context, CordisError> {

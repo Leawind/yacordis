@@ -21,7 +21,7 @@ use crate::component::{
     TypedAsyncAdapter, TypedAsyncComponent, TypedComponent,
 };
 use crate::cow_map::CowMap;
-use crate::effect::{EffectHandle, attach_effect_ctx};
+use crate::effect::{EffectHandle, WeakEffectHandle, attach_effect_ctx};
 use crate::error::{ComponentError, ComponentFrame, ComponentResult, CordisError};
 use crate::events;
 use crate::fiber::{
@@ -160,12 +160,48 @@ pub struct Context {
     /// Explicit enclosing effect batch collecting nested registrations across
     /// `.await` points and threads.
     pub(crate) scope: Option<EffectHandle>,
-    /// Caller context captured on service/listener entry for caller-scoped
-    /// effect attribution.
+    /// Explicit attribution attached by `with_caller`.
     pub(crate) caller: Option<Arc<Context>>,
 }
 
+/// Retain a dispatch view without keeping its runtime or collecting effects
+/// alive. A caller may be a temporary derived view, so each link needs its
+/// own snapshot rather than a weak reference to the original Context.
+#[derive(Clone)]
+pub(crate) struct WeakContext {
+    pub(crate) core: Weak<Core>,
+    pub(crate) fiber: Weak<Fiber>,
+    fiber_id: u64,
+    isolate: IsolateMap,
+    scope: Option<WeakEffectHandle>,
+    caller: Option<Arc<WeakContext>>,
+}
+
+impl WeakContext {
+    pub(crate) fn upgrade(&self) -> Option<Context> {
+        Some(Context {
+            core: self.core.upgrade()?,
+            fiber: self.fiber.clone(),
+            fiber_id: self.fiber_id,
+            isolate: self.isolate.clone(),
+            scope: self.scope.as_ref().and_then(WeakEffectHandle::upgrade),
+            caller: self.caller.as_deref().and_then(Self::upgrade).map(Arc::new),
+        })
+    }
+}
+
 impl Context {
+    pub(crate) fn downgrade(&self) -> WeakContext {
+        WeakContext {
+            core: Arc::downgrade(&self.core),
+            fiber: self.fiber.clone(),
+            fiber_id: self.fiber_id,
+            isolate: self.isolate.clone(),
+            scope: self.scope.as_ref().map(EffectHandle::downgrade),
+            caller: self.caller().map(|ctx| Arc::new(ctx.downgrade())),
+        }
+    }
+
     /// Create a fresh runtime with an active root context.
     pub fn new() -> Context {
         let core = Core::new();
@@ -280,8 +316,8 @@ impl Context {
         }
     }
 
-    /// The calling component's context, when invoked through a caller-bound
-    /// service or attributed handler.
+    /// The context attached by [`Self::with_caller`]. Event listeners receive
+    /// the dispatch context directly, including any such attribution.
     #[must_use]
     pub fn caller(&self) -> Option<&Context> {
         self.caller.as_deref()
@@ -883,7 +919,9 @@ impl Context {
         events::EventEmitter::from_bus(self, bus, "ctx.fiber")
     }
 
-    /// Register a listener; returns a handle that removes it when called.
+    /// Register a listener owned by this fiber. The listener's first argument
+    /// is the context dispatching the event, with its own service isolation.
+    /// Disposing the returned handle removes the listener.
     pub fn on<F>(&self, name: impl Into<String>, listener: F) -> Result<ListenerHandle, CordisError>
     where
         F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,

@@ -34,6 +34,68 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 #[test]
+fn emitter_views_preserve_the_caller_through_listeners_and_middleware() {
+    let root = Context::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = root
+        .isolate("marker")
+        .provide(&["marker"], move |owner| {
+            owner.set("marker", Arc::new(json!("caller")))?;
+            tx.send(owner.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let caller = rx.try_recv().unwrap();
+    fn marker(ctx: &Context) -> Option<Value> {
+        ctx.caller()?.get::<Value>("marker").map(|v| (*v).clone())
+    }
+
+    // The attributed dispatch context is temporary. The emitter must retain
+    // the caller's view without owning its runtime.
+    for emitter in [
+        EventEmitter::new(&root.with_caller(caller.clone())),
+        EventEmitter::new(&root)
+            .bind(&root.with_caller(caller.clone()))
+            .unwrap(),
+        root.with_caller(caller.clone()).events(),
+    ] {
+        emitter
+            .on("sync", |ctx, _| {
+                ctx.caller()?
+                    .on("caller-owned", |_, _| Some(json!(true)))
+                    .unwrap();
+                marker(ctx)
+            })
+            .unwrap();
+        emitter
+            .on_async("async", |ctx, _| async move { marker(&ctx) })
+            .unwrap();
+        emitter
+            .middleware("pipe", |ctx, _, next| next.call(json!([marker(ctx)])))
+            .unwrap();
+        emitter
+            .middleware_async("pipe", |ctx, mut values, next| async move {
+                values.as_array_mut().unwrap().push(json!(marker(&ctx)));
+                next.call(values).await
+            })
+            .unwrap();
+
+        assert_eq!(emitter.bail("sync", &Value::Null), Some(json!("caller")));
+        assert_eq!(
+            block_on(emitter.serial("async", &Value::Null)),
+            Some(json!("caller"))
+        );
+        assert_eq!(
+            block_on(emitter.waterfall_async("pipe", Value::Null, |v| v)).unwrap(),
+            json!(["caller", "caller"])
+        );
+    }
+    assert_eq!(root.bail("caller-owned", &Value::Null), Some(json!(true)));
+    assert!(owner.dispose());
+    assert_eq!(root.bail("caller-owned", &Value::Null), None);
+}
+
+#[test]
 fn rpc_listeners_using_the_same_event_are_filtered_by_the_service_label() {
     let root = Context::new();
     let label = IsolateLabel::new();

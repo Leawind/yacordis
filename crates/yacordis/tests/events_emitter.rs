@@ -136,6 +136,39 @@ fn emitter_listener_ends_with_its_subscriber_fiber() {
 }
 
 #[test]
+fn sync_emit_reports_an_async_listener_constructor_panic_and_continues() {
+    let root = Context::new();
+    let errors: ErrorLog = Arc::default();
+    let sink = errors.clone();
+    root.on_component_error(move |_, fiber, error| {
+        sink.lock().unwrap().push((fiber.id(), error.to_owned()));
+    })
+    .unwrap();
+    let owner = root
+        .inject(Inject::none(), |ctx| {
+            ctx.on_async("explode", |_, _| -> std::future::Ready<Option<Value>> {
+                panic!("before future construction")
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let log: Log = Arc::default();
+    let sink = log.clone();
+    root.on("explode", move |_, _| {
+        push(&sink, "after");
+        None
+    })
+    .unwrap();
+
+    root.emit("explode", &Value::Null);
+    assert_eq!(logged(&log), ["after"]);
+    let errors = errors.lock().unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, owner.id());
+    assert!(errors[0].1.contains("before future construction"));
+}
+
+#[test]
 fn listener_panic_is_reported_to_its_owner_fiber() {
     let ctx = Context::new();
     let errors: ErrorLog = Arc::default();

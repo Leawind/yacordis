@@ -22,7 +22,8 @@ fn event_sources_do_not_keep_their_runtime_alive() {
     let baseline = yacordis::test_support::live_objects();
     for _ in 0..100 {
         let ctx = Context::new();
-        let standalone = EventEmitter::new(&ctx);
+        let attributed = ctx.with_caller(ctx.isolate("caller"));
+        let standalone = EventEmitter::new(&attributed);
         standalone
             .on("tick", |_, _| None)
             .expect("register listener");
@@ -32,13 +33,15 @@ fn event_sources_do_not_keep_their_runtime_alive() {
         standalone
             .middleware("pipe", |_, value, next| next.call(value))
             .expect("register middleware");
-        let shared = ctx.events();
+        let shared = attributed.events();
         shared
             .on("shared", |_, _| None)
             .expect("register shared listener");
-        ctx.provide(&["emitter", "bus"], move |c| {
+        let bound = standalone.bind(&attributed).unwrap();
+        ctx.provide(&["emitter", "bus", "bound"], move |c| {
             c.set("emitter", Arc::new(standalone.clone()))?;
             c.set("bus", Arc::new(shared.clone()))?;
+            c.set("bound", Arc::new(bound.clone()))?;
             Ok(())
         })
         .expect("provide both emitters");

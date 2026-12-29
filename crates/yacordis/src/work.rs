@@ -39,11 +39,10 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::async_rt::{AsyncSignal, MaybeAsync};
-use crate::context::{Context, Core};
+use crate::context::{Context, WeakContext};
 use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::{ComponentError, CordisError};
 use crate::fiber::Fiber;
-use crate::isolate::IsolateMap;
 
 /// A work-completion callback: invoked by the framework with the
 /// outcome once the unit finished (or was cancelled).
@@ -156,9 +155,7 @@ enum DoneState {
 pub(crate) struct WorkUnit {
     pub id: u64,
     label: String,
-    fiber: Weak<Fiber>,
-    core: Weak<Core>,
-    isolate: IsolateMap,
+    ctx: WeakContext,
     cancelled: Arc<AtomicBool>,
     /// `join` waits for `Done`, which is set only after the completion
     /// callback (and any error reporting it triggered) returned.
@@ -206,7 +203,13 @@ impl WorkUnit {
         }
         // Executor callers use join_async. A timeout is never evidence that
         // a blocking worker has stopped touching component resources.
-        debug_assert!(!self.core.upgrade().is_some_and(|core| core.must_yield()));
+        debug_assert!(
+            !self
+                .ctx
+                .core
+                .upgrade()
+                .is_some_and(|core| core.must_yield())
+        );
         let _ = self.signal.wait_sync_until(
             || (*self.done.lock().unwrap() == DoneState::Done).then_some(()),
             Duration::MAX,
@@ -278,30 +281,16 @@ fn deliver<T>(unit: &Arc<WorkUnit>, callback: CompletionCallback<T>, outcome: Wo
         }
         *done = DoneState::Delivering;
     }
-    let mut report = None;
-    if let (Some(fiber), Some(core)) = (unit.fiber.upgrade(), unit.core.upgrade()) {
-        let ctx = Context {
-            core: core.clone(),
-            fiber: unit.fiber.clone(),
-            fiber_id: fiber.id,
-            isolate: unit.isolate.clone(),
-            scope: None,
-            caller: None,
-        };
+    if let (Some(fiber), Some(ctx)) = (unit.ctx.fiber.upgrade(), unit.ctx.upgrade()) {
         let _current = WorkCurrentGuard::enter(unit.id, fiber.id);
-        let result = catch_unwind(AssertUnwindSafe(|| callback(&ctx, outcome)));
-        if let Err(payload) = result {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| callback(&ctx, outcome))) {
             let message = crate::effect::panic_message(&payload);
-            report = Some((
-                fiber.clone(),
+            crate::registry::report_error(
+                &ctx.core,
+                &fiber,
                 format!("work completion for `{}` panicked: {message}", unit.label),
-            ));
+            );
         }
-        if let Some((fiber, message)) = report.take() {
-            crate::registry::report_error(&core, &fiber, message);
-        }
-        // Keep the fiber alive until the callback has finished.
-        drop(fiber);
     } else {
         drop(callback);
     }
@@ -317,7 +306,7 @@ fn deliver<T>(unit: &Arc<WorkUnit>, callback: CompletionCallback<T>, outcome: Wo
     if let Some(effect) = effect {
         effect.dispose();
     }
-    if let Some(fiber) = unit.fiber.upgrade() {
+    if let Some(fiber) = unit.ctx.fiber.upgrade() {
         fiber.prune_finished_batches();
     }
 }
@@ -382,7 +371,8 @@ impl Context {
     /// effect of the current fiber: unload cancels and joins it before
     /// rolling back. `on_done` runs on the worker thread as a
     /// framework-initiated call; it is dropped when the fiber is already
-    /// disposed.
+    /// disposed. The completion context preserves this view's isolation and
+    /// caller, and joins the original effect while it is still collecting.
     pub fn run_blocking<W, D>(
         &self,
         label: impl Into<String>,
@@ -488,7 +478,7 @@ impl Context {
         D: FnOnce(&Context, WorkOutcome<T>) + Send + 'static,
     {
         let exec = self.core.work.executor();
-        let unit = self.new_work_unit(label, &fiber, None);
+        let unit = self.new_work_unit(label, None);
         self.register_work(&fiber, &unit, "start blocking work")?;
         let worker_unit = unit.clone();
         let work_box: WorkClosure<T> = Box::new(work);
@@ -518,7 +508,7 @@ impl Context {
         D: FnOnce(&Context, WorkOutcome<T>) + Send + 'static,
     {
         let exec = self.core.work.executor();
-        let unit = self.new_work_unit(label, &fiber, Some(Arc::downgrade(&exec)));
+        let unit = self.new_work_unit(label, Some(Arc::downgrade(&exec)));
         self.register_work(&fiber, &unit, "spawn a future")?;
         let task_unit = unit.clone();
         let cancelled = unit.cancelled.clone();
@@ -555,15 +545,12 @@ impl Context {
     fn new_work_unit(
         &self,
         label: String,
-        fiber: &Arc<Fiber>,
         abort_target: Option<Weak<dyn WorkExecutor>>,
     ) -> Arc<WorkUnit> {
         Arc::new(WorkUnit {
             id: self.core.work.next_work_id(),
             label,
-            fiber: Arc::downgrade(fiber),
-            core: Arc::downgrade(&self.core),
-            isolate: self.isolate.clone(),
+            ctx: self.downgrade(),
             cancelled: Arc::new(AtomicBool::new(false)),
             done: Mutex::new(DoneState::Pending),
             signal: AsyncSignal::new(),
@@ -623,7 +610,7 @@ impl Context {
 }
 
 fn fiber_remove_work(unit: &Arc<WorkUnit>) {
-    if let Some(fiber) = unit.fiber.upgrade() {
+    if let Some(fiber) = unit.ctx.fiber.upgrade() {
         let mut inner = fiber.lock_inner();
         inner.works.retain(|entry| entry.id != unit.id);
     }

@@ -22,6 +22,42 @@ fn outcome_tag(outcome: &WorkOutcome) -> &'static str {
 }
 
 #[test]
+fn work_completion_preserves_its_caller_and_open_effect_scope() {
+    let root = Context::new();
+    let caller = root.isolate("marker");
+    caller
+        .provide(&["marker"], |c| {
+            c.set("marker", Arc::new(7u32))?;
+            Ok(())
+        })
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut seen = None;
+    let scope = root
+        .effect("collect work completion", |ctx| {
+            ctx.with_caller(caller.clone()).run_blocking(
+                "complete during setup",
+                |_| Ok(Value::Null),
+                move |done, _| {
+                    done.on("nested", |_, _| Some(json!(true))).unwrap();
+                    let marker = done
+                        .caller()
+                        .and_then(|c| c.get::<u32>("marker"))
+                        .map(|v| *v);
+                    tx.send(marker).unwrap();
+                },
+            )?;
+            // Keep setup open until the worker has registered the listener.
+            seen = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(root.bail("nested", &Value::Null), Some(json!(true)));
+    scope.dispose();
+    assert_eq!((seen, root.bail("nested", &Value::Null)), (Some(7), None));
+}
+
+#[test]
 fn blocking_work_completes_and_delivers() {
     let ctx = Context::new();
     let (tx, rx) = mpsc::channel::<String>();
