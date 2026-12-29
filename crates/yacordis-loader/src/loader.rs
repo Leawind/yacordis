@@ -80,8 +80,8 @@ pub struct ComponentManifest {
     pub required: Vec<String>,
     /// Optional service names (they never gate activation).
     pub optional: Vec<String>,
-    /// Service names the component declares it will provide once active
-    /// (`Component::provides`); used for dependency-cycle diagnostics.
+    /// Service names reserved as a group by the host before activation.
+    /// Competing providers wait until all their names are available.
     pub provides: Vec<String>,
 }
 
@@ -249,7 +249,7 @@ impl ComponentLibrary {
             });
         }
         let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.register_fiber(
+        self.lease.fibers.register(
             handle.clone(),
             handle.name().or_else(|| self.manifest.name.clone()),
         );
@@ -305,7 +305,10 @@ impl ComponentLibrary {
         }
         let handles = ctx.replace_component(self.component(), replacement.component())?;
         if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement.lease.adopt_fibers_from(&self.lease, &handles);
+            replacement
+                .lease
+                .fibers
+                .adopt_from(&self.lease.fibers, &handles);
         }
         Ok(handles)
     }
@@ -323,11 +326,9 @@ impl ComponentLibrary {
     /// 2. no fiber installed from this library is left undisposed;
     /// 3. no component instance is held outside the library's own adapter.
     ///
-    /// Before the checks the host waits for every lifecycle cascade in the
-    /// process to land ([`yacordis::quiesce`]), so concurrent interleaving
-    /// cannot leave the evidence stale — skipped when the unload itself
-    /// runs inside a lifecycle op (a disposer uninstalling its own library
-    /// mid-cascade), where the checks still guard correctness.
+    /// Before the checks, wait for this library's fibers to settle across
+    /// their host runtimes. When called from a lifecycle operation, skip
+    /// this wait to avoid waiting on the caller itself.
     ///
     /// On success the binary is unmapped: on Windows the artifact file
     /// becomes writable again, so the dev loop can rebuild and reload in
@@ -344,9 +345,7 @@ impl ComponentLibrary {
         }
         // Refuse fast while component code is in flight, before any wait.
         self.lease.check_in_flight()?;
-        if !yacordis::executing_lifecycle_op() {
-            yacordis::quiesce();
-        }
+        self.lease.fibers.settle();
         // Final sweep of the library's own residue: after every fiber of
         // this library is disposed, its context handles must leave the
         // table, so the lifecycle `install → use → dispose → unload`
@@ -359,16 +358,14 @@ impl ComponentLibrary {
     }
 
     /// Async counterpart of [`ComponentLibrary::unload`]: awaits
-    /// [`yacordis::quiesce_async`] without blocking the executor thread before
+    /// this library’s fiber transitions without blocking the executor before
     /// closing the lease and unmapping the binary.
     pub async fn unload_async(&self) -> Result<(), UnloadError> {
         if self.lease.is_closed() {
             return Ok(());
         }
         self.lease.check_in_flight()?;
-        if !yacordis::executing_lifecycle_op() {
-            yacordis::quiesce_async().await;
-        }
+        self.lease.fibers.settle_async().await;
         crate::vtable::handles().sweep_dead_contexts();
         crate::blobs::blobs().sweep();
         self.lease.close(&self.adapter)

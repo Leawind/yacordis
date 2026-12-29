@@ -26,8 +26,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::FiberLedger;
 use libloading::Library;
-use yacordis::{Component, FiberHandle, FiberState};
+use yacordis::Component;
 
 use crate::adapter::FfiComponent;
 use crate::verify::{ImageRange, LibraryAudit};
@@ -142,7 +143,7 @@ pub(crate) struct LibraryLease {
     adapters: Mutex<Vec<Weak<FfiComponent>>>,
     /// Fibers installed through the official install paths, for violation
     /// reporting. `FiberHandle::state()` self-reports `Disposed`.
-    fibers: Mutex<Vec<(FiberHandle, String)>>,
+    pub(crate) fibers: FiberLedger,
     /// The artifact path, for diagnostics.
     path: PathBuf,
     /// Mapped executable image range for runtime rogue-thread detection.
@@ -175,7 +176,7 @@ impl LibraryLease {
             }),
             library: Mutex::new(Some(library)),
             adapters: Mutex::new(Vec::new()),
-            fibers: Mutex::new(Vec::new()),
+            fibers: FiberLedger::default(),
             path,
             image_range,
             active_futures: AtomicUsize::new(0),
@@ -213,11 +214,7 @@ impl LibraryLease {
 
     pub(crate) fn audit(&self) -> LibraryAudit {
         let in_flight_calls: usize = self.gate.lock().unwrap().in_flight.values().sum();
-        let live_fibers = {
-            let mut fibers = self.fibers.lock().unwrap();
-            fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
-            fibers.len()
-        };
+        let live_fibers = self.fibers.snapshot().len();
         LibraryAudit {
             live_fibers,
             in_flight_calls,
@@ -275,55 +272,6 @@ impl LibraryLease {
         adapters.push(adapter);
     }
 
-    /// Register a fiber installed through an official install path
-    /// ([`ComponentLibrary::install`](crate::ComponentLibrary::install) or
-    /// a component-code child install). Disposed fibers are pruned here.
-    pub(crate) fn register_fiber(&self, handle: FiberHandle, name: Option<String>) {
-        let mut fibers = self.fibers.lock().unwrap();
-        fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
-        fibers.push((handle, name.unwrap_or_else(|| "unnamed".to_owned())));
-    }
-
-    /// Move the ledger entries for `handles` from `source` to this lease.
-    ///
-    /// Called after
-    /// [`ComponentLibrary::replace_in`](crate::ComponentLibrary::replace_in)
-    /// swapped the fibers to this library's component, so the unload proof
-    /// follows the fibers that now run this library's code. Handles absent
-    /// from the source ledger (installed outside the official paths) are
-    /// recorded here too, named from the fiber.
-    pub(crate) fn adopt_fibers_from(&self, source: &LibraryLease, handles: &[FiberHandle]) {
-        let fallback_names: Vec<String> = handles
-            .iter()
-            .map(|handle| handle.name().unwrap_or_else(|| "unnamed".to_owned()))
-            .collect();
-        let adopted: Vec<(FiberHandle, String)> = {
-            let mut source_fibers = source.fibers.lock().unwrap();
-            source_fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
-            handles
-                .iter()
-                .enumerate()
-                .map(|(index, handle)| {
-                    let id = handle.id();
-                    match source_fibers.iter().position(|(entry, _)| entry.id() == id) {
-                        Some(position) => source_fibers.remove(position),
-                        None => (handle.clone(), fallback_names[index].clone()),
-                    }
-                })
-                .collect()
-        };
-        let mut target_fibers = self.fibers.lock().unwrap();
-        target_fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
-        for entry in adopted {
-            if !target_fibers
-                .iter()
-                .any(|(existing, _)| existing.id() == entry.0.id())
-            {
-                target_fibers.push(entry);
-            }
-        }
-    }
-
     /// Fast pre-check: refuse while component code is in flight, without
     /// waiting for anything.
     pub(crate) fn check_in_flight(&self) -> Result<(), UnloadError> {
@@ -364,9 +312,7 @@ impl LibraryLease {
                 return Err(UnloadError::RogueThreads { count: rogue });
             }
         }
-        if let Some(fibers) = live_fibers(&self.fibers) {
-            return Err(UnloadError::FibersAlive { fibers });
-        }
+        self.fibers.check_empty()?;
         // Every fiber holding a component instance holds a clone of some
         // adapter. Child adapters are ledgered; the root is exempt from
         // the ledger (it belongs to the library handle), so its own strong
@@ -457,26 +403,6 @@ fn in_flight_error(in_flight: &HashMap<&'static str, usize>) -> UnloadError {
         .collect();
     calls.sort();
     UnloadError::InFlight { calls }
-}
-
-fn live_fibers(fibers: &Mutex<Vec<(FiberHandle, String)>>) -> Option<Vec<String>> {
-    let mut fibers = fibers.lock().unwrap();
-    fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
-    if fibers.is_empty() {
-        return None;
-    }
-    Some(
-        fibers
-            .iter()
-            .map(|(handle, name)| {
-                format!(
-                    "{name}#{} ({})",
-                    handle.id().unwrap_or(0),
-                    handle.state().as_str()
-                )
-            })
-            .collect(),
-    )
 }
 
 fn live_adapters(

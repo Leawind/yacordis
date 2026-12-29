@@ -520,7 +520,7 @@ export interface ComponentBase<Config = any> {
   name?: string
   /** Required and optional service dependencies. */
   inject?: InjectDeclaration
-  /** Service names this component declares it will provide (for cycle diagnostics). */
+  /** Reserve all names together for the lifetime of the fiber, waiting for any conflicts to clear. */
   provides?: readonly ServiceName[]
   /** Optional schema or validator function that validates/transforms raw config. */
   Config?: ConfigSchema<Config>
@@ -586,7 +586,6 @@ export interface RuntimeBridge {
   nextContextId(): number
   currentCaller(): Context | undefined
   registerCallback(entry: unknown): number
-  inheritContextSignal(newCtxId: number, parentCtxId: number): void
   callRaw(op: string, params: Record<string, unknown>, ctxId: number, binary?: Uint8Array): Promise<RawWireFrame>
   call(op: string, params: Record<string, unknown>, ctxId: number, binary?: Uint8Array): Promise<unknown>
   callOptimistic(op: string, params: Record<string, unknown>, ctxId: number): Promise<unknown>
@@ -1288,7 +1287,6 @@ export class Context {
   /** Create a derived context whose service `name` lives in a fresh isolation group. */
   isolate(name: ServiceName): Context {
     const newCtxId = this.#runtime.nextContextId()
-    this.#runtime.inheritContextSignal(newCtxId, this.#ctxId)
     this.#runtime.callOptimistic(
       'isolate',
       {

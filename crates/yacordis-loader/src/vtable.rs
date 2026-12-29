@@ -374,7 +374,7 @@ unsafe extern "C" fn v_component(
     };
     match ctx.component_dyn(child, config) {
         Ok(handle) => {
-            lease.register_fiber(handle.clone(), name);
+            lease.fibers.register(handle.clone(), name);
             handles().insert(HostObject::Fiber(handle))
         }
         Err(err) => {

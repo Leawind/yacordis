@@ -36,7 +36,6 @@ declare module '#sdk-runtime' {
     nextContextId(): number
     currentCaller(): PublicContext | undefined
     registerCallback(entry: unknown): number
-    inheritContextSignal(newCtxId: number, parentCtxId: number): void
     callRaw(op: string, params: Record<string, unknown>, ctxId: number, binary?: Uint8Array): Promise<RawWireFrame>
     call(op: string, params: Record<string, unknown>, ctxId: number, binary?: Uint8Array): Promise<unknown>
     callOptimistic(op: string, params: Record<string, unknown>, ctxId: number): Promise<unknown>

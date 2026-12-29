@@ -107,6 +107,7 @@
 mod adapter;
 pub mod blobs;
 mod digest;
+mod fiber_ledger;
 mod frames;
 mod handles;
 mod lease;
@@ -116,6 +117,8 @@ mod verify;
 mod vtable;
 
 pub use digest::{sha256 as sha256_digest, sha256_hex};
+#[doc(hidden)]
+pub use fiber_ledger::FiberLedger;
 pub use lease::UnloadError;
 pub use loader::{
     BuildOptions, ComponentLibrary, ComponentManifest, LoadError, Loader, MaterializedArtifact,

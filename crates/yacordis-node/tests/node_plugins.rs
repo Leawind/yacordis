@@ -1,8 +1,8 @@
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll, Wake, Waker};
+use std::task::{Context as TaskContext, Waker};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -14,55 +14,8 @@ use yacordis_node::{IpcError, IpcOptions, NodeLoader, NodeOptions, NodeWorker, U
 // that mint or assert zero live blobs so parallel test threads do not race.
 static BLOB_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-struct ThreadWaker(std::thread::Thread);
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut fut = std::pin::pin!(fut);
-    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-    let mut cx = TaskContext::from_waker(&waker);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => std::thread::park(),
-        }
-    }
-}
-
-struct TempPluginDir {
-    path: PathBuf,
-}
-
-impl TempPluginDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("yacordis-node-test-{label}-{pid}-{id}"));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp plugin dir");
-        Self { path }
-    }
-
-    fn write(&self, name: &str, contents: &str) -> PathBuf {
-        let file = self.path.join(name);
-        std::fs::write(&file, contents).expect("write fixture");
-        file
-    }
-}
-
-impl Drop for TempPluginDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::{TempPluginDir, block_on};
 
 #[test]
 fn detect_node_reports_version() {
@@ -1690,65 +1643,126 @@ export function apply(ctx) {
 }
 
 #[test]
-fn call_timeout_and_disposer_timeout_prevent_hung_plugin_deadlock() {
-    let dir = TempPluginDir::new("timeouts");
+fn declared_names_are_owned_across_root_module_and_child_installs() {
+    let dir = TempPluginDir::new("provides");
     let entry = dir.write(
-        "hanger.mjs",
+        "provides.mjs",
         r#"
-export const name = 'hanger-plugin'
+export const provides = ['reserved']
+export function apply(ctx, config) {
+  ctx.provide('owner', config)
+  ctx.use({
+    provides: ['reserved'],
+    apply(child) { child.provide('child-ran', true) },
+  })
+}
+"#,
+    );
+    let host = NodeLoader::load_file(&entry).unwrap();
+    let module = host.load_module(&entry).unwrap();
+    let ctx = Context::new();
+    block_on(async {
+        let first = host.install_async(&ctx, json!(1)).await.unwrap();
+        assert_eq!(first.state(), FiberState::Active);
+        assert!(
+            !ctx.has("child-ran"),
+            "the child must wait on its parent's reservation"
+        );
+        assert!(
+            !ctx.has("reserved"),
+            "ownership alone does not publish a value"
+        );
+        let second = module.install_async(&ctx, json!(2)).await.unwrap();
+        assert_eq!(second.state(), FiberState::Pending);
+        first.update_async(json!(3)).await.unwrap();
+        assert_eq!(second.state(), FiberState::Pending);
+        assert_eq!(*ctx.get::<Value>("owner").unwrap(), json!(3));
+        first.dispose_async().await;
+        assert_eq!(second.settled().await.state, FiberState::Active);
+        assert_eq!(*ctx.get::<Value>("owner").unwrap(), json!(2));
+        assert!(!ctx.has("child-ran"));
+        second.dispose_async().await;
+        drop(module);
+        host.unload_async().await.unwrap();
+    });
+}
+
+#[test]
+fn reload_releases_old_signals_and_preserves_them_through_disposal() {
+    let dir = TempPluginDir::new("reload-signals");
+    let entry = dir.write(
+        "signals.mjs",
+        r#"
+const signals = []
+let aborted = 0
 export function apply(ctx) {
-  ctx.on('hang/sync', async () => {
-    await new Promise(() => {})
-    return { never: true }
+  const isolated = ctx.isolate('local')
+  signals.push(new WeakRef(isolated.fiber.signal))
+  isolated.on('signal_stats', async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    global.gc()
+    return { aborted, retained: signals.filter(ref => ref.deref()).length }
   })
-  ctx.on('hang/async', async () => {
-    await new Promise(() => {})
-    return { never: true }
-  })
-  return async () => {
-    await new Promise(() => {})
+  return () => {
+    if (isolated.fiber.signal.aborted && ctx.fiber.signal === isolated.fiber.signal) aborted++
   }
 }
 "#,
     );
-
-    let opts = NodeOptions::default()
-        .with_call_timeout(Duration::from_millis(200))
-        .with_disposer_timeout(Duration::from_millis(200));
-
+    let options = NodeOptions::default().with_node_arg("--expose-gc");
+    let host = NodeLoader::load_with_options(&entry, &options).unwrap();
     let ctx = Context::new();
-    let host = NodeLoader::load_with_options(&entry, &opts).expect("load hanger");
     block_on(async {
-        let fiber = host.install_async(&ctx, json!({})).await.expect("install");
-        assert_eq!(fiber.state(), FiberState::Active);
-
-        let t0 = Instant::now();
-        let sync_res = ctx.bail("hang/sync", &json!({}));
-        assert_eq!(sync_res, None, "hung sync call must time out");
-        assert!(
-            t0.elapsed() < Duration::from_secs(3),
-            "sync call timeout took too long: {:?}",
-            t0.elapsed()
-        );
-
-        let t1 = Instant::now();
-        let async_res = ctx.serial("hang/async", &json!({})).await;
-        assert_eq!(async_res, None, "hung async call must time out");
-        assert!(
-            t1.elapsed() < Duration::from_secs(3),
-            "async call timeout took too long: {:?}",
-            t1.elapsed()
-        );
-
-        let t2 = Instant::now();
-        fiber.dispose_async().await;
-        host.unload_async().await.expect("unload after timeout");
-        assert!(
-            t2.elapsed() < Duration::from_secs(3),
-            "disposer timeout + unload took too long: {:?}",
-            t2.elapsed()
-        );
+        let handle = host.install_async(&ctx, json!(0)).await.unwrap();
+        assert_eq!(host.resource_counts(), (2, 1));
+        for round in 1..=16 {
+            handle.update_async(json!(round)).await.unwrap();
+            assert_eq!(host.resource_counts(), (2, 1), "reload {round}");
+        }
+        let stats = ctx.serial("signal_stats", &Value::Null).await.unwrap();
+        assert_eq!(stats["aborted"], 16);
+        assert_eq!(stats["retained"], 1, "only the current apply is reachable");
+        handle.dispose_async().await;
+        assert_eq!(host.resource_counts(), (0, 0), "before worker shutdown");
+        host.unload_async().await.unwrap();
     });
+}
+
+#[test]
+fn async_shutdown_yields_while_reaping_blocked_io_threads() {
+    let dir = TempPluginDir::new("async-shutdown");
+    let entry = dir.write(
+        "output.mjs",
+        "console.log('pause'); export function apply() {}",
+    );
+    let (entered, wait_entered) = std::sync::mpsc::channel();
+    let (release, wait_release) = std::sync::mpsc::channel();
+    let wait_release = Mutex::new(wait_release);
+    let opts = NodeOptions::default().with_ipc(IpcOptions {
+        log_sink: Some(Arc::new(move |_, _, message| {
+            if message == "pause" {
+                entered.send(()).unwrap();
+                let _ = wait_release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3));
+            }
+        })),
+        ..Default::default()
+    });
+    let host = NodeLoader::load_with_options(&entry, &opts).unwrap();
+    wait_entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let mut unload = std::pin::pin!(host.unload_async());
+    let first = unload
+        .as_mut()
+        .poll(&mut TaskContext::from_waker(Waker::noop()));
+    release.send(()).unwrap();
+    assert!(
+        first.is_pending(),
+        "shutdown must yield while the sink is busy"
+    );
+    block_on(unload).unwrap();
+    assert!(host.is_unloaded());
 }
 
 #[test]

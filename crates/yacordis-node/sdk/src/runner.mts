@@ -151,8 +151,6 @@ class GuestRuntime {
   #callbacks = new Map<number, unknown>()
   #frameControllers = new Map<number, AbortController>()
   #ctxControllers = new Map<number, AbortController>()
-  #ctxToRoot = new Map<number, number>()
-  #ownCtxIds = new Set<number>()
   #rootComponent: NormalizedComponent
   #maxFrameBytes: number = MAX_FRAME_BYTES
   #loadSeq = 0
@@ -201,26 +199,9 @@ class GuestRuntime {
     return id
   }
 
-  inheritContextSignal(newCtxId: number, parentCtxId: number): void {
-    const rootId = this.#ctxToRoot.get(parentCtxId) ?? parentCtxId
-    this.#ctxToRoot.set(newCtxId, rootId)
-    this.#ownCtxIds.add(newCtxId)
-  }
-
-  #getContextController(ctxId: number): AbortController {
-    const rootId = this.#ctxToRoot.get(ctxId) ?? ctxId
-    let controller = this.#ctxControllers.get(rootId)
-    if (!controller) {
-      controller = new AbortController()
-      this.#ctxControllers.set(rootId, controller)
-    }
-    return controller
-  }
-
-  #makeContext(ctxId: number, { isTransient = false }: { isTransient?: boolean } = {}): Context {
-    const controller = this.#getContextController(ctxId)
+  #makeContext(ctxId: number, signal: AbortSignal): Context {
     const fiber: ContextFiber = Object.freeze({
-      signal: controller.signal,
+      signal,
       middleware: <Value = unknown, Ret = Value>(
         name: string,
         handler: MiddlewareHandler<Value, Ret>,
@@ -240,9 +221,6 @@ class GuestRuntime {
         return this.setContextInject(ctxId, deps)
       },
     })
-    if (!isTransient) {
-      this.#ownCtxIds.add(ctxId)
-    }
     return Context._create(this, ctxId, fiber)
   }
 
@@ -342,10 +320,13 @@ class GuestRuntime {
         const msg = header as CancelMessage
         if (msg.frame_id) {
           this.#frameControllers.get(msg.frame_id)?.abort()
+          this.#frameControllers.delete(msg.frame_id)
         }
         if (msg.ctx_id !== undefined) {
-          const rootId = this.#ctxToRoot.get(msg.ctx_id) ?? msg.ctx_id
-          this.#ctxControllers.get(rootId)?.abort()
+          // The host cancels an apply by its execution id. Disposers and
+          // isolated contexts already hold the same AbortSignal directly.
+          this.#ctxControllers.get(msg.ctx_id)?.abort()
+          this.#ctxControllers.delete(msg.ctx_id)
         }
         break
       }
@@ -381,9 +362,9 @@ class GuestRuntime {
     const frameController = new AbortController()
     this.#frameControllers.set(frameId, frameController)
     const pendingOps: Promise<unknown>[] = []
-    const isTransientCaller = callerCtxId !== undefined && callerCtxId !== ctxId && !this.#ownCtxIds.has(callerCtxId)
+    // Caller ids are minted for this invocation only, including RPC calls.
     const callerCtx = callerCtxId !== undefined
-      ? this.#makeContext(callerCtxId, { isTransient: isTransientCaller })
+      ? this.#makeContext(callerCtxId, this.#ctxControllers.get(callerCtxId)?.signal ?? frameController.signal)
       : undefined
     const store: InvokeStore = {
       frameId,
@@ -396,8 +377,8 @@ class GuestRuntime {
       const outcome = await this.#als.run(store, async () => {
         if (kind === 'apply') {
           // A fresh apply execution starts with an un-aborted controller.
-          this.#ctxToRoot.set(ctxId, ctxId)
-          this.#ctxControllers.set(ctxId, new AbortController())
+          const controller = new AbortController()
+          this.#ctxControllers.set(ctxId, controller)
 
           const component = (callbackId === 0
             ? this.#rootComponent
@@ -405,7 +386,7 @@ class GuestRuntime {
           if (!component) {
             throw new Error(`unknown component callback id ${callbackId}`)
           }
-          const ctx = this.#makeContext(ctxId)
+          const ctx = this.#makeContext(ctxId, controller.signal)
           const resolvedConfig = await validateConfig(component.configSchema, args)
           const ret = await component.apply(ctx, resolvedConfig)
           await flushPending(pendingOps)
@@ -486,10 +467,6 @@ class GuestRuntime {
       }
     } finally {
       this.#frameControllers.delete(frameId)
-      if (isTransientCaller && callerCtxId !== undefined) {
-        this.#ctxControllers.delete(callerCtxId)
-        this.#ctxToRoot.delete(callerCtxId)
-      }
     }
   }
 

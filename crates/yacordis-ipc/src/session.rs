@@ -1,8 +1,7 @@
 //! Full-duplex IPC session, non-blocking reader demux, call-stack tunneling,
 //! and host-operation dispatch.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -54,12 +53,143 @@ const MAX_STDERR_TAIL_BYTES: usize = 64 * 1024;
 struct ContextEntry {
     ctx: Context,
     root_ctx_id: u64,
-    exec_ctx_ids: Arc<Mutex<Vec<u64>>>,
 }
 
 enum LifecycleHandle {
     Effect(EffectHandle),
     Fiber(FiberHandle),
+}
+
+impl LifecycleHandle {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Effect(handle) => handle.is_alive(),
+            Self::Fiber(handle) => handle.state() != FiberState::Disposed,
+        }
+    }
+}
+
+/// An apply gets a fresh id even when its fiber survives a reload. Index by
+/// that id so that late cleanup cannot revoke a newer execution's handles.
+#[derive(Default)]
+struct Execution {
+    derived: Vec<u64>,
+    handles: HashSet<u64>,
+    transfers: Option<Arc<Mutex<Transfers>>>,
+}
+
+#[derive(Default)]
+struct Resources {
+    contexts: HashMap<u64, ContextEntry>,
+    executions: HashMap<u64, Execution>,
+    handles: HashMap<u64, (u64, LifecycleHandle)>,
+    // A callback's transient caller may register an effect on another fiber
+    // whose lifetime exceeds the call. Keep its early-disposal handle until
+    // disposal and periodically prune the ones implicitly reverted.
+    detached: HashSet<u64>,
+    next_sweep: usize,
+}
+
+impl Resources {
+    fn register(&mut self, ctx_id: u64, ctx: Context) {
+        self.contexts.insert(
+            ctx_id,
+            ContextEntry {
+                ctx,
+                root_ctx_id: ctx_id,
+            },
+        );
+        self.executions.insert(ctx_id, Execution::default());
+    }
+
+    fn derive(&mut self, ctx_id: u64, new_id: u64, ctx: Context) -> Result<(), String> {
+        let root_ctx_id = self
+            .contexts
+            .get(&ctx_id)
+            .ok_or_else(|| format!("unknown or disposed context id `{ctx_id}`"))?
+            .root_ctx_id;
+        if new_id == 0 || new_id % 2 != 0 || self.contexts.contains_key(&new_id) {
+            return Err(format!("invalid derived context id `{new_id}`"));
+        }
+        self.executions
+            .get_mut(&root_ctx_id)
+            .unwrap()
+            .derived
+            .push(new_id);
+        self.contexts
+            .insert(new_id, ContextEntry { ctx, root_ctx_id });
+        Ok(())
+    }
+
+    fn insert_handle(&mut self, ctx_id: u64, id: u64, handle: LifecycleHandle) {
+        let Some(entry) = self.contexts.get(&ctx_id) else {
+            // A background registration raced the end of the execution.
+            return;
+        };
+        let root = entry.root_ctx_id;
+        self.executions.get_mut(&root).unwrap().handles.insert(id);
+        self.handles.insert(id, (root, handle));
+    }
+
+    fn get(&self, id: &u64) -> Option<&LifecycleHandle> {
+        self.handles.get(id).map(|(_, handle)| handle)
+    }
+
+    fn take_handle(&mut self, id: u64) -> Option<LifecycleHandle> {
+        let (root, handle) = self.handles.remove(&id)?;
+        if let Some(exec) = self.executions.get_mut(&root) {
+            exec.handles.remove(&id);
+        } else {
+            self.detached.remove(&id);
+        }
+        Some(handle)
+    }
+
+    fn transfers(&mut self, ctx_id: u64) -> Result<Arc<Mutex<Transfers>>, String> {
+        let root = self
+            .contexts
+            .get(&ctx_id)
+            .ok_or_else(|| format!("unknown or disposed context id `{ctx_id}`"))?
+            .root_ctx_id;
+        Ok(self
+            .executions
+            .get_mut(&root)
+            .unwrap()
+            .transfers
+            .get_or_insert_with(Default::default)
+            .clone())
+    }
+
+    fn release(&mut self, root: u64, transient: bool) -> Option<Execution> {
+        let execution = self.executions.remove(&root)?;
+        self.contexts.remove(&root);
+        for id in &execution.derived {
+            self.contexts.remove(id);
+        }
+        for id in &execution.handles {
+            if transient && self.get(id).is_some_and(LifecycleHandle::is_live) {
+                self.detached.insert(*id);
+            } else {
+                self.handles.remove(id);
+            }
+        }
+        if self.detached.len() >= self.next_sweep.max(64) {
+            self.detached.retain(|id| {
+                if self
+                    .handles
+                    .get(id)
+                    .is_some_and(|(_, handle)| handle.is_live())
+                {
+                    true
+                } else {
+                    self.handles.remove(id);
+                    false
+                }
+            });
+            self.next_sweep = self.detached.len() * 2;
+        }
+        Some(execution)
+    }
 }
 
 struct HostCall {
@@ -86,13 +216,21 @@ enum FrameEvent {
     TimedOut,
 }
 
-struct TimeoutWheelState {
-    heap: BinaryHeap<Reverse<(Instant, u64)>>,
-    entries: HashMap<u64, Weak<AsyncFrameChannel>>,
+type Deadline = (Instant, u64);
+
+struct TimeoutRegistration(Deadline);
+
+impl Drop for TimeoutRegistration {
+    fn drop(&mut self) {
+        // A completed or cancelled frame must not retain an entry for the
+        // remainder of a potentially long timeout.
+        let wheel = TimeoutWheel::global();
+        wheel.entries.lock().unwrap().remove(&self.0);
+    }
 }
 
 struct TimeoutWheel {
-    state: Mutex<TimeoutWheelState>,
+    entries: Mutex<BTreeMap<Deadline, Weak<AsyncFrameChannel>>>,
     cv: Condvar,
     next_id: AtomicU64,
 }
@@ -102,60 +240,54 @@ impl TimeoutWheel {
         static WHEEL: OnceLock<TimeoutWheel> = OnceLock::new();
         WHEEL.get_or_init(|| {
             let wheel = TimeoutWheel {
-                state: Mutex::new(TimeoutWheelState {
-                    heap: BinaryHeap::new(),
-                    entries: HashMap::new(),
-                }),
+                entries: Mutex::new(BTreeMap::new()),
                 cv: Condvar::new(),
                 next_id: AtomicU64::new(1),
             };
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("yacordis-ipc-timeout".to_owned())
-                .spawn(timeout_wheel_loop);
+                .spawn(timeout_wheel_loop)
+                .expect("spawn IPC timeout worker");
             wheel
         })
     }
 
-    fn schedule(deadline: Instant, channel: Weak<AsyncFrameChannel>) {
+    fn schedule(deadline: Instant, channel: Weak<AsyncFrameChannel>) -> TimeoutRegistration {
         let wheel = Self::global();
         let id = wheel.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut state = wheel.state.lock().unwrap();
-        state.entries.insert(id, channel);
-        state.heap.push(Reverse((deadline, id)));
-        wheel.cv.notify_one();
+        let key = (deadline, id);
+        let mut entries = wheel.entries.lock().unwrap();
+        entries.insert(key, channel);
+        if entries
+            .first_key_value()
+            .is_some_and(|(first, _)| *first == key)
+        {
+            wheel.cv.notify_one();
+        }
+        TimeoutRegistration(key)
     }
 }
 
 fn timeout_wheel_loop() {
     let wheel = TimeoutWheel::global();
     loop {
-        let mut expired = Vec::new();
-        {
-            let mut state = wheel.state.lock().unwrap();
+        let expired = {
+            let mut entries = wheel.entries.lock().unwrap();
             loop {
-                let Some(&Reverse((deadline, id))) = state.heap.peek() else {
-                    state = wheel.cv.wait(state).unwrap();
+                let Some((&(deadline, _), _)) = entries.first_key_value() else {
+                    entries = wheel.cv.wait(entries).unwrap();
                     continue;
                 };
                 let now = Instant::now();
                 if deadline <= now {
-                    state.heap.pop();
-                    if let Some(weak) = state.entries.remove(&id) {
-                        expired.push(weak);
-                    }
-                } else {
-                    if !expired.is_empty() {
-                        break;
-                    }
-                    let (next_state, _) = wheel.cv.wait_timeout(state, deadline - now).unwrap();
-                    state = next_state;
+                    // Deliver the last expiry before sleeping on an empty queue.
+                    break entries.pop_first().unwrap().1;
                 }
+                entries = wheel.cv.wait_timeout(entries, deadline - now).unwrap().0;
             }
-        }
-        for weak in expired {
-            if let Some(ch) = weak.upgrade() {
-                let _ = ch.send(FrameEvent::TimedOut);
-            }
+        };
+        if let Some(ch) = expired.upgrade() {
+            let _ = ch.send(FrameEvent::TimedOut);
         }
     }
 }
@@ -325,12 +457,12 @@ fn block_on_sync<F: Future>(fut: F) -> F::Output {
 /// middleware invocation returns, avoiding strong reference leaks.
 struct CallerContextGuard {
     session: Arc<IpcSession>,
-    exec_ctx_ids: Arc<Mutex<Vec<u64>>>,
+    ctx_id: u64,
 }
 
 impl Drop for CallerContextGuard {
     fn drop(&mut self) {
-        self.session.remove_execution_contexts(&self.exec_ctx_ids);
+        self.session.release_execution(self.ctx_id, true);
     }
 }
 
@@ -380,6 +512,18 @@ struct PendingBlobRead {
     data: Arc<blobs::BlobData>,
 }
 
+impl Drop for PendingBlobRead {
+    fn drop(&mut self) {
+        blobs::release(self.minted_id);
+    }
+}
+
+#[derive(Default)]
+struct Transfers {
+    uploads: HashMap<u64, PendingBlobUpload>,
+    reads: HashMap<u64, PendingBlobRead>,
+}
+
 type LoadModuleReplySender = mpsc::Sender<Result<(u64, ComponentManifest), String>>;
 
 pub(crate) struct IpcSession {
@@ -397,10 +541,7 @@ pub(crate) struct IpcSession {
     dead: AtomicBool,
     shutting_down: AtomicBool,
     active_frames: Arc<Mutex<HashMap<u64, FrameSink>>>,
-    contexts: Mutex<HashMap<u64, ContextEntry>>,
-    handles: Mutex<HashMap<u64, LifecycleHandle>>,
-    pending_blob_uploads: Mutex<HashMap<u64, PendingBlobUpload>>,
-    pending_blob_reads: Mutex<HashMap<u64, PendingBlobRead>>,
+    resources: Mutex<Resources>,
     pending_load_modules: Mutex<HashMap<u64, LoadModuleReplySender>>,
     log_sink: Option<LogSink>,
     on_disconnect: Option<DisconnectCallback>,
@@ -442,10 +583,7 @@ impl IpcSession {
             dead: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             active_frames: Arc::new(Mutex::new(HashMap::new())),
-            contexts: Mutex::new(HashMap::new()),
-            handles: Mutex::new(HashMap::new()),
-            pending_blob_uploads: Mutex::new(HashMap::new()),
-            pending_blob_reads: Mutex::new(HashMap::new()),
+            resources: Mutex::new(Resources::default()),
             pending_load_modules: Mutex::new(HashMap::new()),
             log_sink,
             on_disconnect,
@@ -530,46 +668,45 @@ impl IpcSession {
 
     /// Allocate a fresh odd context id and record it as the root of an `apply`
     /// execution.
-    pub(crate) fn register_execution_context(&self, ctx: Context) -> (u64, Arc<Mutex<Vec<u64>>>) {
+    pub(crate) fn register_execution_context(&self, ctx: Context) -> u64 {
         let ctx_id = self.next_ctx_id.fetch_add(2, Ordering::Relaxed);
-        let exec_ctx_ids = Arc::new(Mutex::new(vec![ctx_id]));
-        self.contexts.lock().unwrap().insert(
-            ctx_id,
-            ContextEntry {
-                ctx,
-                root_ctx_id: ctx_id,
-                exec_ctx_ids: Arc::clone(&exec_ctx_ids),
-            },
-        );
-        (ctx_id, exec_ctx_ids)
+        self.resources.lock().unwrap().register(ctx_id, ctx);
+        ctx_id
     }
 
-    /// Register a transient context id for the caller of a listener or
-    /// middleware invocation. The returned guard removes the entry on drop.
     fn register_caller_context(self: &Arc<Self>, ctx: Context) -> (u64, CallerContextGuard) {
-        let (ctx_id, exec_ctx_ids) = self.register_execution_context(ctx);
+        let ctx_id = self.register_execution_context(ctx);
         (
             ctx_id,
             CallerContextGuard {
                 session: Arc::clone(self),
-                exec_ctx_ids,
+                ctx_id,
             },
         )
     }
 
-    pub(crate) fn remove_execution_contexts(&self, exec_ctx_ids: &Arc<Mutex<Vec<u64>>>) {
-        let ids: Vec<u64> = exec_ctx_ids.lock().unwrap().drain(..).collect();
-        if ids.is_empty() {
-            return;
-        }
-        let mut contexts = self.contexts.lock().unwrap();
-        for id in ids {
-            contexts.remove(&id);
-        }
+    pub(crate) fn release_execution(&self, ctx_id: u64, transient: bool) {
+        // Drop staged buffers and release any read pins outside the table lock.
+        let released = self.resources.lock().unwrap().release(ctx_id, transient);
+        drop(released);
     }
 
     fn context_entry(&self, ctx_id: u64) -> Option<ContextEntry> {
-        self.contexts.lock().unwrap().get(&ctx_id).cloned()
+        self.resources
+            .lock()
+            .unwrap()
+            .contexts
+            .get(&ctx_id)
+            .cloned()
+    }
+
+    pub(crate) fn resource_counts(&self) -> (usize, usize) {
+        let resources = self.resources.lock().unwrap();
+        (resources.contexts.len(), resources.handles.len())
+    }
+
+    fn transfers(&self, ctx_id: u64) -> Result<Arc<Mutex<Transfers>>, String> {
+        self.resources.lock().unwrap().transfers(ctx_id)
     }
 
     fn emit_log(&self, level: i32, target: &str, message: &str) {
@@ -880,9 +1017,8 @@ impl IpcSession {
             } else {
                 session.call_timeout
             };
-            if let Some(t) = timeout {
-                TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch));
-            }
+            let _deadline =
+                timeout.map(|t| TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch)));
 
             loop {
                 match ch.recv().await {
@@ -1008,9 +1144,9 @@ impl IpcSession {
                 ))));
             }
 
-            if let Some(t) = session.call_timeout {
-                TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch));
-            }
+            let _deadline = session
+                .call_timeout
+                .map(|t| TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch)));
 
             let mut next_slot = Some(next);
             loop {
@@ -1234,7 +1370,7 @@ impl IpcSession {
                 let handle_id = call.params["handle_id"]
                     .as_u64()
                     .ok_or_else(|| "dispose_handle requires numeric `handle_id`".to_owned())?;
-                let removed = self.handles.lock().unwrap().remove(&handle_id);
+                let removed = self.resources.lock().unwrap().take_handle(handle_id);
                 let disposed = match removed {
                     Some(LifecycleHandle::Effect(effect)) => {
                         effect.dispose_async().await;
@@ -1249,7 +1385,7 @@ impl IpcSession {
                 let handle_id = call.params["handle_id"]
                     .as_u64()
                     .ok_or_else(|| "fiber_dispose requires numeric `handle_id`".to_owned())?;
-                let removed = self.handles.lock().unwrap().remove(&handle_id);
+                let removed = self.resources.lock().unwrap().take_handle(handle_id);
                 let disposed = match removed {
                     Some(LifecycleHandle::Fiber(fiber)) => fiber.dispose_async().await,
                     Some(LifecycleHandle::Effect(effect)) => {
@@ -1266,7 +1402,7 @@ impl IpcSession {
                     .ok_or_else(|| "fiber_update requires numeric `handle_id`".to_owned())?;
                 let config = call.params.get("config").cloned().unwrap_or(Value::Null);
                 let fiber = {
-                    let handles = self.handles.lock().unwrap();
+                    let handles = self.resources.lock().unwrap();
                     match handles.get(&handle_id) {
                         Some(LifecycleHandle::Fiber(fiber)) => fiber.clone(),
                         _ => return Err(format!("unknown fiber handle `{handle_id}`")),
@@ -1292,7 +1428,7 @@ impl IpcSession {
                 let handle_id = call.params.get("handle_id").and_then(Value::as_u64);
                 let fiber = match handle_id {
                     Some(id) if id != 0 => {
-                        let handles = self.handles.lock().unwrap();
+                        let handles = self.resources.lock().unwrap();
                         match handles.get(&id) {
                             Some(LifecycleHandle::Fiber(fiber)) => fiber.clone(),
                             _ => return Err(format!("unknown fiber handle `{id}`")),
@@ -1390,10 +1526,11 @@ impl IpcSession {
                     })
                     .await
                     .map_err(|err| err.to_string())?;
-                self.handles
-                    .lock()
-                    .unwrap()
-                    .insert(handle_id, LifecycleHandle::Effect(handle));
+                self.resources.lock().unwrap().insert_handle(
+                    call.ctx_id,
+                    handle_id,
+                    LifecycleHandle::Effect(handle),
+                );
                 return Ok((Value::Null, Vec::new()));
             }
             "component" => {
@@ -1425,11 +1562,13 @@ impl IpcSession {
                 let fiber_id = handle.id();
                 let state = snapshot.state.as_str();
                 self.lease
-                    .register_fiber(handle.clone(), handle.name().or(manifest.name));
-                self.handles
-                    .lock()
-                    .unwrap()
-                    .insert(handle_id, LifecycleHandle::Fiber(handle));
+                    .fibers
+                    .register(handle.clone(), handle.name().or(manifest.name));
+                self.resources.lock().unwrap().insert_handle(
+                    call.ctx_id,
+                    handle_id,
+                    LifecycleHandle::Fiber(handle),
+                );
                 return Ok((json!({ "fiber_id": fiber_id, "state": state }), Vec::new()));
             }
             _ => {}
@@ -1481,7 +1620,9 @@ impl IpcSession {
             let upload_id = call.params["upload_id"]
                 .as_u64()
                 .ok_or_else(|| "blob_write_abort requires numeric `upload_id`".to_owned())?;
-            self.pending_blob_uploads.lock().unwrap().remove(&upload_id);
+            if let Ok(transfers) = self.transfers(call.ctx_id) {
+                transfers.lock().unwrap().uploads.remove(&upload_id);
+            }
             return Ok((Value::Null, Vec::new()));
         }
 
@@ -1489,9 +1630,9 @@ impl IpcSession {
             let read_id = call.params["read_id"]
                 .as_u64()
                 .ok_or_else(|| "blob_read_abort requires numeric `read_id`".to_owned())?;
-            let removed = self.pending_blob_reads.lock().unwrap().remove(&read_id);
-            if let Some(entry) = removed {
-                blobs::release(entry.minted_id);
+            if let Ok(transfers) = self.transfers(call.ctx_id) {
+                let removed = transfers.lock().unwrap().reads.remove(&read_id);
+                drop(removed);
             }
             return Ok((Value::Null, Vec::new()));
         }
@@ -1500,7 +1641,7 @@ impl IpcSession {
             let handle_id = call.params["handle_id"]
                 .as_u64()
                 .ok_or_else(|| "dispose_handle requires numeric `handle_id`".to_owned())?;
-            let removed = self.handles.lock().unwrap().remove(&handle_id);
+            let removed = self.resources.lock().unwrap().take_handle(handle_id);
             let disposed = match removed {
                 Some(LifecycleHandle::Effect(effect)) => {
                     effect.dispose();
@@ -1516,7 +1657,7 @@ impl IpcSession {
             let handle_id = call.params["handle_id"]
                 .as_u64()
                 .ok_or_else(|| "fiber_dispose requires numeric `handle_id`".to_owned())?;
-            let removed = self.handles.lock().unwrap().remove(&handle_id);
+            let removed = self.resources.lock().unwrap().take_handle(handle_id);
             let disposed = match removed {
                 Some(LifecycleHandle::Fiber(fiber)) => fiber.dispose(),
                 Some(LifecycleHandle::Effect(effect)) => {
@@ -1534,7 +1675,7 @@ impl IpcSession {
                 .ok_or_else(|| "fiber_update requires numeric `handle_id`".to_owned())?;
             let config = call.params.get("config").cloned().unwrap_or(Value::Null);
             let fiber = {
-                let handles = self.handles.lock().unwrap();
+                let handles = self.resources.lock().unwrap();
                 match handles.get(&handle_id) {
                     Some(LifecycleHandle::Fiber(fiber)) => fiber.clone(),
                     _ => return Err(format!("unknown fiber handle `{handle_id}`")),
@@ -1549,7 +1690,7 @@ impl IpcSession {
                 .as_u64()
                 .ok_or_else(|| "fiber_state requires numeric `handle_id`".to_owned())?;
             let state = {
-                let handles = self.handles.lock().unwrap();
+                let handles = self.resources.lock().unwrap();
                 match handles.get(&handle_id) {
                     Some(LifecycleHandle::Fiber(fiber)) => fiber.state(),
                     _ => FiberState::Disposed,
@@ -1572,7 +1713,7 @@ impl IpcSession {
             let handle_id = call.params.get("handle_id").and_then(Value::as_u64);
             let fiber = match handle_id {
                 Some(id) if id != 0 => {
-                    let handles = self.handles.lock().unwrap();
+                    let handles = self.resources.lock().unwrap();
                     match handles.get(&id) {
                         Some(LifecycleHandle::Fiber(fiber)) => fiber.clone(),
                         _ => return Err(format!("unknown fiber handle `{id}`")),
@@ -1632,19 +1773,11 @@ impl IpcSession {
                 let new_ctx_id = call.params["new_ctx_id"]
                     .as_u64()
                     .ok_or_else(|| "isolate requires numeric `new_ctx_id`".to_owned())?;
-                let entry = self
-                    .context_entry(call.ctx_id)
-                    .ok_or_else(|| format!("unknown or disposed context id `{}`", call.ctx_id))?;
-                let derived = ctx.isolate(&name);
-                entry.exec_ctx_ids.lock().unwrap().push(new_ctx_id);
-                self.contexts.lock().unwrap().insert(
+                self.resources.lock().unwrap().derive(
+                    call.ctx_id,
                     new_ctx_id,
-                    ContextEntry {
-                        ctx: derived,
-                        root_ctx_id: entry.root_ctx_id,
-                        exec_ctx_ids: Arc::clone(&entry.exec_ctx_ids),
-                    },
-                );
+                    ctx.isolate(&name),
+                )?;
                 Ok((Value::Null, Vec::new()))
             }
             "on" | "once" => {
@@ -1739,10 +1872,11 @@ impl IpcSession {
                     ctx.on_dual(name, sync_fn, async_fn)
                         .map_err(|err| err.to_string())?
                 };
-                self.handles
-                    .lock()
-                    .unwrap()
-                    .insert(handle_id, LifecycleHandle::Effect(handle));
+                self.resources.lock().unwrap().insert_handle(
+                    call.ctx_id,
+                    handle_id,
+                    LifecycleHandle::Effect(handle),
+                );
                 Ok((Value::Null, Vec::new()))
             }
             "emit" => {
@@ -1846,10 +1980,11 @@ impl IpcSession {
                     ctx.middleware_dual(name, sync_mw, async_mw)
                         .map_err(|err| err.to_string())?
                 };
-                self.handles
-                    .lock()
-                    .unwrap()
-                    .insert(handle_id, LifecycleHandle::Effect(handle));
+                self.resources.lock().unwrap().insert_handle(
+                    call.ctx_id,
+                    handle_id,
+                    LifecycleHandle::Effect(handle),
+                );
                 Ok((Value::Null, Vec::new()))
             }
             "waterfall" => {
@@ -1900,10 +2035,11 @@ impl IpcSession {
                         }
                     })
                     .map_err(|err| err.to_string())?;
-                self.handles
-                    .lock()
-                    .unwrap()
-                    .insert(handle_id, LifecycleHandle::Effect(handle));
+                self.resources.lock().unwrap().insert_handle(
+                    call.ctx_id,
+                    handle_id,
+                    LifecycleHandle::Effect(handle),
+                );
                 Ok((Value::Null, Vec::new()))
             }
             "component" => {
@@ -1933,11 +2069,13 @@ impl IpcSession {
                 let fiber_id = handle.id();
                 let state = handle.state().as_str();
                 self.lease
-                    .register_fiber(handle.clone(), handle.name().or(manifest.name));
-                self.handles
-                    .lock()
-                    .unwrap()
-                    .insert(handle_id, LifecycleHandle::Fiber(handle));
+                    .fibers
+                    .register(handle.clone(), handle.name().or(manifest.name));
+                self.resources.lock().unwrap().insert_handle(
+                    call.ctx_id,
+                    handle_id,
+                    LifecycleHandle::Fiber(handle),
+                );
                 Ok((json!({ "fiber_id": fiber_id, "state": state }), Vec::new()))
             }
             "blob_write" => {
@@ -1964,9 +2102,10 @@ impl IpcSession {
                     })?;
                 }
                 let upload_id = self.next_blob_transfer_id.fetch_add(1, Ordering::Relaxed);
-                self.pending_blob_uploads
+                self.transfers(call.ctx_id)?
                     .lock()
                     .unwrap()
+                    .uploads
                     .insert(upload_id, PendingBlobUpload { total_len, buf });
                 Ok((json!({ "upload_id": upload_id }), Vec::new()))
             }
@@ -1974,7 +2113,8 @@ impl IpcSession {
                 let upload_id = call.params["upload_id"]
                     .as_u64()
                     .ok_or_else(|| "blob_write_chunk requires numeric `upload_id`".to_owned())?;
-                let mut uploads = self.pending_blob_uploads.lock().unwrap();
+                let transfers = self.transfers(call.ctx_id)?;
+                let uploads = &mut transfers.lock().unwrap().uploads;
                 let upload = uploads
                     .get_mut(&upload_id)
                     .ok_or_else(|| format!("unknown blob upload `{upload_id}`"))?;
@@ -2004,9 +2144,10 @@ impl IpcSession {
                     .as_u64()
                     .ok_or_else(|| "blob_write_finish requires numeric `upload_id`".to_owned())?;
                 let upload = self
-                    .pending_blob_uploads
+                    .transfers(call.ctx_id)?
                     .lock()
                     .unwrap()
+                    .uploads
                     .remove(&upload_id)
                     .ok_or_else(|| format!("unknown blob upload `{upload_id}`"))?;
                 if let Some(total_len) = upload.total_len {
@@ -2041,10 +2182,12 @@ impl IpcSession {
                             let first_chunk = data.as_slice()[..chunk_limit].to_vec();
                             let read_id =
                                 self.next_blob_transfer_id.fetch_add(1, Ordering::Relaxed);
-                            self.pending_blob_reads
+                            let read = PendingBlobRead { minted_id, data };
+                            self.transfers(call.ctx_id)?
                                 .lock()
                                 .unwrap()
-                                .insert(read_id, PendingBlobRead { minted_id, data });
+                                .reads
+                                .insert(read_id, read);
                             Ok((
                                 json!({
                                     "found": true,
@@ -2078,8 +2221,9 @@ impl IpcSession {
                     .map(|v| v.min(default_limit))
                     .unwrap_or(default_limit);
 
-                let (slice, complete, release_id) = {
-                    let mut reads = self.pending_blob_reads.lock().unwrap();
+                let (slice, complete, finished_read) = {
+                    let transfers = self.transfers(call.ctx_id)?;
+                    let reads = &mut transfers.lock().unwrap().reads;
                     let entry = reads
                         .get(&read_id)
                         .ok_or_else(|| format!("unknown blob read `{read_id}`"))?;
@@ -2092,16 +2236,14 @@ impl IpcSession {
                     let end = offset.saturating_add(max_len).min(total_len);
                     let slice = entry.data.as_slice()[offset..end].to_vec();
                     let complete = end >= total_len;
-                    let release_id = if complete {
-                        reads.remove(&read_id).map(|e| e.minted_id)
+                    let finished_read = if complete {
+                        reads.remove(&read_id)
                     } else {
                         None
                     };
-                    (slice, complete, release_id)
+                    (slice, complete, finished_read)
                 };
-                if let Some(minted_id) = release_id {
-                    blobs::release(minted_id);
-                }
+                drop(finished_read);
                 Ok((json!({ "complete": complete }), slice))
             }
             other => Err(format!("unknown host_call op `{other}`")),
@@ -2132,7 +2274,7 @@ impl IpcSession {
         // Unexpected crash/OOM: immediately dispose live fibers so zombie
         // services vanish from `Context`, then notify `on_disconnect`.
         if !was_dead && !self.shutting_down.load(Ordering::Acquire) {
-            let live_fibers = self.lease.snapshot_live_fibers();
+            let live_fibers = self.lease.fibers.snapshot();
             let cb = self.on_disconnect.clone();
             if !live_fibers.is_empty() || cb.is_some() {
                 let _ = std::thread::Builder::new()
@@ -2145,6 +2287,51 @@ impl IpcSession {
                             cb(&reason);
                         }
                     });
+            }
+        }
+    }
+
+    /// The worker owns teardown through child reaping and the final sweep,
+    /// even if the task awaiting this operation is cancelled.
+    pub(crate) async fn shutdown_async(self: Arc<Self>, timeout: Duration) {
+        let done = Arc::new(Mutex::new((None, None::<Waker>)));
+        let notify = done.clone();
+        let session = self.clone();
+        let worker = std::thread::Builder::new()
+            .name("yacordis-ipc-shutdown".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    session.shutdown(timeout);
+                    blobs::sweep();
+                }));
+                let waker = {
+                    let mut state = notify.lock().unwrap();
+                    state.0 = Some(result);
+                    state.1.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+        match worker {
+            Ok(_) => {
+                let result = std::future::poll_fn(|cx| {
+                    let mut state = done.lock().unwrap();
+                    if let Some(result) = state.0.take() {
+                        return Poll::Ready(result);
+                    }
+                    state.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                })
+                .await;
+                if let Err(payload) = result {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+            Err(_) => {
+                // If the OS refuses a worker, still reap the child.
+                self.shutdown(timeout);
+                blobs::sweep();
             }
         }
     }
@@ -2191,19 +2378,8 @@ impl IpcSession {
             }
         }
 
-        self.contexts.lock().unwrap().clear();
-        self.handles.lock().unwrap().clear();
-        self.pending_blob_uploads.lock().unwrap().clear();
-        let leaked_reads: Vec<PendingBlobRead> = self
-            .pending_blob_reads
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, entry)| entry)
-            .collect();
-        for entry in leaked_reads {
-            blobs::release(entry.minted_id);
-        }
+        let resources = std::mem::take(&mut *self.resources.lock().unwrap());
+        drop(resources);
 
         let threads: Vec<JoinHandle<()>> = self.threads.lock().unwrap().drain(..).collect();
         let me = std::thread::current().id();
@@ -2411,5 +2587,98 @@ fn drain_output_stream<R: Read>(
         } else {
             eprintln!("[{target}] {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_timeout_wakes_without_scheduling_a_successor() {
+        let ch = AsyncFrameChannel::new();
+        let mut recv = std::pin::pin!(ch.recv());
+        let waker = Waker::from(Arc::new(SyncThreadWaker(std::thread::current())));
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(recv.as_mut().poll(&mut cx).is_pending());
+        let _registration = TimeoutWheel::schedule(Instant::now(), Arc::downgrade(&ch));
+        let end = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Poll::Ready(event) = recv.as_mut().poll(&mut cx) {
+                assert!(matches!(event, Some(FrameEvent::TimedOut)));
+                break;
+            }
+            let remaining = end
+                .checked_duration_since(Instant::now())
+                .expect("lost last expiry");
+            std::thread::park_timeout(remaining);
+        }
+    }
+
+    #[test]
+    fn dropping_a_completed_frame_retires_its_deadline() {
+        let ch = AsyncFrameChannel::new();
+        let registration = TimeoutWheel::schedule(
+            Instant::now() + Duration::from_secs(3600),
+            Arc::downgrade(&ch),
+        );
+        let key = registration.0;
+        drop(registration);
+        assert!(
+            !TimeoutWheel::global()
+                .entries
+                .lock()
+                .unwrap()
+                .contains_key(&key)
+        );
+    }
+
+    #[test]
+    fn execution_cleanup_reclaims_derived_handles_and_incomplete_transfers() {
+        let mut resources = Resources::default();
+        let ctx = Context::new();
+        resources.register(1, ctx.clone());
+        for i in 1..=100 {
+            let root = 2 * i + 1;
+            let derived = root + 1;
+            resources.register(root, ctx.clone());
+            resources
+                .derive(root, derived, ctx.isolate("local"))
+                .unwrap();
+            let transfers = resources.transfers(derived).unwrap();
+            let staging = Arc::downgrade(&transfers);
+            transfers.lock().unwrap().uploads.insert(
+                i,
+                PendingBlobUpload {
+                    total_len: None,
+                    buf: vec![42; 100],
+                },
+            );
+            drop(transfers);
+            let off = ctx.on("ping", |_, _| None).unwrap();
+            resources.insert_handle(derived, i, LifecycleHandle::Effect(off.clone()));
+            off.dispose();
+            resources.release(root, false);
+            assert!(staging.upgrade().is_none());
+            assert_eq!(resources.contexts.len(), 1);
+            assert_eq!(resources.executions.len(), 1);
+            assert!(resources.handles.is_empty());
+            assert!(resources.derive(root, derived, ctx.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn transient_caller_retains_its_early_disposal_handle() {
+        let mut resources = Resources::default();
+        let ctx = Context::new();
+        resources.register(1, ctx.clone());
+        let off = ctx.on("ping", |_, _| None).unwrap();
+        resources.insert_handle(1, 7, LifecycleHandle::Effect(off));
+        resources.release(1, true);
+        let Some(LifecycleHandle::Effect(off)) = resources.take_handle(7) else {
+            panic!("caller still owns its live subscription")
+        };
+        off.dispose();
+        assert!(resources.detached.is_empty());
     }
 }

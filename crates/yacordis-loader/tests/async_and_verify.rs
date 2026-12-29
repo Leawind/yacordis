@@ -36,6 +36,45 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 #[test]
+fn unloading_one_library_does_not_wait_for_an_unrelated_runtime() {
+    let artifact = common::unique_fixture_copy("async_and_verify", "lease_scope", "demo-component");
+    let lib = Loader::load_file(&artifact).unwrap();
+    let ctx = Context::new();
+    let handle = lib.install(&ctx, json!({})).unwrap();
+    handle.dispose();
+
+    let (entered, wait_entered) = std::sync::mpsc::channel();
+    let (release, wait_release) = std::sync::mpsc::channel();
+    let wait_release = std::sync::Mutex::new(wait_release);
+    let other = thread::spawn(move || {
+        let unrelated = Context::new();
+        let blocker = unrelated
+            .component(
+                move |_: &Context, _: &Value| {
+                    entered.send(()).unwrap();
+                    let _ = wait_release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3));
+                    Ok(())
+                },
+                Value::Null,
+            )
+            .unwrap();
+        blocker.dispose();
+    });
+    wait_entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(yacordis::test_support::pending_ops() > 0);
+    let mut unload = std::pin::pin!(lib.unload_async());
+    let first = unload
+        .as_mut()
+        .poll(&mut TaskContext::from_waker(Waker::noop()));
+    let _ = release.send(());
+    other.join().unwrap();
+    assert!(matches!(first, Poll::Ready(Ok(()))), "{first:?}");
+}
+
+#[test]
 fn async_cdylib_full_lifecycle_events_rpc_and_clean_unload() {
     let artifact =
         common::unique_fixture_copy("async_and_verify", "full_lifecycle", "async-component");

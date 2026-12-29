@@ -62,8 +62,6 @@ class MockRuntime implements RuntimeBridge {
     return id
   }
 
-  inheritContextSignal(_newCtxId: number, _parentCtxId: number): void {}
-
   async callRaw(
     op: string,
     params: Record<string, unknown>,

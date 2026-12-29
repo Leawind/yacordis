@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use yacordis::{FiberHandle, FiberState};
-use yacordis_loader::UnloadError;
+use yacordis_loader::{FiberLedger, UnloadError};
 
 use crate::component::IpcComponent;
 
@@ -18,7 +17,7 @@ struct GateState {
 pub(crate) struct SessionLease {
     gate: Mutex<GateState>,
     adapters: Mutex<Vec<Weak<IpcComponent>>>,
-    fibers: Mutex<Vec<(FiberHandle, String)>>,
+    pub(crate) fibers: FiberLedger,
 }
 
 impl SessionLease {
@@ -29,7 +28,7 @@ impl SessionLease {
                 in_flight: HashMap::new(),
             }),
             adapters: Mutex::new(Vec::new()),
-            fibers: Mutex::new(Vec::new()),
+            fibers: FiberLedger::default(),
         })
     }
 
@@ -64,51 +63,6 @@ impl SessionLease {
         adapters.push(adapter);
     }
 
-    pub(crate) fn register_fiber(&self, handle: FiberHandle, name: Option<String>) {
-        let mut fibers = self.fibers.lock().unwrap();
-        fibers.retain(|(existing, _)| existing.state() != FiberState::Disposed);
-        fibers.push((handle, name.unwrap_or_else(|| "unnamed".to_owned())));
-    }
-
-    /// Snapshot all tracked fibers that have not yet reached `Disposed`.
-    pub(crate) fn snapshot_live_fibers(&self) -> Vec<FiberHandle> {
-        let mut fibers = self.fibers.lock().unwrap();
-        fibers.retain(|(existing, _)| existing.state() != FiberState::Disposed);
-        fibers.iter().map(|(handle, _)| handle.clone()).collect()
-    }
-
-    pub(crate) fn adopt_fibers_from(&self, source: &SessionLease, handles: &[FiberHandle]) {
-        let fallback_names: Vec<String> = handles
-            .iter()
-            .map(|handle| handle.name().unwrap_or_else(|| "unnamed".to_owned()))
-            .collect();
-        let adopted: Vec<(FiberHandle, String)> = {
-            let mut source_fibers = source.fibers.lock().unwrap();
-            source_fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
-            handles
-                .iter()
-                .enumerate()
-                .map(|(index, handle)| {
-                    let id = handle.id();
-                    match source_fibers.iter().position(|(entry, _)| entry.id() == id) {
-                        Some(position) => source_fibers.remove(position),
-                        None => (handle.clone(), fallback_names[index].clone()),
-                    }
-                })
-                .collect()
-        };
-        let mut target_fibers = self.fibers.lock().unwrap();
-        target_fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
-        for entry in adopted {
-            if !target_fibers
-                .iter()
-                .any(|(existing, _)| existing.id() == entry.0.id())
-            {
-                target_fibers.push(entry);
-            }
-        }
-    }
-
     pub(crate) fn check_in_flight(&self) -> Result<(), UnloadError> {
         let gate = self.gate.lock().unwrap();
         if gate.in_flight.is_empty() {
@@ -134,17 +88,7 @@ impl SessionLease {
                 calls: format_in_flight(&gate.in_flight),
             });
         }
-        {
-            let mut fibers = self.fibers.lock().unwrap();
-            fibers.retain(|(handle, _)| handle.state() != FiberState::Disposed);
-            if !fibers.is_empty() {
-                let names = fibers
-                    .iter()
-                    .map(|(handle, name)| format_fiber(handle, name))
-                    .collect();
-                return Err(UnloadError::FibersAlive { fibers: names });
-            }
-        }
+        self.fibers.check_empty()?;
         {
             let mut adapters = self.adapters.lock().unwrap();
             adapters.retain(|entry| entry.strong_count() > 0);
@@ -216,12 +160,4 @@ fn format_in_flight(map: &HashMap<&'static str, usize>) -> Vec<String> {
         .into_iter()
         .map(|(k, v)| format!("{k} × {v}"))
         .collect()
-}
-
-fn format_fiber(handle: &FiberHandle, name: &str) -> String {
-    let state = handle.state().as_str();
-    match handle.id() {
-        Some(id) => format!("{name}#{id} ({state})"),
-        None => format!("{name} ({state})"),
-    }
 }

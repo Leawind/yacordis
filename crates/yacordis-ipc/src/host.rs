@@ -324,7 +324,7 @@ impl IpcComponentHost {
             });
         }
         let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.register_fiber(
+        self.lease.fibers.register(
             handle.clone(),
             handle.name().or_else(|| self.manifest.name.clone()),
         );
@@ -349,7 +349,7 @@ impl IpcComponentHost {
             });
         }
         let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.register_fiber(
+        self.lease.fibers.register(
             handle.clone(),
             handle.name().or_else(|| self.manifest.name.clone()),
         );
@@ -378,7 +378,10 @@ impl IpcComponentHost {
         }
         let handles = ctx.replace_component(self.component(), replacement.component())?;
         if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement.lease.adopt_fibers_from(&self.lease, &handles);
+            replacement
+                .lease
+                .fibers
+                .adopt_from(&self.lease.fibers, &handles);
         }
         if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
             for handle in &handles {
@@ -410,7 +413,10 @@ impl IpcComponentHost {
         }
         let handles = ctx.replace_component(self.component(), replacement.component())?;
         if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement.lease.adopt_fibers_from(&self.lease, &handles);
+            replacement
+                .lease
+                .fibers
+                .adopt_from(&self.lease.fibers, &handles);
         }
         for handle in &handles {
             let _ = handle.settled().await;
@@ -425,62 +431,58 @@ impl IpcComponentHost {
             return Ok(());
         }
         self.lease.check_in_flight()?;
-        if !yacordis::executing_lifecycle_op() {
-            yacordis::quiesce();
-        }
-        blobs::sweep();
-        let closed_now = self.lease.try_close(&self.adapter)?;
-        if !closed_now {
-            return Ok(());
-        }
-        let session = self
-            .session
-            .lock()
-            .unwrap()
-            .take()
-            .or_else(|| self.adapter.detach_session());
-        let _ = self.adapter.detach_session();
-        if let Some(session) = session {
+        self.lease.fibers.settle();
+        if let Some(session) = self.close_gate()? {
             session.shutdown(self.shutdown_timeout);
+            blobs::sweep();
         }
-        blobs::sweep();
         Ok(())
     }
 
     /// Async counterpart of [`IpcComponentHost::unload`]: awaits
-    /// [`yacordis::quiesce_async`] without blocking the executor thread before
+    /// only this host’s fibers without blocking the executor thread before
     /// closing the gate and shutting down the subprocess.
     pub async fn unload_async(&self) -> Result<(), UnloadError> {
         if self.lease.is_closed() {
             return Ok(());
         }
         self.lease.check_in_flight()?;
-        if !yacordis::executing_lifecycle_op() {
-            yacordis::quiesce_async().await;
+        self.lease.fibers.settle_async().await;
+        if let Some(session) = self.close_gate()? {
+            session.shutdown_async(self.shutdown_timeout).await;
         }
-        blobs::sweep();
-        let closed_now = self.lease.try_close(&self.adapter)?;
-        if !closed_now {
-            return Ok(());
-        }
-        let session = self
-            .session
-            .lock()
-            .unwrap()
-            .take()
-            .or_else(|| self.adapter.detach_session());
-        let _ = self.adapter.detach_session();
-        if let Some(session) = session {
-            session.shutdown(self.shutdown_timeout);
-        }
-        blobs::sweep();
         Ok(())
+    }
+
+    fn close_gate(&self) -> Result<Option<Arc<IpcSession>>, UnloadError> {
+        blobs::sweep();
+        if !self.lease.try_close(&self.adapter)? {
+            return Ok(None);
+        }
+        Ok(self.detach_session())
+    }
+
+    fn detach_session(&self) -> Option<Arc<IpcSession>> {
+        let session = self.session.lock().unwrap().take();
+        session.or(self.adapter.detach_session())
     }
 
     /// Whether this host has already been unloaded.
     #[must_use]
     pub fn is_unloaded(&self) -> bool {
         self.lease.is_closed()
+    }
+
+    /// Number of live host context and lifecycle handle entries, including
+    /// derived contexts. Useful for auditing a long-lived guest before shutdown.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resource_counts(&self) -> (usize, usize) {
+        self.session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or((0, 0), |session| session.resource_counts())
     }
 
     /// Whether the underlying subprocess is still connected and not unloaded.
@@ -548,7 +550,7 @@ impl IpcModuleComponent {
             });
         }
         let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.register_fiber(
+        self.lease.fibers.register(
             handle.clone(),
             handle.name().or_else(|| self.manifest.name.clone()),
         );
@@ -572,7 +574,7 @@ impl IpcModuleComponent {
             });
         }
         let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.register_fiber(
+        self.lease.fibers.register(
             handle.clone(),
             handle.name().or_else(|| self.manifest.name.clone()),
         );
@@ -594,7 +596,10 @@ impl IpcModuleComponent {
         }
         let handles = ctx.replace_component(self.component(), replacement.component())?;
         if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement.lease.adopt_fibers_from(&self.lease, &handles);
+            replacement
+                .lease
+                .fibers
+                .adopt_from(&self.lease.fibers, &handles);
         }
         if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
             for handle in &handles {
@@ -619,7 +624,10 @@ impl IpcModuleComponent {
         }
         let handles = ctx.replace_component(self.component(), replacement.component())?;
         if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement.lease.adopt_fibers_from(&self.lease, &handles);
+            replacement
+                .lease
+                .fibers
+                .adopt_from(&self.lease.fibers, &handles);
         }
         for handle in &handles {
             let _ = handle.settled().await;
@@ -752,14 +760,7 @@ fn attach_to_kill_on_close_job(child: &std::process::Child) {
 impl Drop for IpcComponentHost {
     fn drop(&mut self) {
         self.lease.force_close();
-        let session = self
-            .session
-            .lock()
-            .unwrap()
-            .take()
-            .or_else(|| self.adapter.detach_session());
-        let _ = self.adapter.detach_session();
-        if let Some(session) = session {
+        if let Some(session) = self.detach_session() {
             session.shutdown(Duration::from_millis(200));
         }
     }
