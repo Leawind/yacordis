@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/Leawind/yacordis/compare/yacordis-loader-v0.4.1...yacordis-loader-v0.5.0) - 2026-12-29
+
+### Added
+
+- *(loader)* [**breaking**] expose the event dispatcher to guest listeners
+- *(core)* [**breaking**] share service labels and align execution visibility with Cordis
+- *(core)* unify fiber transitions and reserve declared service names
+
+### Fixed
+
+- *(ipc,node)* [**breaking**] retain caller contexts for the lifetime of guest registrations
+- *(loader,ipc,node)* isolate unload waits and reclaim execution resources
+
+### Other
+
+- *(loader)* align fixture Cargo.lock with yacordis-component-api 0.3.1
+- [**breaking**] require fiber-owned service declarations across all runtimes
+
 ## [0.4.1](https://github.com/Leawind/yacordis/compare/yacordis-loader-v0.4.0...yacordis-loader-v0.4.1) - 2026-12-28
 
 ### Other

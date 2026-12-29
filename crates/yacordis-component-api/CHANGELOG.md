@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/Leawind/yacordis/compare/yacordis-component-api-v0.3.1...yacordis-component-api-v0.4.0) - 2026-12-29
+
+### Added
+
+- *(loader)* [**breaking**] expose the event dispatcher to guest listeners
+- *(core)* unify fiber transitions and reserve declared service names
+
+### Other
+
+- [**breaking**] require fiber-owned service declarations across all runtimes
+
 ## [0.3.1](https://github.com/Leawind/yacordis/compare/yacordis-component-api-v0.3.0...yacordis-component-api-v0.3.1) - 2026-12-28
 
 ### Other

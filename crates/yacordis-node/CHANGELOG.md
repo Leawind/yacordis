@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/Leawind/yacordis/compare/yacordis-node-v0.1.1...yacordis-node-v0.2.0) - 2026-12-29
+
+### Added
+
+- *(ipc,node)* share service groups by symbol within a worker
+
+### Fixed
+
+- *(ipc,node)* release background host_call gate before sending reply
+- *(ipc,node)* [**breaking**] retain caller contexts for the lifetime of guest registrations
+- *(loader,ipc,node)* isolate unload waits and reclaim execution resources
+
+### Other
+
+- [**breaking**] require fiber-owned service declarations across all runtimes
+- compare service ownership across native, cdylib and Node components
+
 ## [0.1.1](https://github.com/Leawind/yacordis/compare/yacordis-node-v0.1.0...yacordis-node-v0.1.1) - 2026-12-28
 
 ### Added
