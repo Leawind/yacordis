@@ -696,16 +696,26 @@ fn background_timer_signal_abort_unload_refusal_and_clean_exit() {
 export const name = 'ticker'
 export function apply(ctx) {
   let aborted = false
-  ctx.fiber.signal.addEventListener('abort', () => {
-    aborted = true
-    ctx.emit('aborted', { aborted: true })
-  })
+  const pending = new Set()
+  const track = (promise) => {
+    const settled = promise.catch(() => {})
+    pending.add(settled)
+    void settled.then(() => pending.delete(settled))
+  }
   const timer = setInterval(() => {
     console.log('tick from console.log')
-    ctx.emit('tick', { aborted })
+    track(ctx.emit('tick', { aborted }))
   }, 20)
-  ctx.effect(() => () => {
+  ctx.fiber.signal.addEventListener('abort', () => {
+    aborted = true
     clearInterval(timer)
+    track(ctx.emit('aborted', { aborted: true }))
+  })
+  ctx.effect(() => async () => {
+    clearInterval(timer)
+    while (pending.size > 0) {
+      await Promise.all([...pending])
+    }
   })
 }
 "#,
@@ -766,11 +776,6 @@ export function apply(ctx) {
     assert!(!host.is_unloaded());
 
     fiber.dispose();
-    // Give the async cancel message a moment to reach Node.
-    let abort_deadline = Instant::now() + Duration::from_secs(2);
-    while !*aborted.lock().unwrap() && Instant::now() < abort_deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
     assert!(
         *aborted.lock().unwrap(),
         "fiber.signal should abort on dispose"

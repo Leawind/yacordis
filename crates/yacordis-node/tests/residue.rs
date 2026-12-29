@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use yacordis::{Context, FiberState};
@@ -49,14 +48,25 @@ fn node_ipc_lifecycle_leaves_no_core_or_fiber_residue() {
         r#"
 export const name = 'residue-timer'
 export function apply(ctx) {
+  const pending = new Set()
+  const track = (promise) => {
+    const settled = promise.catch(() => {})
+    pending.add(settled)
+    void settled.then(() => pending.delete(settled))
+  }
   const timer = setInterval(() => {
-    ctx.emit('tick', { ok: true })
+    track(ctx.emit('tick', { ok: true }))
   }, 15)
   ctx.fiber.signal.addEventListener('abort', () => {
     clearInterval(timer)
-    ctx.emit('aborted', { ok: true })
+    track(ctx.emit('aborted', { ok: true }))
   })
-  return () => clearInterval(timer)
+  return async () => {
+    clearInterval(timer)
+    while (pending.size > 0) {
+      await Promise.all([...pending])
+    }
+  }
 }
 "#,
     );
@@ -134,10 +144,6 @@ export async function apply(ctx) {
         provider.unload().unwrap();
 
         timer_fiber.dispose();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !*aborted.lock().unwrap() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
         assert!(*aborted.lock().unwrap(), "fiber.signal should abort");
         timer_host.unload().unwrap();
     }

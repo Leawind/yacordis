@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use yacordis::{Context, FiberState};
 use yacordis_loader::blobs::{self, HostBlob};
-use yacordis_node::{NodeLoader, UnloadError};
+use yacordis_node::NodeLoader;
 
 struct ThreadWaker(std::thread::Thread);
 
@@ -198,19 +198,6 @@ fn process_cpu_time() -> Option<Duration> {
     None
 }
 
-async fn unload_with_retry(host: &yacordis_node::IpcComponentHost) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match host.unload_async().await {
-            Ok(()) => return,
-            Err(UnloadError::InFlight { .. }) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(err) => panic!("unexpected unload error: {err:?}"),
-        }
-    }
-}
-
 #[test]
 #[ignore = "slow: multi-cycle Node IPC fiber churn and subprocess respawn soak"]
 fn repeated_node_ipc_cycles_keep_memory_cpu_blobs_and_objects_stable() {
@@ -256,14 +243,25 @@ export function apply(ctx, config) {
         r#"
 export const name = 'soak-timer'
 export function apply(ctx) {
+  const pending = new Set()
+  const track = (promise) => {
+    const settled = promise.catch(() => {})
+    pending.add(settled)
+    void settled.then(() => pending.delete(settled))
+  }
   const timer = setInterval(() => {
-    ctx.emit('soak/tick', { ok: true })
+    track(ctx.emit('soak/tick', { ok: true }))
   }, 15)
   ctx.fiber.signal.addEventListener('abort', () => {
     clearInterval(timer)
-    ctx.emit('soak/aborted', { ok: true })
+    track(ctx.emit('soak/aborted', { ok: true }))
   })
-  return () => clearInterval(timer)
+  return async () => {
+    clearInterval(timer)
+    while (pending.size > 0) {
+      await Promise.all([...pending])
+    }
+  }
 }
 "#,
     );
@@ -331,8 +329,8 @@ export function apply(ctx) {
                 assert!(fiber.dispose_async().await);
             }
 
-            unload_with_retry(&host_v1).await;
-            unload_with_retry(&host_v2).await;
+            host_v1.unload_async().await.expect("clean unload v1");
+            host_v2.unload_async().await.expect("clean unload v2");
             assert_eq!(yacordis_loader::live_blobs(), 0);
         }
 
@@ -365,13 +363,11 @@ export function apply(ctx) {
             assert!(ticked.load(Ordering::Acquire), "expected background tick");
 
             assert!(fiber.dispose_async().await);
-            let abort_deadline = Instant::now() + Duration::from_secs(2);
-            while !*aborted.lock().unwrap() && Instant::now() < abort_deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
             assert!(*aborted.lock().unwrap(), "expected abort signal");
 
-            unload_with_retry(&host).await;
+            host.unload_async()
+                .await
+                .expect("clean unload after dispose");
         }
 
         yacordis::quiesce_async().await;

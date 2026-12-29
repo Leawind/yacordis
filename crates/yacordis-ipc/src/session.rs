@@ -1374,20 +1374,12 @@ impl IpcSession {
         }
     }
 
-    fn handle_host_call_with_ctx(
-        self: &Arc<Self>,
-        call: HostCall,
-        ctx_override: Option<(u64, Context)>,
-    ) {
+    fn handle_host_call(self: &Arc<Self>, call: HostCall) {
         let req_id = call.req_id;
-        match self.execute_host_call_with_ctx(call, ctx_override.as_ref()) {
+        match self.execute_host_call_with_ctx(call, None) {
             Ok((value, binary)) => self.send_reply(req_id, true, Some(value), None, &binary),
             Err(error) => self.send_reply(req_id, false, None, Some(error), &[]),
         }
-    }
-
-    fn handle_host_call(self: &Arc<Self>, call: HostCall) {
-        self.handle_host_call_with_ctx(call, None);
     }
 
     fn handle_host_call_async(
@@ -2461,18 +2453,36 @@ struct BackgroundHostCall {
 fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<BackgroundHostCall>) {
     while let Ok(bg) = rx.recv() {
         let req_id = bg.call.req_id;
-        let Some(_gate) = session.lease.enter("background host_call") else {
-            session.send_reply(
-                req_id,
-                false,
-                None,
-                Some("component host is unloaded".to_owned()),
-                &[],
-            );
-            continue;
+        // Drop the lease gate, caller guard, and blob frame before writing
+        // `host_reply` so any guest awaiting this call in a disposer observes
+        // a retired host-side call before `unload` runs.
+        let outcome = {
+            let Some(_gate) = session.lease.enter("background host_call") else {
+                drop(bg);
+                session.send_reply(
+                    req_id,
+                    false,
+                    None,
+                    Some("component host is unloaded".to_owned()),
+                    &[],
+                );
+                continue;
+            };
+            let _blob_frame = BlobFrame::enter();
+            let BackgroundHostCall {
+                call,
+                ctx_override,
+                _caller,
+            } = bg;
+            let outcome = session.execute_host_call_with_ctx(call, ctx_override.as_ref());
+            drop(_caller);
+            drop(ctx_override);
+            outcome
         };
-        let _blob_frame = BlobFrame::enter();
-        session.handle_host_call_with_ctx(bg.call, bg.ctx_override);
+        match outcome {
+            Ok((value, binary)) => session.send_reply(req_id, true, Some(value), None, &binary),
+            Err(error) => session.send_reply(req_id, false, None, Some(error), &[]),
+        }
     }
 }
 
