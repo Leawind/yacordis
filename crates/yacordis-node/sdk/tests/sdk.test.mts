@@ -280,6 +280,28 @@ test('validateConfig supports Standard Schema v1 sync/async and function schemas
   assert.equal(await validateConfig(async (v: unknown) => `${String(v)}!`, 'yo'), 'yo!')
 })
 
+test('isolate shares by symbol identity and omits the label for a fresh group', () => {
+  const runtime = new MockRuntime()
+  const ctx = makeTestContext(runtime)
+  const sibling = makeTestContext(runtime)
+  const group = Symbol('db')
+  ctx.isolate('db', group)
+  sibling.isolate('db', group)
+  ctx.isolate('db', Symbol('db'))
+  ctx.isolate('db', Symbol.for('db'))
+  sibling.isolate('db', Symbol.for('db'))
+  ctx.isolate('db')
+  assert.throws(() => ctx.isolate('db', 'db' as unknown as symbol), TypeError)
+  assert.throws(() => ctx.isolate('db', null as unknown as symbol), TypeError)
+  assert.equal(runtime.calls.length, 6)
+  const ids = runtime.calls.map(({ params }) => params.label_id)
+  assert.equal(typeof ids[0], 'number')
+  assert.equal(ids[0], ids[1])
+  assert.equal(ids[3], ids[4])
+  assert.equal(new Set([ids[0], ids[2], ids[3], ids[5]]).size, 4)
+  assert.deepEqual(runtime.calls.at(-1)?.params, { name: 'db', new_ctx_id: 12 })
+})
+
 test('setRpc publishes its callback and metadata in one set per replacement', async () => {
   const runtime = new MockRuntime()
   const ctx = makeTestContext(runtime)

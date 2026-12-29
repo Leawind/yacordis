@@ -520,6 +520,129 @@ export function apply(ctx) {
 }
 
 #[test]
+fn symbol_isolation_spans_branches_and_reloads_but_never_guest_sessions() {
+    let dir = TempPluginDir::new("shared-isolation");
+    let entry = dir.write(
+        "scope.mjs",
+        r#"
+const local = Symbol('db')
+export async function apply(ctx, role) {
+  const db = ctx.isolate('db', local)
+  const cache = ctx.isolate('cache', Symbol.for('cache'))
+  if (role === 'provider') {
+    await db.isolate('cache', Symbol.for('cache')).use({
+      provides: ['db', 'cache'],
+      apply(child) {
+        child.set('db', 'private')
+        child.set('cache', 'worker')
+      },
+    })
+    await ctx.isolate('cache').use({
+      provides: ['cache'],
+      apply(child) { child.set('cache', 'fresh') },
+    })
+    return
+  }
+  const result = {
+    db: await db.get('db') ?? null,
+    cache: await cache.get('cache') ?? null,
+    other: await ctx.isolate('db', Symbol('db')).has('db'),
+    fresh: await ctx.isolate('cache').has('cache'),
+    inherited: await db.has('cache'),
+  }
+  ctx.on('read/' + role, () => result)
+}
+"#,
+    );
+    let root = Context::new();
+    let host = NodeLoader::load_file(&entry).unwrap();
+    let module = host.load_module(&entry).unwrap();
+    let other = NodeLoader::load_file(&entry).unwrap();
+    block_on(async {
+        let provider = host.install_async(&root, json!("provider")).await.unwrap();
+        assert!(provider.is_active(), "{:?}", provider.error());
+        assert!(!root.has("db") && !root.has("cache"));
+        let reader = host.install_async(&root, json!("reader")).await.unwrap();
+        let expected = json!({
+            "db": "private", "cache": "worker", "other": false, "fresh": false, "inherited": false,
+        });
+        assert_eq!(
+            root.serial("read/reader", &Value::Null).await,
+            Some(expected.clone())
+        );
+        reader.update_async(json!("updated")).await.unwrap();
+        assert_eq!(
+            root.serial("read/updated", &Value::Null).await,
+            Some(expected.clone())
+        );
+        // Another module in this worker only shares the registered symbol.
+        let sibling = module.install_async(&root, json!("module")).await.unwrap();
+        let mut expected = expected;
+        expected["db"] = Value::Null;
+        assert_eq!(
+            root.serial("read/module", &Value::Null).await,
+            Some(expected.clone())
+        );
+        // Both workers mint the same numeric IDs, including for Symbol.for.
+        let outsider = other.install_async(&root, json!("outside")).await.unwrap();
+        expected["cache"] = Value::Null;
+        assert_eq!(
+            root.serial("read/outside", &Value::Null).await,
+            Some(expected)
+        );
+        outsider.dispose_async().await;
+        sibling.dispose_async().await;
+        reader.dispose_async().await;
+        provider.dispose_async().await;
+        assert_eq!(host.resource_counts(), (0, 0));
+        drop(module);
+        host.unload_async().await.unwrap();
+        other.unload_async().await.unwrap();
+    });
+}
+
+#[test]
+fn same_rpc_event_dispatches_only_to_the_selected_symbol_group() {
+    let dir = TempPluginDir::new("shared-isolation-rpc");
+    let entry = dir.write(
+        "identity.mjs",
+        r#"
+export const provides = ['answers']
+export async function apply(ctx) {
+  const groups = [Symbol('identity'), Symbol('identity')]
+  for (const [index, group] of groups.entries()) {
+    await ctx.isolate('identity', group).use({
+      provides: ['identity'],
+      apply(child) {
+        child.setRpc('identity', { who() { return index } }, { event: 'identity/who' })
+      },
+    })
+  }
+  const answers = []
+  for (const group of groups) {
+    answers.push(await ctx.isolate('identity', group).service('identity').who())
+  }
+  ctx.set('answers', answers)
+}
+"#,
+    );
+    let ctx = Context::new();
+    let host = NodeLoader::load_file(&entry).unwrap();
+    block_on(async {
+        let handle = host.install_async(&ctx, Value::Null).await.unwrap();
+        assert!(handle.is_active(), "{:?}", handle.error());
+        assert_eq!(*ctx.get::<Value>("answers").unwrap(), json!([0, 1]));
+        assert!(
+            ctx.serial("identity/who", &json!({"method": "who"}))
+                .await
+                .is_none()
+        );
+        handle.dispose_async().await;
+        host.unload_async().await.unwrap();
+    });
+}
+
+#[test]
 fn cross_language_blob_interop_and_zero_leak() {
     let _blob_guard = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempPluginDir::new("blob");
@@ -1863,20 +1986,27 @@ export function apply(ctx, config) {
 }
 
 #[test]
-fn reload_releases_old_signals_and_preserves_them_through_disposal() {
+fn reload_releases_short_lived_labels_and_preserves_signals_through_disposal() {
     let dir = TempPluginDir::new("reload-signals");
     let entry = dir.write(
         "signals.mjs",
         r#"
 const signals = []
+const labels = []
 let aborted = 0
 export function apply(ctx) {
-  const isolated = ctx.isolate('local')
+  const label = Symbol('local')
+  labels.push(new WeakRef(label))
+  const isolated = ctx.isolate('local', label)
   signals.push(new WeakRef(isolated.fiber.signal))
   isolated.on('signal_stats', async () => {
     await new Promise(resolve => setImmediate(resolve))
     global.gc()
-    return { aborted, retained: signals.filter(ref => ref.deref()).length }
+    return {
+      aborted,
+      retained: signals.filter(ref => ref.deref()).length,
+      labels: labels.filter(ref => ref.deref()).length,
+    }
   })
   return () => {
     if (isolated.fiber.signal.aborted && ctx.fiber.signal === isolated.fiber.signal) aborted++
@@ -1897,6 +2027,10 @@ export function apply(ctx) {
         let stats = ctx.serial("signal_stats", &Value::Null).await.unwrap();
         assert_eq!(stats["aborted"], 16);
         assert_eq!(stats["retained"], 1, "only the current apply is reachable");
+        assert!(
+            stats["labels"].as_u64().unwrap() <= 1,
+            "old labels retained: {stats}"
+        );
         handle.dispose_async().await;
         assert_eq!(host.resource_counts(), (0, 0), "before worker shutdown");
         host.unload_async().await.unwrap();

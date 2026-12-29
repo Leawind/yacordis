@@ -29,24 +29,33 @@ export default defineComponent({
 })
 ```
 
-Declare every service in `provides`. The host reserves all names in the component's isolation group before running `apply`. If another fiber owns a name, the component waits until that fiber releases it. A reservation survives a restart. Consumers see a value only after its owner publishes it with `ctx.set` or `ctx.setRpc`.
+Declare every service in `provides`. The host reserves all names in the component's isolation group before running `apply`. If another fiber owns a name, the component waits until that fiber releases it. A reservation survives a restart. An active provider satisfies a name-only injection even if it has not assigned the service yet. In that case `await ctx.get(name)` returns `undefined` and `await ctx.has(name)` returns `false`. To guarantee a value at startup, publish it with `ctx.set` or `ctx.setRpc` before `apply` completes.
 
 `ctx.setRpc` publishes the handler and its metadata in a single write. Replacing the service with `ctx.setRpc` or `ctx.set` releases its previous RPC handler. Clients can keep the same `ctx.service('greeter')` proxy across RPC replacements.
 
-For a service whose name or isolation group is chosen at runtime, install a child component. Its fiber owns the declaration and withdraws the value on disposal.
+The host rejects writes through an undeclared or differently isolated context. Even unawaited writes are checked before the enclosing callback completes.
+
+## Sharing an isolated service
+
+`ctx.isolate('cache')` creates a fresh group each time. To share just one service between branches, pass the same symbol in both places. Install a child component in the derived context to own the declaration. Disposing that child withdraws the value from both branches.
 
 ```ts
-const local = ctx.isolate('cache')
-const child = await local.use({
+const group = Symbol('tenant')
+const writer = ctx.isolate('cache', group)
+const reader = ctx.isolate('database').isolate('cache', group)
+const provider = await writer.use({
   provides: ['cache'],
   apply(inner) {
     inner.set('cache', { limit: 64 })
   },
 })
-await child.dispose()
+const cache = await reader.get('cache') // { limit: 64 }
+await provider.dispose()
 ```
 
-The host rejects writes through an undeclared or differently isolated context. Even unawaited writes are checked before the enclosing callback completes.
+Two calls to `Symbol('tenant')` create distinct groups. Keep the symbol at module scope to reuse it across component restarts. Modules in the same worker can import the same symbol or use `Symbol.for('tenant')`. Each worker has its own namespace, even for registered symbols. Prefer `Symbol()` for short-lived groups because the JavaScript registry keeps `Symbol.for` keys alive.
+
+## Type declarations
 
 Augment `Services` and `Events` for end-to-end type inference.
 

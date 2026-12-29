@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use yacordis::{
     AsyncDisposer, AsyncNext, BoxFuture, ComponentError, Context, CordisError, Disposer,
-    EffectHandle, EffectOutcome, FiberHandle, FiberState, Inject,
+    EffectHandle, EffectOutcome, FiberHandle, FiberState, Inject, IsolateLabel, IsolateNamespace,
 };
 use yacordis_loader::ComponentManifest;
 use yacordis_loader::blobs::{self, BlobFrame};
@@ -82,6 +82,9 @@ struct Execution {
 struct Resources {
     contexts: HashMap<u64, ContextEntry>,
     executions: HashMap<u64, Execution>,
+    // Shared across reloads, private to this guest. Reserve one namespace
+    // lazily instead of retaining an entry for every short-lived label.
+    isolate_namespace: Option<IsolateNamespace>,
     handles: HashMap<u64, (u64, LifecycleHandle)>,
     // A callback's transient caller may register an effect on another fiber
     // whose lifetime exceeds the call. Keep its early-disposal handle until
@@ -91,6 +94,17 @@ struct Resources {
 }
 
 impl Resources {
+    fn isolate_label(&mut self, value: &Value) -> Result<IsolateLabel, String> {
+        let id = value
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| "isolate requires an unsigned 32-bit `label_id`".to_owned())?;
+        Ok(self
+            .isolate_namespace
+            .get_or_insert_with(IsolateNamespace::new)
+            .label(id))
+    }
+
     fn register(&mut self, ctx_id: u64, ctx: Context) {
         self.contexts.insert(
             ctx_id,
@@ -1766,11 +1780,12 @@ impl IpcSession {
                 let new_ctx_id = call.params["new_ctx_id"]
                     .as_u64()
                     .ok_or_else(|| "isolate requires numeric `new_ctx_id`".to_owned())?;
-                self.resources.lock().unwrap().derive(
-                    call.ctx_id,
-                    new_ctx_id,
-                    ctx.isolate(&name),
-                )?;
+                let mut resources = self.resources.lock().unwrap();
+                let derived = match call.params.get("label_id") {
+                    Some(value) => ctx.isolate_with(&name, resources.isolate_label(value)?),
+                    None => ctx.isolate(&name),
+                };
+                resources.derive(call.ctx_id, new_ctx_id, derived)?;
                 Ok((Value::Null, Vec::new()))
             }
             "on" | "once" | "set" => {
@@ -2634,6 +2649,28 @@ mod tests {
                 .unwrap()
                 .contains_key(&key)
         );
+    }
+
+    #[test]
+    fn guest_label_ids_are_session_local_and_never_truncated() {
+        let mut first = Resources::default();
+        let mut second = Resources::default();
+        for invalid in [
+            Value::Null,
+            json!(-1),
+            json!(0.5),
+            json!("1"),
+            json!(1u64 << 32),
+        ] {
+            assert!(first.isolate_label(&invalid).is_err());
+        }
+        assert!(first.isolate_namespace.is_none());
+        let zero = first.isolate_label(&json!(0)).unwrap();
+        let last = first.isolate_label(&json!(u32::MAX)).unwrap();
+        assert_ne!(zero, last);
+        assert_ne!(zero, IsolateLabel::new());
+        assert_ne!(zero, second.isolate_label(&json!(0)).unwrap());
+        assert_eq!(zero, first.isolate_label(&json!(0)).unwrap());
     }
 
     #[test]

@@ -48,6 +48,9 @@ export const plugin = defineComponent({
     const url: string | undefined = db?.url
     ctx.intercept('database', { pool: 8 })
     await ctx.set('cache', { url: 'sqlite://mem', pool: 4 })
+    ctx.isolate('database', Symbol('tenant'))
+    // @ts-expect-error Isolation labels are symbols, even when the name is a string.
+    ctx.isolate('database', 'tenant')
 
     const calc = ctx.service('calc')
     const sum: Promise<number> = calc.add(1, 2)

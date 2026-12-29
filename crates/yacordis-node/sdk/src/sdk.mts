@@ -878,6 +878,24 @@ interface BailResult {
   value?: unknown
 }
 
+// A worker runs one SDK instance across its modules and apply executions.
+// Symbol.for keys are permanently interned by JS and cannot be weak keys.
+const localLabels = new WeakMap<symbol, number>()
+const registeredLabels = new Map<symbol, number>()
+let nextLabelId = 0
+
+function isolateLabelId(label: symbol): number {
+  if (typeof label !== 'symbol') throw new TypeError('isolate label must be a symbol')
+  const labels = Symbol.keyFor(label) === undefined ? localLabels : registeredLabels
+  const existing = labels.get(label)
+  if (existing !== undefined) return existing
+  // Never reuse an ID. A derived context can outlive the symbol on the guest.
+  if (nextLabelId > 0xffff_ffff) throw new RangeError('isolation labels exhausted')
+  const id = nextLabelId++
+  labels.set(label, id)
+  return id
+}
+
 /**
  * Scoped mediator passed to every component body, listener, and middleware.
  *
@@ -1286,14 +1304,19 @@ export class Context {
     })
   }
 
-  /** Create a derived context whose service `name` lives in a fresh isolation group. */
-  isolate(name: ServiceName): Context {
+  /**
+   * Derive a context with a fresh isolation group for one service. Pass the
+   * same symbol to share that service across branches in this worker.
+   */
+  isolate(name: ServiceName, label?: symbol): Context {
+    const labelId = label === undefined ? undefined : isolateLabelId(label)
     const newCtxId = this.#runtime.nextContextId()
     this.#runtime.callOptimistic(
       'isolate',
       {
         name: String(name),
         new_ctx_id: newCtxId,
+        ...(labelId === undefined ? {} : { label_id: labelId }),
       },
       this.#ctxId,
     )
