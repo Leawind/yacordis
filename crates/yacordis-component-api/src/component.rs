@@ -117,14 +117,10 @@ pub trait Component: Send + Sync + 'static {
         Inject::none()
     }
 
-    /// Services this component declares it will provide once active.
-    ///
-    /// Purely declarative — the body is what actually provides. The host
-    /// uses the declaration for dependency-cycle diagnostics: pending
-    /// fibers whose required injects and declared provides close a loop
-    /// can never activate, and are reported (log + introspection).
-    /// Declare honestly: a declaration the body never fulfills can
-    /// produce a false cycle report.
+    /// Service names reserved together by the host before the body runs.
+    /// Conflicts leave this fiber pending. Names remain reserved across
+    /// restarts and failures, but each execution must publish its own values.
+    /// A component cannot inject a name that it declares here.
     fn provides(&self) -> Vec<String> {
         Vec::new()
     }
@@ -159,7 +155,7 @@ pub trait AsyncComponent: Send + Sync + 'static {
         Inject::none()
     }
 
-    /// Services this component declares it will provide once active.
+    /// Names reserved for this fiber as in [`Component::provides`].
     fn provides(&self) -> Vec<String> {
         Vec::new()
     }

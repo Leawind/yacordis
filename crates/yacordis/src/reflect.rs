@@ -17,7 +17,7 @@ use crate::context::{Context, Core, IsolateLabel, ServiceKey, ServiceKeyRef, Ser
 use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::CordisError;
 use crate::events;
-use crate::fiber::{Fiber, FiberState, InterceptValue, ServiceImpl, drive_ops};
+use crate::fiber::{Fiber, InterceptValue, ServiceImpl, drive_ops};
 use crate::service::InterceptableService;
 
 /// Provide a service from `ctx`'s fiber, within `ctx`'s isolation group.
@@ -30,6 +30,17 @@ pub(crate) fn provide(
     name: String,
     value: Arc<dyn Any + Send + Sync>,
 ) -> Result<(), CordisError> {
+    provide_checked(core, ctx, fiber, name, value, None)
+}
+
+pub(crate) fn provide_checked(
+    core: &Arc<Core>,
+    ctx: &Context,
+    fiber: &Arc<Fiber>,
+    name: String,
+    value: Arc<dyn Any + Send + Sync>,
+    check: Option<crate::service::ServiceCheck>,
+) -> Result<(), CordisError> {
     let label = ctx.isolate_label(&name);
     check_service_value(core, &name, label, &value)?;
     let name_arc: Arc<str> = Arc::from(name.as_str());
@@ -37,6 +48,8 @@ pub(crate) fn provide(
         uid: crate::fiber::next_service_uid(),
         name: name.clone(),
         value: ArcSwap::from_pointee(value),
+        check,
+        check_revision: Default::default(),
         owner: Arc::downgrade(fiber),
         owner_id: fiber.id,
         owner_name: fiber.name.clone(),
@@ -46,16 +59,7 @@ pub(crate) fn provide(
     });
     let key = ServiceKey::new(name_arc, label);
 
-    let conflict = core.store.update(|store| {
-        if let Some(existing) = store.get(&key) {
-            return Some(existing.owner_name.clone());
-        }
-        store.insert(key, impl_.clone());
-        None
-    });
-    if let Some(owner) = conflict {
-        return Err(CordisError::ServiceConflict { name, owner });
-    }
+    crate::provision::publish(core, key, impl_.clone())?;
 
     fiber.note_provided(&name, label, impl_.clone());
 
@@ -75,7 +79,7 @@ pub(crate) fn provide(
 
     // Providing while already active (e.g. from an event listener) takes
     // effect immediately; during a body run, activation notifies instead.
-    if fiber.state() == FiberState::Active {
+    if fiber.is_ready() {
         notify(core, &[(name, label)]);
     }
     Ok(())
@@ -114,24 +118,30 @@ fn withdraw(core: &Arc<Core>, fiber: &Weak<Fiber>, impl_: &Arc<ServiceImpl>) {
     let Some(owner) = fiber.upgrade() else {
         return;
     };
-    let removed = core.store.update(|store| {
-        let lookup = ServiceLookup(&impl_.name, impl_.label);
-        let matches = store
-            .get(&lookup as &dyn ServiceKeyRef)
-            .map(|current| Arc::ptr_eq(current, impl_))
-            .unwrap_or(false);
-        if matches {
-            store.remove(&lookup as &dyn ServiceKeyRef);
-            true
-        } else {
-            false
-        }
-    });
+    let key = ServiceKey::new(impl_.name.as_str(), impl_.label);
+    // A normal unload already withdrew the entire batch. Avoid cloning
+    // the store once more per disposer in that common case.
+    let removed = core
+        .store
+        .get(&key)
+        .is_some_and(|current| Arc::ptr_eq(&current, impl_))
+        && core.store.update(|store| {
+            if store
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, impl_))
+            {
+                store.remove(&key);
+                true
+            } else {
+                false
+            }
+        });
     if removed {
         notify(core, &[(impl_.name.clone(), impl_.label)]);
     }
     impl_.wait_for_dependents(&crate::fiber::active_fiber_lifecycles());
     owner.note_withdrawn(impl_);
+    crate::provision::withdrawn(core, &key);
 }
 
 /// Replace the value of a service owned by the current fiber.
@@ -142,11 +152,17 @@ pub(crate) fn set(
     value: Arc<dyn Any + Send + Sync>,
 ) -> Result<(), CordisError> {
     let label = ctx.isolate_label(name);
-    let impl_ = core
-        .store_impl(name, label)
-        .ok_or_else(|| CordisError::NotProvided {
-            name: name.to_owned(),
-        })?;
+    let Some(impl_) = core.store_impl(name, label) else {
+        let key = ServiceKey::new(name, label);
+        let reserved = core.claims.lock().unwrap().owns(&key, ctx.fiber_id);
+        if !reserved {
+            return Err(CordisError::NotProvided {
+                name: name.to_owned(),
+            });
+        }
+        let fiber = ctx.active_fiber("publish a declared service")?;
+        return provide(core, ctx, &fiber, name.to_owned(), value);
+    };
     let owner = impl_
         .owner
         .upgrade()
@@ -160,7 +176,12 @@ pub(crate) fn set(
         });
     }
     check_service_value(core, name, label, &value)?;
+    let recheck =
+        impl_.check.is_some() || impl_.get_value().as_ref().type_id() != value.as_ref().type_id();
     impl_.set_value(value);
+    if recheck && owner.is_ready() {
+        ctx.notify_service(name);
+    }
     Ok(())
 }
 
@@ -269,13 +290,14 @@ fn push_intercept_entry(
     label: String,
 ) -> Result<(), CordisError> {
     let id = core.next_hook_id();
-    fiber.push_intercept(core, name.clone(), id, value);
+    let key = ServiceKey::new(name.clone(), ctx.isolate_label(&name));
+    fiber.push_intercept(core, key.clone(), id, value);
     let handle = EffectHandle::new(label, fiber);
     let cleanup_fiber = Arc::downgrade(fiber);
     let cleanup_core = Arc::downgrade(core);
     handle.push(Box::new(move || {
         if let Some(fiber) = cleanup_fiber.upgrade() {
-            fiber.remove_intercept(cleanup_core.upgrade().as_deref(), &name, id);
+            fiber.remove_intercept(cleanup_core.upgrade().as_deref(), &key, id);
         }
     }));
     attach_effect_ctx(ctx, fiber, handle);
@@ -293,10 +315,11 @@ pub(crate) fn resolve_service_intercept<S: InterceptableService>(
         return None;
     }
     let mut collected: Vec<Arc<S::Intercept>> = Vec::new();
+    let label = ctx.isolate_label(S::NAME);
     let mut current = ctx.fiber.upgrade();
     let mut hops = 0;
     while let Some(fiber) = current {
-        if let Some(InterceptValue::Typed(any)) = fiber.get_intercept(S::NAME) {
+        if let Some(InterceptValue::Typed(any)) = fiber.get_intercept(S::NAME, label) {
             if let Ok(typed) = any.downcast::<S::Intercept>() {
                 collected.push(typed);
             }
@@ -314,9 +337,8 @@ pub(crate) fn resolve_service_intercept<S: InterceptableService>(
     Some(S::merge_intercept(&refs))
 }
 
-/// Register a value schema for a JSON service (the `check` predicate,
-/// Rust-shaped): every subsequent provide/set of that service — in this
-/// fiber's isolation group — must satisfy the active schema. The
+/// Register a value schema for a JSON service. Every provide/set in this
+/// fiber's isolation group must satisfy the active schema. The
 /// registration is an effect that removes only its own entry on dispose.
 pub(crate) fn provide_schema(
     core: &Arc<Core>,
@@ -395,10 +417,11 @@ fn check_service_value(
 /// fiber first.
 fn collect_intercepts(ctx: &Context, name: &str) -> Vec<Value> {
     let mut values = Vec::new();
+    let label = ctx.isolate_label(name);
     let mut current = ctx.fiber.upgrade();
     let mut hops = 0;
     while let Some(fiber) = current {
-        if let Some(InterceptValue::Json(value)) = fiber.get_intercept(name) {
+        if let Some(InterceptValue::Json(value)) = fiber.get_intercept(name, label) {
             values.push(value);
         }
         current = fiber.parent.as_ref().and_then(Weak::upgrade);
@@ -453,26 +476,39 @@ fn apply_intercepts(
 /// announce each change on `internal/service`. Fibers in other isolation
 /// groups are never disturbed.
 pub(crate) fn notify(core: &Arc<Core>, touched: &[(String, IsolateLabel)]) {
-    let names: Vec<String> = touched.iter().map(|(n, _)| n.clone()).collect();
-    // Targeted lookup through the inject index (name → injecting
-    // fibers); a fiber injecting several touched names is deduped and
-    // checked once.
-    let mut targets: Vec<Arc<Fiber>> = {
-        let mut registry = core.registry.lock().unwrap();
-        let mut out: Vec<Arc<Fiber>> = Vec::new();
-        for name in &names {
-            out.extend(registry.injectors_of(name));
+    // Activation changes readiness without replacing the implementation.
+    // Invalidate observations made before that transition, including those
+    // suspended in a user-supplied check on another dependency.
+    for (name, label) in touched {
+        if let Some(binding) = core.store_impl(name, *label) {
+            binding.check_revision.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    // Each key already has subscribers ordered by fiber id. For a batch,
+    // gather only the exact bindings touched on each fiber and refresh once.
+    let mut targets = {
+        let registry = core.registry.lock().unwrap();
+        let mut out = Vec::new();
+        for (name, label) in touched {
+            out.extend(
+                registry
+                    .injectors_of(name, *label)
+                    .map(|fiber| (fiber, name)),
+            );
         }
         out
     };
-    targets.sort_by_key(|fiber| fiber.id);
-    targets.dedup_by(|a, b| a.id == b.id);
+    if touched.len() > 1 {
+        targets.sort_by_key(|(fiber, _)| fiber.id);
+    }
     let mut ops = Vec::new();
-    for fiber in targets {
-        if fiber.stage_services(core, &names) {
+    for group in targets.chunk_by(|a, b| a.0.id == b.0.id) {
+        let fiber = &group[0].0;
+        if fiber.stage_services(core, group.iter().map(|(_, name)| *name)) {
             ops.extend(fiber.refresh_ops());
         }
     }
+    drop(targets);
     drive_ops(ops);
 
     for (name, label) in touched {

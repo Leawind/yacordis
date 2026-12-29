@@ -80,9 +80,11 @@ fn child_component_provides_surface_cycles_through_the_abi() {
     let cycles = ctx.dependency_cycles();
     assert_eq!(cycles.len(), 1, "{cycles:?}");
     let group = &cycles[0];
-    assert_eq!(group.len(), 1, "{group:?}");
+    assert_eq!(group.len(), 2, "{group:?}");
     assert!(
-        group[0].starts_with("demo-greeter/child-cycle#"),
+        group
+            .iter()
+            .all(|member| member.starts_with("demo-greeter/child-cycle#")),
         "{group:?}"
     );
 

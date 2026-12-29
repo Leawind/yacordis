@@ -23,6 +23,27 @@ use crate::effect::EffectOutcome;
 use crate::error::{ComponentError, ComponentResult};
 use crate::schema::Schema;
 
+/// The predicate is stateless. It inspects the current value, including
+/// after a subsequent set_service, and the requesting fiber's context.
+pub(crate) type ServiceCheck = fn(&(dyn std::any::Any + Send + Sync), &Context) -> bool;
+
+fn publish_service<S: Service>(ctx: &Context, service: Arc<S>) -> ComponentResult {
+    let fiber = ctx.active_fiber("provide a service")?;
+    crate::reflect::provide_checked(
+        &ctx.core,
+        ctx,
+        &fiber,
+        S::NAME.to_owned(),
+        service,
+        Some(|value, caller| {
+            value
+                .downcast_ref::<S>()
+                .is_some_and(|svc| svc.check(caller))
+        }),
+    )?;
+    Ok(())
+}
+
 /// Compile-time descriptor pairing a service name with its concrete value type.
 pub trait ServiceSpec: 'static {
     /// Service name in the runtime store.
@@ -60,8 +81,9 @@ pub trait Service: ServiceSpec<Value = Self> + Sized + Send + Sync + 'static {
         None
     }
 
-    /// Optional compatibility / readiness predicate checked for a requesting
-    /// context (upstream `Service::check`).
+    /// Compatibility / readiness predicate for the requesting context. The
+    /// runtime evaluates it when staging a dependency. After a readiness
+    /// change, call [`Context::notify_service`] to re-evaluate dependents.
     fn check(&self, _caller: &Context) -> bool {
         true
     }
@@ -137,14 +159,11 @@ impl<S: Service> Component for ServiceComponent<S> {
         }
 
         match svc.start_async(ctx.clone(), config) {
-            MaybeAsync::Ready(Ok(())) => {
-                MaybeAsync::Ready(ctx.provide_service::<S>(svc).map_err(ComponentError::new))
-            }
+            MaybeAsync::Ready(Ok(())) => MaybeAsync::Ready(publish_service(&ctx, svc)),
             MaybeAsync::Ready(Err(err)) => MaybeAsync::Ready(Err(err)),
             MaybeAsync::Pending(fut) => MaybeAsync::Pending(Box::pin(async move {
                 fut.await?;
-                ctx.provide_service::<S>(svc).map_err(ComponentError::new)?;
-                Ok(())
+                publish_service(&ctx, svc)
             })),
         }
     }

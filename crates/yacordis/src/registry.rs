@@ -2,15 +2,18 @@
 //! (cordis `RegistryService`).
 
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use std::thread::{self, ThreadId};
 
 use crate::component::{Component, ComponentIdentity};
-use crate::context::{Context, Core, FiberHandle};
-use crate::effect::{EffectHandle, attach_effect};
+use crate::context::{
+    Context, Core, FiberHandle, IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup,
+};
+use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::format_component_stack;
-use crate::fiber::Fiber;
+use crate::fiber::{Fiber, FiberInner, FiberState};
 
 /// Listener for errors that cannot be returned to the caller.
 pub(crate) type ErrorListener = Arc<dyn Fn(&Context, &FiberHandle, &str) + Send + Sync>;
@@ -42,124 +45,208 @@ pub(crate) fn component_key(component: &Arc<dyn Component>) -> ComponentKey {
     }
 }
 
+/// Immutable identity metadata. A fiber holds a weak backlink for replacement
+/// and removal, never a strong reference to its own membership list.
 pub(crate) struct Runtime {
     pub key: ComponentKey,
-    /// Component name, reported by [`Registry::summaries`].
     pub name: String,
-    pub fibers: Mutex<Vec<Arc<Fiber>>>,
+}
+
+/// All membership mutations are serialized by the registry lock.
+struct Members {
+    runtime: Arc<Runtime>,
+    fibers: Vec<Arc<Fiber>>,
+}
+
+/// A metadata callback can replace its own proposed component. Only that
+/// callback's thread should resolve the proposal before validation commits.
+struct Proposal {
+    thread: ThreadId,
+    fiber: Weak<Fiber>,
+    key: ComponentKey,
 }
 
 #[derive(Default)]
 pub(crate) struct Registry {
-    map: HashMap<ComponentKey, Arc<Runtime>>,
-    /// name → fibers injecting it (required or optional). Notify walks
-    /// this index; entries are weak and
-    /// pruned on sight, disposal unregisters explicitly.
-    inject_index: HashMap<String, Vec<Weak<Fiber>>>,
+    map: HashMap<ComponentKey, Members>,
+    proposals: Vec<Proposal>,
+    /// Exact service binding → subscribers in installation order.
+    inject_index: HashMap<ServiceKey, BTreeMap<u64, Weak<Fiber>>>,
+    /// Only a provider with at least one required dependency can be in
+    /// a cycle. A leaf subscriber should never add work to diagnostics.
+    cycle_index: BTreeMap<u64, Weak<Fiber>>,
     /// Component error listeners (upstream `ComponentRegistry` error event).
     error_hooks: Vec<ErrorHook>,
 }
 
 impl Registry {
-    pub fn entry(&mut self, key: ComponentKey, name: String) -> Arc<Runtime> {
-        self.map
-            .entry(key.clone())
-            .or_insert_with(|| {
-                Arc::new(Runtime {
-                    key,
-                    name,
-                    fibers: Mutex::new(Vec::new()),
-                })
-            })
-            .clone()
+    fn link(&mut self, key: ComponentKey, name: &str, fiber: &Arc<Fiber>) {
+        let members = self.map.entry(key).or_insert_with_key(|key| Members {
+            runtime: Arc::new(Runtime {
+                key: key.clone(),
+                name: name.to_owned(),
+            }),
+            fibers: Vec::new(),
+        });
+        *fiber.runtime.write().unwrap() = Arc::downgrade(&members.runtime);
+        members.fibers.push(fiber.clone());
     }
 
-    /// Index a fiber under every name it injects. Called at install and
-    /// whenever `replace_component` swaps the declared inject.
-    pub fn register_injects(&mut self, fiber: &Arc<Fiber>) {
-        for (name, _) in fiber.inject_names() {
-            let list = self.inject_index.entry(name).or_default();
-            if !list
-                .iter()
-                .any(|weak| weak.upgrade().as_ref().map(|f| f.id) == Some(fiber.id))
-            {
-                list.push(Arc::downgrade(fiber));
+    /// Detach exactly this membership. A stale request must never remove a
+    /// different group that was subsequently created under the same key.
+    fn unlink(&mut self, fiber: &Arc<Fiber>, runtime: &Arc<Runtime>) {
+        let Some(members) = self.map.get_mut(&runtime.key) else {
+            return;
+        };
+        if !Arc::ptr_eq(&members.runtime, runtime) {
+            return;
+        }
+        members.fibers.retain(|f| !Arc::ptr_eq(f, fiber));
+        if members.fibers.is_empty() {
+            self.map.remove(&runtime.key);
+        }
+    }
+
+    /// Called once per new fiber, after all user metadata callbacks return.
+    pub fn install(&mut self, key: ComponentKey, fiber: &Arc<Fiber>) {
+        self.link(key, &fiber.name, fiber);
+        let inner = fiber.inner.lock().unwrap();
+        self.index_cycle_candidate(fiber, &inner);
+        for (name, _) in inner.deps.inject.iter() {
+            self.subscribe(fiber, name);
+        }
+    }
+
+    fn index_cycle_candidate(&mut self, fiber: &Arc<Fiber>, inner: &FiberInner) {
+        if !inner.provides.is_empty() && inner.deps.has_required() {
+            self.cycle_index.insert(fiber.id, Arc::downgrade(fiber));
+        } else {
+            self.cycle_index.remove(&fiber.id);
+        }
+    }
+
+    pub fn cycle_candidates(&self) -> Vec<Arc<Fiber>> {
+        self.cycle_index
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|fiber| fiber.state() == FiberState::Pending)
+            .collect()
+    }
+
+    fn subscribe(&mut self, fiber: &Arc<Fiber>, name: &str) {
+        let key = ServiceKey::new(name, fiber.isolate.label(name));
+        self.inject_index
+            .entry(key)
+            .or_default()
+            .insert(fiber.id, Arc::downgrade(fiber));
+    }
+
+    fn unsubscribe(&mut self, fiber: &Fiber, name: &str) {
+        let lookup = ServiceLookup(name, fiber.isolate.label(name));
+        let key = &lookup as &dyn ServiceKeyRef;
+        if let Some(list) = self.inject_index.get_mut(key) {
+            list.remove(&fiber.id);
+            if list.is_empty() {
+                self.inject_index.remove(key);
             }
         }
     }
 
-    /// Update the index after a fiber's declaration changes. Uses the name
-    /// lists captured around the declaration swap so stale entries are
-    /// removed even though the fiber already exposes its new inject.
-    pub fn replace_injects(
+    /// Update both indexes in the same critical section as the declaration
+    /// swap, even if only a required flag or a provided name changed.
+    pub fn replace_declarations(
         &mut self,
         fiber: &Arc<Fiber>,
+        inner: &FiberInner,
         old_names: &[String],
         new_names: &[String],
     ) {
+        self.index_cycle_candidate(fiber, inner);
+        if old_names == new_names {
+            return;
+        }
         for name in old_names {
-            if new_names.iter().any(|other| other == name) {
-                continue;
-            }
-            if let Some(list) = self.inject_index.get_mut(name.as_str()) {
-                list.retain(|weak| weak.upgrade().as_ref().map(|f| f.id) != Some(fiber.id));
-                if list.is_empty() {
-                    self.inject_index.remove(name.as_str());
-                }
+            if !new_names.contains(name) {
+                self.unsubscribe(fiber, name);
             }
         }
         for name in new_names {
-            if old_names.iter().any(|other| other == name) {
-                continue;
-            }
-            let list = self.inject_index.entry(name.clone()).or_default();
-            if !list
-                .iter()
-                .any(|weak| weak.upgrade().as_ref().map(|f| f.id) == Some(fiber.id))
-            {
-                list.push(Arc::downgrade(fiber));
+            if !old_names.contains(name) {
+                self.subscribe(fiber, name);
             }
         }
     }
 
-    /// Drop a fiber from the inject index (dispose, or inject swap).
-    pub fn unregister_fiber(&mut self, fiber: &Arc<Fiber>) {
-        for (name, _) in fiber.inject_names() {
-            if let Some(list) = self.inject_index.get_mut(name.as_str()) {
-                list.retain(|weak| weak.upgrade().as_ref().map(|f| f.id) != Some(fiber.id));
-                if list.is_empty() {
-                    self.inject_index.remove(name.as_str());
-                }
-            }
-        }
-    }
-
-    /// Fibers injecting `name`, with stale weak entries pruned.
-    pub fn injectors_of(&mut self, name: &str) -> Vec<Arc<Fiber>> {
-        let Some(list) = self.inject_index.get_mut(name) else {
-            return Vec::new();
-        };
-        list.retain(|weak| weak.upgrade().is_some());
-        if list.is_empty() {
-            self.inject_index.remove(name);
-            return Vec::new();
-        }
-        list.iter().filter_map(|weak| weak.upgrade()).collect()
+    /// Membership owns every live subscriber. Removal unregisters subscriptions
+    /// under this same lock, so readers never need to prune the list.
+    pub fn injectors_of(
+        &self,
+        name: &str,
+        label: IsolateLabel,
+    ) -> impl Iterator<Item = Arc<Fiber>> + '_ {
+        let lookup = ServiceLookup(name, label);
+        self.inject_index
+            .get(&lookup as &dyn ServiceKeyRef)
+            .into_iter()
+            .flat_map(|list| list.values().filter_map(Weak::upgrade))
     }
 
     pub fn all_fibers(&self) -> Vec<Arc<Fiber>> {
-        let mut out = Vec::new();
-        for runtime in self.map.values() {
-            out.extend(runtime.fibers.lock().unwrap().iter().cloned());
-        }
-        out
+        self.map
+            .values()
+            .flat_map(|members| members.fibers.iter().cloned())
+            .collect()
     }
 
     /// Snapshot of the fibers installed from one component identity.
     pub fn fibers_of(&self, key: &ComponentKey) -> Option<Vec<Arc<Fiber>>> {
-        self.map
+        let mut members = self
+            .map
             .get(key)
-            .map(|runtime| runtime.fibers.lock().unwrap().clone())
+            .map(|members| members.fibers.clone())
+            .unwrap_or_default();
+        let me = thread::current().id();
+        for proposal in self.proposals.iter().filter(|p| p.thread == me) {
+            members.retain(|f| proposal.fiber.as_ptr() != Arc::as_ptr(f));
+            if &proposal.key == key {
+                members.extend(proposal.fiber.upgrade());
+            }
+        }
+        (!members.is_empty()).then_some(members)
+    }
+
+    /// Recheck a snapshot after acquiring the lifecycle gate. Nested
+    /// replacements see only the innermost proposal for this fiber.
+    pub fn propose(&mut self, fiber: &Arc<Fiber>, from: &ComponentKey, to: &ComponentKey) -> bool {
+        let me = thread::current().id();
+        let current = self
+            .proposals
+            .iter()
+            .rev()
+            .find(|p| p.thread == me && p.fiber.as_ptr() == Arc::as_ptr(fiber));
+        let matches = match current {
+            Some(p) => p.key == *from,
+            None => fiber.runtime().is_some_and(|r| r.key == *from),
+        };
+        if matches {
+            self.proposals.push(Proposal {
+                thread: me,
+                fiber: Arc::downgrade(fiber),
+                key: to.clone(),
+            });
+        }
+        matches
+    }
+
+    pub fn finish_proposal(&mut self, fiber: &Arc<Fiber>) {
+        let me = thread::current().id();
+        if let Some(index) = self
+            .proposals
+            .iter()
+            .rposition(|p| p.thread == me && p.fiber.as_ptr() == Arc::as_ptr(fiber))
+        {
+            self.proposals.remove(index);
+        }
     }
 
     /// Introspection view for `Context::installed_components`.
@@ -167,12 +254,10 @@ impl Registry {
         let mut out: Vec<_> = self
             .map
             .values()
-            .map(|runtime| crate::context::ComponentSummary {
-                name: Some(runtime.name.clone()),
-                fibers: runtime
+            .map(|members| crate::context::ComponentSummary {
+                name: Some(members.runtime.name.clone()),
+                fibers: members
                     .fibers
-                    .lock()
-                    .unwrap()
                     .iter()
                     .map(|fiber| crate::context::FiberSummary {
                         id: fiber.id,
@@ -182,87 +267,46 @@ impl Registry {
                     .collect(),
             })
             .collect();
-        out.sort_by_key(|summary| summary.name.clone().unwrap_or_default());
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
-    fn remove(&mut self, key: &ComponentKey) {
-        self.map.remove(key);
+    /// A committed nested replacement supersedes every outer proposal.
+    pub(crate) fn move_fiber(&mut self, fiber: &Arc<Fiber>, key: ComponentKey, name: &str) {
+        self.proposals
+            .retain(|p| p.fiber.as_ptr() != Arc::as_ptr(fiber));
+        let Some(old) = fiber.runtime() else { return };
+        if old.key != key {
+            self.unlink(fiber, &old);
+            self.link(key, name, fiber);
+        }
     }
 }
 
-/// Remove a disposed fiber from its runtime and the inject index; drop
-/// the runtime entry when the last fiber goes away.
+/// Remove a disposed fiber, its subscriptions and its empty group atomically.
 pub(crate) fn remove_fiber(core: &Arc<Core>, fiber: &Arc<Fiber>) {
-    let runtime = match fiber.runtime() {
-        Some(runtime) => runtime,
-        None => return,
-    };
-    // Lock discipline: registry before per-runtime fiber lists — the same
-    // order as the introspection paths, never the reverse.
     let mut registry = core.registry.lock().unwrap();
-    registry.unregister_fiber(fiber);
-    let now_empty = {
-        let mut fibers = runtime.fibers.lock().unwrap();
-        fibers.retain(|f| !Arc::ptr_eq(f, fiber));
-        fibers.is_empty()
-    };
-    if now_empty {
-        // Re-check under the registry lock: a concurrent install may have
-        // added a fiber to this runtime in the meantime.
-        if runtime.fibers.lock().unwrap().is_empty() {
-            registry.remove(&runtime.key);
-        }
-    }
-}
-
-/// Move a fiber to the runtime of its (new) component identity
-/// (`registry.replace` bookkeeping). The old runtime entry is dropped
-/// when the last fiber leaves it. No-op when the identity is unchanged.
-pub(crate) fn move_fiber(
-    core: &Arc<Core>,
-    fiber: &Arc<Fiber>,
-    new_key: ComponentKey,
-    new_name: String,
-) {
-    if fiber.runtime().is_some_and(|old| old.key == new_key) {
+    let Some(runtime) = fiber.runtime() else {
         return;
-    }
-    let new_runtime = {
-        let mut registry = core.registry.lock().unwrap();
-        registry.entry(new_key, new_name)
     };
-    if let Some(old) = fiber.runtime() {
-        if old.key != new_runtime.key {
-            let now_empty = {
-                let mut fibers = old.fibers.lock().unwrap();
-                fibers.retain(|f| !Arc::ptr_eq(f, fiber));
-                fibers.is_empty()
-            };
-            if now_empty {
-                let mut registry = core.registry.lock().unwrap();
-                // Re-check under the registry lock: a concurrent install
-                // may have added a fiber to this runtime in the meantime.
-                if old.fibers.lock().unwrap().is_empty() {
-                    registry.remove(&old.key);
-                }
-            }
+    {
+        let inner = fiber.inner.lock().unwrap();
+        for (name, _) in inner.deps.inject.iter() {
+            registry.unsubscribe(fiber, name);
         }
     }
-    *fiber.runtime.write().unwrap() = Some(new_runtime.clone());
-    let mut fibers = new_runtime.fibers.lock().unwrap();
-    if !fibers.iter().any(|f| Arc::ptr_eq(f, fiber)) {
-        fibers.push(fiber.clone());
-    }
+    registry.cycle_index.remove(&fiber.id);
+    registry
+        .proposals
+        .retain(|p| p.fiber.as_ptr() != Arc::as_ptr(fiber));
+    registry.unlink(fiber, &runtime);
+    *fiber.runtime.write().unwrap() = Weak::new();
 }
 
 /// Register an error listener owned by `fiber`. The listener is removed
 /// when the returned effect is disposed or the fiber unloads.
-pub(crate) fn on_error(
-    core: &Arc<Core>,
-    fiber: &Arc<Fiber>,
-    listener: ErrorListener,
-) -> EffectHandle {
+pub(crate) fn on_error(ctx: &Context, fiber: &Arc<Fiber>, listener: ErrorListener) -> EffectHandle {
+    let core = &ctx.core;
     let id = core.next_hook_id();
     let live = Arc::new(AtomicBool::new(true));
     {
@@ -292,7 +336,7 @@ pub(crate) fn on_error(
         // destructor may re-enter the runtime without deadlocking.
         drop(removed);
     }));
-    attach_effect(fiber, handle.clone());
+    attach_effect_ctx(ctx, fiber, handle.clone());
     handle
 }
 

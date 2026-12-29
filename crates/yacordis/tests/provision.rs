@@ -1,0 +1,464 @@
+//! Ownership is per fiber, publication is per execution (Cordis #503).
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use yacordis::prelude::*;
+
+struct Provider {
+    names: &'static [&'static str],
+    dependencies: Inject,
+}
+
+fn provider(names: &'static [&'static str]) -> Arc<dyn Component> {
+    Arc::new(Provider {
+        names,
+        dependencies: Inject::none(),
+    })
+}
+
+impl Component for Provider {
+    fn provides(&self) -> Vec<String> {
+        self.names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn inject(&self) -> Inject {
+        self.dependencies.clone()
+    }
+
+    fn schema(&self) -> Option<Schema> {
+        Some(Schema::string())
+    }
+
+    fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
+        for name in self.names {
+            ctx.set(name, Arc::new(config.clone()))?;
+        }
+        if config == "fail" {
+            return Err(ComponentError::new("failed after publishing"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn requests_are_atomic_and_snapshots_report_live_conflicts_in_declaration_order() {
+    let ctx = Context::new();
+    let a = ctx.component_dyn(provider(&["a"]), json!("first")).unwrap();
+    let both = ctx
+        .component_dyn(provider(&["a", "b", "a"]), json!("both"))
+        .unwrap();
+    let original = both.snapshot();
+    assert_eq!(original.state, FiberState::Pending);
+    assert!(!ctx.has("b"));
+    let b = ctx.component_dyn(provider(&["b"]), json!("other")).unwrap();
+    assert!(b.is_active());
+    assert_eq!(both.snapshot().conflicts, ["a", "b"]);
+    a.dispose();
+    assert_eq!(both.snapshot().conflicts, ["b"]);
+    assert_eq!(original.conflicts, ["a"]);
+    assert!(!ctx.has("a"));
+    b.dispose();
+    assert!(both.is_active());
+    assert_eq!(*ctx.get::<Value>("a").unwrap(), "both");
+    assert_eq!(*ctx.get::<Value>("b").unwrap(), "both");
+}
+
+#[test]
+fn simultaneous_requests_for_the_same_set_never_split_ownership() {
+    let ctx = Context::new();
+    let start = std::sync::Barrier::new(2);
+    let install = |names: &'static [&'static str], value| {
+        start.wait();
+        ctx.component_dyn(provider(names), json!(value)).unwrap()
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| install(&["a", "b"], "first"));
+        let b = scope.spawn(|| install(&["b", "a"], "second"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (winner, waiting) = if a.is_active() { (a, b) } else { (b, a) };
+    assert!(winner.is_active());
+    assert_eq!(waiting.snapshot().conflicts.len(), 2);
+    assert_eq!(ctx.get::<Value>("a"), ctx.get::<Value>("b"));
+    winner.dispose();
+    assert!(waiting.is_active());
+    assert_eq!(*ctx.get::<Value>("a").unwrap(), waiting.config().unwrap());
+}
+
+#[test]
+fn an_in_flight_validation_reserves_only_its_own_realm() {
+    struct Validating;
+    impl AsyncComponent for Validating {
+        fn provides(&self) -> Vec<String> {
+            vec!["a".into()]
+        }
+        fn validate_async(&self, _: Value) -> MaybeAsync<'static, Result<Value, String>> {
+            MaybeAsync::Pending(Box::pin(std::future::pending()))
+        }
+        fn apply(&self, _: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            unreachable!()
+        }
+    }
+    let ctx = Context::new();
+    let owner = ctx.component_async_impl(Validating, Value::Null).unwrap();
+    assert_eq!(owner.state(), FiberState::Validating);
+    let waiter = ctx
+        .component_dyn(provider(&["a"]), json!("shared"))
+        .unwrap();
+    let other = ctx
+        .isolate("a")
+        .component_dyn(provider(&["a"]), json!("other"))
+        .unwrap();
+    assert_eq!(waiter.snapshot().conflicts, ["a"]);
+    assert!(other.is_active());
+    owner.dispose();
+    assert!(waiter.is_active());
+    assert_eq!(*ctx.get::<Value>("a").unwrap(), "shared");
+}
+
+#[test]
+fn waiting_for_dependencies_reserves_names_and_skips_blocked_competitors() {
+    let ctx = Context::new();
+    let owner = ctx
+        .component(
+            Provider {
+                names: &["a"],
+                dependencies: Inject::required(&["missing"]),
+            },
+            json!("first"),
+        )
+        .unwrap();
+    assert_eq!(owner.snapshot().missing, ["missing"]);
+    assert!(matches!(
+        ctx.provide("a", Arc::new(0)),
+        Err(CordisError::ServiceConflict { .. })
+    ));
+    let b = ctx.component_dyn(provider(&["b"]), json!("b")).unwrap();
+    let both = ctx
+        .component_dyn(provider(&["a", "b"]), json!("both"))
+        .unwrap();
+    let first = ctx
+        .component_dyn(provider(&["a"]), json!("winner"))
+        .unwrap();
+    let second = ctx.component_dyn(provider(&["a"]), json!("next")).unwrap();
+    owner.dispose();
+    assert!(first.is_active());
+    assert_eq!(both.snapshot().conflicts, ["a", "b"]);
+    assert_eq!(second.snapshot().conflicts, ["a"]);
+    first.dispose();
+    assert!(second.is_active());
+    second.dispose();
+    b.dispose();
+    assert!(both.is_active());
+}
+
+#[test]
+fn failure_and_restart_keep_the_slot_but_never_expose_unready_values() {
+    let ctx = Context::new();
+    let owner = ctx.component_dyn(provider(&["foo"]), json!(0)).unwrap();
+    assert_eq!(owner.state(), FiberState::Failed);
+    let waiter = ctx
+        .component_dyn(provider(&["foo"]), json!("waiting"))
+        .unwrap();
+    assert_eq!(waiter.snapshot().conflicts, ["foo"]);
+    assert!(owner.update(json!("fail")).is_err());
+    assert_eq!(owner.state(), FiberState::Failed);
+    assert!(!ctx.has("foo"));
+    assert_eq!(waiter.snapshot().conflicts, ["foo"]);
+    owner.update(json!("ok")).unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let count = runs.clone();
+    let consumer = ctx
+        .inject(Inject::required(&["foo"]), move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    owner.restart().unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(waiter.snapshot().conflicts, ["foo"]);
+    owner.dispose();
+    assert!(waiter.is_active() && consumer.is_active());
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn acquiring_a_contested_slot_does_not_clear_a_validation_failure() {
+    let ctx = Context::new();
+    let first = ctx
+        .component_dyn(provider(&["foo"]), json!("first"))
+        .unwrap();
+    let failed = ctx.component_dyn(provider(&["foo"]), json!(0)).unwrap();
+    assert_eq!(failed.state(), FiberState::Failed);
+    first.dispose();
+    assert_eq!(failed.state(), FiberState::Failed);
+    let waiter = ctx
+        .component_dyn(provider(&["foo"]), json!("waiter"))
+        .unwrap();
+    assert_eq!(waiter.snapshot().conflicts, ["foo"]);
+    failed.dispose();
+    assert!(waiter.is_active());
+}
+
+#[test]
+fn waiting_replacement_and_disposal_unregister_old_requests() {
+    let ctx = Context::new();
+    let a = ctx.component_dyn(provider(&["a"]), json!("a")).unwrap();
+    let b = ctx.component_dyn(provider(&["b"]), json!("b")).unwrap();
+    let old = provider(&["a"]);
+    let waiting = ctx.component_dyn(old.clone(), json!("waiter")).unwrap();
+    let removed = ctx
+        .component_dyn(provider(&["b"]), json!("removed"))
+        .unwrap();
+    removed.dispose();
+    ctx.replace_component(old, provider(&["b"])).unwrap();
+    a.dispose();
+    assert_eq!(waiting.snapshot().conflicts, ["b"]);
+    b.dispose();
+    assert!(waiting.is_active());
+    assert_eq!(removed.state(), FiberState::Disposed);
+    assert!(!ctx.has("a"));
+}
+
+#[test]
+fn contested_replacement_releases_even_the_common_names() {
+    let ctx = Context::new();
+    let left = provider(&["a"]);
+    let right = provider(&["b"]);
+    let a = ctx.component_dyn(left.clone(), json!("a")).unwrap();
+    let b = ctx.component_dyn(right.clone(), json!("b")).unwrap();
+    let both = provider(&["a", "b"]);
+    ctx.replace_component(left, both.clone()).unwrap();
+    assert_eq!(a.snapshot().conflicts, ["b"]);
+    ctx.replace_component(right, both).unwrap();
+    assert_eq!(a.snapshot().conflicts, ["a", "b"]);
+    assert!(b.is_active());
+    b.dispose();
+    assert!(a.is_active());
+}
+
+#[test]
+fn replacement_keeps_the_old_reservation_through_its_last_disposer() {
+    let ctx = Context::new();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    struct Old(mpsc::Sender<()>, Arc<Mutex<mpsc::Receiver<()>>>);
+    impl Component for Old {
+        fn provides(&self) -> Vec<String> {
+            vec!["a".into()]
+        }
+        fn apply(&self, ctx: &Context, _: &Value) -> ComponentResult {
+            let tx = self.0.clone();
+            let rx = self.1.clone();
+            ctx.effect("drain", move |_| {
+                Ok(EffectOutcome::One(Box::new(move || {
+                    tx.send(()).unwrap();
+                    rx.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                })))
+            })?;
+            ctx.provide("a", Arc::new(0u8))?;
+            Ok(())
+        }
+    }
+    let old: Arc<dyn Component> = Arc::new(Old(started_tx, Arc::new(Mutex::new(release_rx))));
+    let owner = ctx.component_dyn(old.clone(), json!("owner")).unwrap();
+    let a = ctx.component_dyn(provider(&["a"]), json!("a")).unwrap();
+    let c = ctx.clone();
+    let replace = std::thread::spawn(move || c.replace_component(old, provider(&["b"])));
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!ctx.has("a"));
+    assert_eq!(a.snapshot().conflicts, ["a"]);
+    release_tx.send(()).unwrap();
+    replace.join().unwrap().unwrap();
+    assert!(owner.is_active() && a.is_active());
+    assert_eq!(*ctx.get::<Value>("a").unwrap(), "a");
+    assert_eq!(*ctx.get::<Value>("b").unwrap(), "owner");
+}
+
+#[test]
+fn invalid_replacements_and_dynamic_injections_leave_the_owner_untouched() {
+    let ctx = Context::new();
+    let original = provider(&["a"]);
+    let a = ctx.component_dyn(original.clone(), json!("ok")).unwrap();
+    let invalid = Arc::new(Provider {
+        names: &["a"],
+        dependencies: Inject::optional(&["a"]),
+    });
+    assert!(ctx.replace_component(original.clone(), invalid).is_err());
+    assert!(a.set_inject(Inject::required(&["a"])).is_err());
+    assert!(a.is_active());
+    assert_eq!(*ctx.get::<Value>("a").unwrap(), "ok");
+    ctx.replace_component(original, provider(&["b"])).unwrap();
+    assert!(!ctx.has("a"));
+    assert!(ctx.has("b"));
+}
+
+struct Count;
+impl ServiceSpec for Count {
+    const NAME: &'static str = "count";
+    type Value = u32;
+}
+
+#[test]
+fn typed_requirements_track_type_changes_while_dynamic_consumers_remain_compatible() {
+    let ctx = Context::new();
+    ctx.provide("count", Arc::new(10u64)).unwrap();
+    let typed = ctx
+        .inject(Inject::new().req_service::<Count>(), |ctx| {
+            assert!(ctx.service::<Count>().is_some());
+            Ok(())
+        })
+        .unwrap();
+    let dynamic = ctx
+        .inject(Inject::required(&["count"]), |_| Ok(()))
+        .unwrap();
+    assert_eq!(typed.snapshot().missing, ["count"]);
+    assert!(dynamic.is_active());
+    ctx.set_service::<Count>(Arc::new(10)).unwrap();
+    assert!(typed.is_active());
+    ctx.set("count", Arc::new(10u64)).unwrap();
+    assert_eq!(typed.state(), FiberState::Pending);
+    assert!(dynamic.is_active());
+}
+
+#[test]
+fn incompatible_types_for_the_same_name_are_rejected() {
+    struct Other;
+    impl ServiceSpec for Other {
+        const NAME: &'static str = Count::NAME;
+        type Value = u64;
+    }
+    let ctx = Context::new();
+    let deps = Inject::new().req_service::<Count>().req_service::<Other>();
+    assert!(ctx.inject(deps, |_| Ok(())).is_err());
+    assert!(ctx.installed_components().is_empty());
+}
+
+#[test]
+fn reentrant_readiness_change_supersedes_an_older_check() {
+    struct Recovering(AtomicBool);
+    impl ServiceSpec for Recovering {
+        const NAME: &'static str = "recovering";
+        type Value = Self;
+    }
+    impl Service for Recovering {
+        fn check(&self, caller: &Context) -> bool {
+            let ready = self.0.swap(true, Ordering::SeqCst);
+            if !ready {
+                caller.notify_service(Self::NAME);
+            }
+            ready
+        }
+    }
+    let root = Context::new();
+    let service = Arc::new(Recovering(AtomicBool::new(false)));
+    root.register_service(service, Value::Null).unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let count = runs.clone();
+    let handle = root
+        .inject(Inject::new().req_service::<Recovering>(), move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    assert!(handle.is_active());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_panicking_readiness_check_is_reported_and_can_recover() {
+    struct Faulty(AtomicBool);
+    impl ServiceSpec for Faulty {
+        const NAME: &'static str = "faulty";
+        type Value = Self;
+    }
+    impl Service for Faulty {
+        fn check(&self, _: &Context) -> bool {
+            assert!(self.0.load(Ordering::SeqCst), "connection not ready");
+            true
+        }
+    }
+    let root = Context::new();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let log = errors.clone();
+    root.on_component_error(move |_, fiber, message| {
+        log.lock().unwrap().push((fiber.id(), message.to_owned()));
+    })
+    .unwrap();
+    let svc = Arc::new(Faulty(AtomicBool::new(false)));
+    let owner = root.register_service(svc.clone(), Value::Null).unwrap();
+    let consumer = root
+        .inject(Inject::required(&["faulty"]), |_| Ok(()))
+        .unwrap();
+    assert_eq!(consumer.snapshot().missing, ["faulty"]);
+    assert!(
+        errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, error)| { *id == owner.id() && error.contains("connection not ready") })
+    );
+    svc.0.store(true, Ordering::SeqCst);
+    root.notify_service("faulty");
+    assert!(consumer.is_active());
+}
+
+#[derive(Default)]
+struct Guard {
+    ready: AtomicBool,
+    starts: AtomicUsize,
+}
+impl ServiceSpec for Guard {
+    const NAME: &'static str = "guard";
+    type Value = Self;
+}
+impl Service for Guard {
+    fn check(&self, caller: &Context) -> bool {
+        self.ready.load(Ordering::SeqCst) && caller.has("permit")
+    }
+    fn start(&self, _: &Context, _: &Value) -> ComponentResult {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn checks_use_the_requesting_context_and_notifications_stay_in_their_realm() {
+    let root = Context::new();
+    root.provide("permit", Arc::new(true)).unwrap();
+    let inside = root.isolate("guard");
+    let guard = Arc::new(Guard::default());
+    let owner = root.register_service(guard.clone(), Value::Null).unwrap();
+    inside.register_service(guard.clone(), Value::Null).unwrap();
+    let waiting = root.register_service(guard.clone(), Value::Null).unwrap();
+    assert_eq!(guard.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(waiting.snapshot().conflicts, ["guard"]);
+    let consumer = |ctx: &Context| {
+        ctx.inject(Inject::new().req_service::<Guard>(), |_| Ok(()))
+            .unwrap()
+    };
+    let global = consumer(&root);
+    let scoped = consumer(&inside);
+    let denied = consumer(&inside.isolate("permit"));
+    assert_eq!(scoped.snapshot().missing, ["guard"]);
+    guard.ready.store(true, Ordering::SeqCst);
+    inside.notify_service("guard");
+    assert!(scoped.is_active());
+    assert_eq!(denied.state(), FiberState::Pending);
+    assert_eq!(global.state(), FiberState::Pending);
+    root.notify_service("guard");
+    assert!(global.is_active());
+    guard.ready.store(false, Ordering::SeqCst);
+    root.notify_service("guard");
+    assert_eq!(global.state(), FiberState::Pending);
+    assert!(scoped.is_active());
+    owner.dispose();
+    assert!(waiting.is_active());
+    assert_eq!(guard.starts.load(Ordering::SeqCst), 3);
+}

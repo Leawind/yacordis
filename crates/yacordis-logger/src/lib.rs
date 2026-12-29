@@ -368,6 +368,10 @@ impl Component for LoggerComponent {
         Some("logger")
     }
 
+    fn provides(&self) -> Vec<String> {
+        vec![LOGGER_SERVICE.to_owned()]
+    }
+
     fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
         let service = LoggerService::new();
         service.add_sink(StderrSink);

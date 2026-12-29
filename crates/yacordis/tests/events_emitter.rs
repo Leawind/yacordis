@@ -19,6 +19,38 @@ fn logged(log: &Log) -> Vec<String> {
 }
 
 #[test]
+fn nested_registration_through_a_captured_outer_context_uses_the_inner_scope() {
+    let root = Context::new();
+    root.effect("outer", |outer| {
+        let inner = outer.effect("inner", |_| {
+            outer.on("probe", |_, _| Some(Value::Bool(true)))?;
+            Ok(())
+        })?;
+        assert_eq!(outer.bail("probe", &Value::Null), Some(Value::Bool(true)));
+        inner.dispose();
+        assert_eq!(outer.bail("probe", &Value::Null), None);
+        Ok(())
+    })
+    .unwrap()
+    .dispose();
+}
+
+#[test]
+fn separate_runtimes_never_share_the_root_scope() {
+    let a = Context::new();
+    let b = Context::new();
+    a.effect("owned by a", |_| {
+        b.on("probe", |_, _| Some(Value::Bool(true)))?;
+        b.provide("db", Arc::new(1_u8))?;
+        Ok(())
+    })
+    .unwrap()
+    .dispose();
+    assert_eq!(b.bail("probe", &Value::Null), Some(Value::Bool(true)));
+    assert!(b.has("db"));
+}
+
+#[test]
 fn emitters_isolate_same_event_names() {
     let ctx = Context::new();
     let first = EventEmitter::new(&ctx);

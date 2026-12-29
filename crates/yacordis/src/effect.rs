@@ -320,7 +320,25 @@ pub struct EffectHandle {
     inner: Arc<EffectInner>,
 }
 
+/// An emitter may be captured by one of its own listeners. Remember the
+/// registration scope without retaining the scope and its disposers.
+#[derive(Clone)]
+pub(crate) struct WeakEffectHandle(Weak<EffectInner>);
+
+impl WeakEffectHandle {
+    pub(crate) fn upgrade(&self) -> Option<EffectHandle> {
+        let scope = EffectHandle {
+            inner: self.0.upgrade()?,
+        };
+        scope.is_collecting().then_some(scope)
+    }
+}
+
 impl EffectHandle {
+    pub(crate) fn downgrade(&self) -> WeakEffectHandle {
+        WeakEffectHandle(Arc::downgrade(&self.inner))
+    }
+
     pub(crate) fn new(label: impl Into<Cow<'static, str>>, fiber: &Arc<Fiber>) -> Self {
         Self::build(label, fiber, false)
     }
@@ -429,9 +447,20 @@ impl EffectHandle {
     }
 
     /// Asynchronously dispose this effect, awaiting any async disposers
-    /// without blocking the calling thread.
+    /// without blocking the calling thread. Once started, teardown continues
+    /// even if the returned waiter is dropped.
     pub fn dispose_async(&self) -> BoxFuture<'static, ()> {
-        self.dispose_maybe_async().into_future()
+        match self.dispose_maybe_async() {
+            MaybeAsync::Ready(()) => Box::pin(async {}),
+            MaybeAsync::Pending(fut) => {
+                let core = self
+                    .inner
+                    .fiber
+                    .upgrade()
+                    .and_then(|f| f.core.get()?.upgrade());
+                crate::lifecycle::drive(core.as_ref(), fut).into_future()
+            }
+        }
     }
 
     /// Run this effect's disposers in reverse order and wait for a
@@ -442,32 +471,13 @@ impl EffectHandle {
         match self.dispose_maybe_async() {
             MaybeAsync::Ready(()) => {}
             MaybeAsync::Pending(fut) => {
-                let on_executor = self
+                let core = self
                     .inner
                     .fiber
                     .upgrade()
-                    .and_then(|f| f.core.get().and_then(Weak::upgrade))
-                    .is_some_and(|core| core.is_executor_thread());
-                if on_executor {
-                    if let Some(core) = self
-                        .inner
-                        .fiber
-                        .upgrade()
-                        .and_then(|f| f.core.get().and_then(Weak::upgrade))
-                    {
-                        let pending = crate::fiber::PendingOp::new_async(Some(&core));
-                        let exec = core.work.executor();
-                        let id = core.work.next_work_id();
-                        let cancelled = Arc::new(AtomicBool::new(false));
-                        let _ = exec.spawn_future(
-                            id,
-                            cancelled,
-                            Box::pin(async move {
-                                fut.await;
-                                drop(pending);
-                            }),
-                        );
-                    }
+                    .and_then(|f| f.core.get().and_then(Weak::upgrade));
+                if core.as_ref().is_some_and(|c| c.must_yield()) {
+                    drop(crate::lifecycle::drive(core.as_ref(), fut));
                 } else {
                     block_on_local(fut);
                 }
@@ -484,13 +494,24 @@ impl EffectHandle {
             .push(DisposerKind::Sync(disposer));
     }
 
-    pub(crate) fn push_child(&self, child: EffectHandle) {
+    pub(crate) fn push_maybe_async(&self, disposer: MaybeAsyncDisposer) {
         self.inner
             .data
             .lock()
             .unwrap()
             .disposers
-            .push(DisposerKind::Child(child));
+            .push(DisposerKind::MaybeAsync(disposer));
+    }
+
+    fn push_child(&self, child: EffectHandle) {
+        let mut data = self.inner.data.lock().unwrap();
+        if data.started {
+            // Teardown claimed the batch between selecting it and attaching.
+            drop(data);
+            child.dispose();
+        } else {
+            data.disposers.push(DisposerKind::Child(child));
+        }
     }
 
     pub(crate) fn push_all_kinds(&self, disposers: Vec<DisposerKind>) {
@@ -509,56 +530,38 @@ impl std::fmt::Debug for EffectHandle {
     }
 }
 
-/// Thread-local fallback stack used only during synchronous `ctx.effect()`
-/// and synchronous component body execution, so closures capturing an outer
-/// `Context` still attach nested registrations to the innermost open effect.
-struct EffectScope {
-    fiber_id: u64,
-    handle: EffectHandle,
-}
-
 thread_local! {
-    static SCOPES: RefCell<Vec<EffectScope>> = const { RefCell::new(Vec::new()) };
+    // Capturing the outer context in a synchronous setup still registers
+    // effects with the innermost open scope for that same fiber.
+    static SCOPES: RefCell<Vec<EffectHandle>> = const { RefCell::new(Vec::new()) };
 }
 
-fn innermost_tls_scope_of(fiber_id: u64) -> Option<EffectHandle> {
-    SCOPES.with(|s| {
-        s.borrow()
-            .iter()
-            .rev()
-            .find(|scope| scope.fiber_id == fiber_id && scope.handle.is_collecting())
-            .map(|scope| scope.handle.clone())
-    })
-}
-
-/// Attach a fully-built effect to its fiber using explicit `ctx.scope` first
-/// (async-safe across threads and `.await` points), falling back to the
-/// synchronous thread-local scope when a sync closure captured an outer
-/// `Context`.
+/// All registrations use the same innermost collecting scope.
 pub(crate) fn attach_effect_ctx(ctx: &Context, fiber: &Arc<Fiber>, handle: EffectHandle) {
-    let ctx_scope = ctx.scope.as_ref().filter(|s| s.is_collecting()).cloned();
-    let tls_scope = innermost_tls_scope_of(fiber.id());
-    let chosen = match (ctx_scope, tls_scope) {
-        (Some(a), Some(b)) => {
-            if b.id() > a.id() {
-                Some(b)
-            } else {
-                Some(a)
-            }
-        }
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    match chosen {
-        Some(enclosing) => enclosing.push_child(handle),
-        None => fiber.push_effect_batch(handle),
-    }
+    attach_effect(ctx.scope.as_ref(), fiber, handle);
 }
 
-/// Attach a fully-built effect when no scoped `Context` is available.
-pub(crate) fn attach_effect(fiber: &Arc<Fiber>, handle: EffectHandle) {
-    match innermost_tls_scope_of(fiber.id()) {
+/// An explicit scope survives suspension. A synchronous nested effect may
+/// have been entered later through a captured context. Compare allocation
+/// identity because the root fiber in every runtime has id zero.
+pub(crate) fn attach_effect(
+    scope: Option<&EffectHandle>,
+    fiber: &Arc<Fiber>,
+    handle: EffectHandle,
+) {
+    let matches =
+        |s: &&EffectHandle| s.inner.fiber.as_ptr() == Arc::as_ptr(fiber) && s.is_collecting();
+    let enclosing = SCOPES.with(|scopes| {
+        let scopes = scopes.borrow();
+        let local = scopes.iter().rev().find(matches);
+        scope
+            .filter(matches)
+            .into_iter()
+            .chain(local)
+            .max_by_key(|scope| scope.id())
+            .cloned()
+    });
+    match enclosing {
         Some(enclosing) => enclosing.push_child(handle),
         None => fiber.push_effect_batch(handle),
     }
@@ -574,12 +577,8 @@ impl ScopeGuard {
         handle: &EffectHandle,
         f: impl FnOnce() -> T,
     ) -> T {
-        SCOPES.with(|s| {
-            s.borrow_mut().push(EffectScope {
-                fiber_id: fiber.id(),
-                handle: handle.clone(),
-            });
-        });
+        debug_assert_eq!(handle.inner.fiber.as_ptr(), Arc::as_ptr(fiber));
+        SCOPES.with(|s| s.borrow_mut().push(handle.clone()));
         let out = catch_unwind(AssertUnwindSafe(f));
         SCOPES.with(|s| {
             s.borrow_mut().pop();
@@ -635,12 +634,7 @@ impl Context {
         let handle = EffectHandle::new_open(label, &fiber);
         let inner_ctx = self.with_scope(handle.clone());
 
-        SCOPES.with(|s| {
-            s.borrow_mut().push(EffectScope {
-                fiber_id: fiber.id(),
-                handle: handle.clone(),
-            });
-        });
+        SCOPES.with(|s| s.borrow_mut().push(handle.clone()));
         let outcome = catch_unwind(AssertUnwindSafe(|| setup(&inner_ctx)));
         SCOPES.with(|s| {
             s.borrow_mut().pop();

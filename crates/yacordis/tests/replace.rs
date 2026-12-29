@@ -477,6 +477,143 @@ fn failed_replacement_after_reentrant_update_keeps_the_original_runtime_identity
 }
 
 #[test]
+fn reentrant_install_can_retire_the_previous_last_group_member() {
+    struct Reentrant(Arc<Mutex<Option<FiberHandle>>>);
+    impl Component for Reentrant {
+        fn inject(&self) -> Inject {
+            if let Some(previous) = self.0.lock().unwrap().take() {
+                previous.dispose();
+            }
+            Inject::required(&["db"])
+        }
+
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    let ctx = Context::new();
+    let slot = Arc::default();
+    let component: Arc<dyn Component> = Arc::new(Reentrant(Arc::clone(&slot)));
+    let first = ctx.component_dyn(component.clone(), Value::Null).unwrap();
+    *slot.lock().unwrap() = Some(first.clone());
+    let second = ctx.component_dyn(component.clone(), Value::Null).unwrap();
+    assert!(first.is_disposed());
+    let summaries = ctx.installed_components();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].fibers.len(), 1);
+    assert_eq!(Some(summaries[0].fibers[0].id), second.id());
+    ctx.provide("db", Arc::new(1_u8)).unwrap();
+    assert!(second.is_active());
+    ctx.replace_component(component, provider("new")).unwrap();
+    assert_eq!(read_svc(&ctx), Some(json!("new")));
+}
+
+#[test]
+fn replacement_membership_is_published_only_after_metadata_is_accepted() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Probe {
+        started: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Component for Probe {
+        fn name(&self) -> Option<&str> {
+            Some("proposed")
+        }
+        fn inject(&self) -> Inject {
+            self.started.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            Inject::none()
+        }
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    let ctx = Context::new();
+    let old = provider("before");
+    let original = ctx.component_dyn(old.clone(), Value::Null).unwrap();
+    let (started, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let new = Arc::new(Probe {
+        started,
+        resume: Mutex::new(resume),
+    });
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| ctx.replace_component(old, new));
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let observed = ctx.installed_components();
+        release.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].name.as_deref(), Some("anonymous"));
+        assert_eq!(Some(observed[0].fibers[0].id), original.id());
+    });
+    let current = ctx.installed_components();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].name.as_deref(), Some("proposed"));
+    assert_eq!(Some(current[0].fibers[0].id), original.id());
+}
+
+#[test]
+fn invalid_replacement_keeps_membership_and_inject_index() {
+    struct Invalid;
+    impl Component for Invalid {
+        fn inject(&self) -> Inject {
+            Inject::required(&["svc"])
+        }
+        fn provides(&self) -> Vec<String> {
+            vec!["svc".into()]
+        }
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            unreachable!()
+        }
+    }
+
+    let ctx = Context::new();
+    let old = provider("before");
+    let active = ctx.component_dyn(old.clone(), Value::Null).unwrap();
+    assert!(
+        ctx.replace_component(old.clone(), Arc::new(Invalid))
+            .is_err()
+    );
+    assert_eq!(read_svc(&ctx), Some(json!("before")));
+    assert!(active.is_active());
+    ctx.replace_component(old, provider("after")).unwrap();
+    assert_eq!(read_svc(&ctx), Some(json!("after")));
+}
+
+#[test]
+fn typed_adapter_preserves_the_identity_used_by_replacement() {
+    struct Typed;
+    impl TypedComponent for Typed {
+        type Config = ();
+        fn identity(&self) -> ComponentIdentity {
+            ComponentIdentity::Type(std::any::TypeId::of::<Self>())
+        }
+        fn apply(&self, _: &Context, _: &()) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    let ctx = Context::new();
+    ctx.component_typed(Typed, Value::Null).unwrap();
+    ctx.component_typed(Typed, Value::Null).unwrap();
+    let summaries = ctx.installed_components();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].fibers.len(), 2);
+    let old = Arc::new(TypedAdapter::new(Typed));
+    let new = Arc::new(|_: &Context, _: &Value| Ok(()));
+    assert_eq!(ctx.replace_component(old, new).unwrap().len(), 2);
+}
+
+#[test]
 fn replacing_component_with_itself_does_not_duplicate_fiber() {
     let ctx = Context::new();
     let comp: Arc<dyn Component> = provider("self");

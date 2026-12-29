@@ -43,9 +43,8 @@ pub enum ComponentIdentity {
 /// resolved dynamically through `ctx.get` / `ctx.service`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inject {
-    /// (name, required) in declaration order; required order defines the
-    /// epoch.
-    pub(crate) entries: Vec<(String, bool)>,
+    /// Native type information never crosses the component ABI.
+    pub(crate) entries: Vec<(String, bool, Option<TypeId>)>,
 }
 
 impl Inject {
@@ -57,14 +56,20 @@ impl Inject {
     /// All of `names` are required (they gate activation).
     pub fn required(names: &[&str]) -> Self {
         Self {
-            entries: names.iter().map(|n| ((*n).to_owned(), true)).collect(),
+            entries: names
+                .iter()
+                .map(|n| ((*n).to_owned(), true, None))
+                .collect(),
         }
     }
 
     /// All of `names` are optional (they never gate activation).
     pub fn optional(names: &[&str]) -> Self {
         Self {
-            entries: names.iter().map(|n| ((*n).to_owned(), false)).collect(),
+            entries: names
+                .iter()
+                .map(|n| ((*n).to_owned(), false, None))
+                .collect(),
         }
     }
 
@@ -75,19 +80,21 @@ impl Inject {
 
     /// Add a required dependency.
     pub fn req(mut self, name: impl Into<String>) -> Self {
-        self.entries.push((name.into(), true));
+        self.entries.push((name.into(), true, None));
         self
     }
 
     /// Add an optional dependency.
     pub fn opt(mut self, name: impl Into<String>) -> Self {
-        self.entries.push((name.into(), false));
+        self.entries.push((name.into(), false, None));
         self
     }
 
-    /// Add a required typed service dependency.
-    pub fn req_service<S: ServiceSpec>(self) -> Self {
-        self.req(S::NAME)
+    /// Require a service with both the expected name and native value type.
+    pub fn req_service<S: ServiceSpec>(mut self) -> Self {
+        self.entries
+            .push((S::NAME.to_owned(), true, Some(TypeId::of::<S::Value>())));
+        self
     }
 
     /// Add an optional typed service dependency.
@@ -102,7 +109,13 @@ impl Inject {
 
     /// Iterate `(name, required)` pairs in declaration order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.entries.iter().map(|(n, r)| (n.as_str(), *r))
+        self.entries.iter().map(|(n, r, _)| (n.as_str(), *r))
+    }
+
+    pub(crate) fn required_type(&self, name: &str) -> Option<TypeId> {
+        self.entries.iter().find_map(|(key, required, expected)| {
+            (*required && key == name).then_some(*expected).flatten()
+        })
     }
 }
 
@@ -131,14 +144,11 @@ pub trait Component: Send + Sync + 'static {
         Inject::none()
     }
 
-    /// Services this component declares it will provide once active.
-    ///
-    /// Purely declarative — the body is what actually provides. The
-    /// runtime uses the declaration for dependency-cycle diagnostics:
-    /// pending fibers whose required injects and declared provides close
-    /// a loop can never activate, and are reported (log + introspection).
-    /// Declare honestly: a declaration the body never fulfills can produce
-    /// a false cycle report.
+    /// Reserve these services together in this fiber's isolation groups.
+    /// Conflicts keep the fiber pending until every name is free. Ownership
+    /// survives validation, failure and restart, but each execution publishes
+    /// the value with [`Context::provide`] or [`Context::set`]. A name cannot
+    /// also be injected by this fiber.
     fn provides(&self) -> Vec<String> {
         Vec::new()
     }
@@ -173,8 +183,7 @@ pub trait Component: Send + Sync + 'static {
 
     /// Async-capable config validation and resolution (Cordis v4 `Validating`).
     ///
-    /// Defaults to running [`Component::resolve_config`] synchronously with
-    /// zero heap allocation.
+    /// Defaults to calling [`Component::resolve_config`] inline without a boxed future.
     fn resolve_config_async(
         &self,
         raw: &Value,
@@ -204,8 +213,7 @@ pub trait Component: Send + Sync + 'static {
 
     /// Async-capable component body (Cordis v4 `Loading`).
     ///
-    /// Defaults to running [`Component::apply_resolved`] synchronously with
-    /// zero heap allocation.
+    /// Defaults to calling [`Component::apply_resolved`] inline without a boxed future.
     fn apply_async(
         &self,
         ctx: Context,
@@ -247,7 +255,7 @@ pub trait TypedComponent: Send + Sync + 'static {
         Inject::none()
     }
 
-    /// Services this component declares it will provide once active.
+    /// Names reserved for this fiber as in [`Component::provides`].
     fn provides(&self) -> Vec<String> {
         Vec::new()
     }
@@ -280,6 +288,10 @@ impl<C: TypedComponent> TypedAdapter<C> {
 impl<C: TypedComponent> Component for TypedAdapter<C> {
     fn name(&self) -> Option<&str> {
         self.inner.name()
+    }
+
+    fn identity(&self) -> ComponentIdentity {
+        self.inner.identity()
     }
 
     fn inject(&self) -> Inject {
@@ -371,7 +383,7 @@ pub trait AsyncComponent: Send + Sync + 'static {
         Inject::none()
     }
 
-    /// Services this component declares it will provide once active.
+    /// Names reserved for this fiber as in [`Component::provides`].
     fn provides(&self) -> Vec<String> {
         Vec::new()
     }
@@ -473,7 +485,7 @@ pub trait TypedAsyncComponent: Send + Sync + 'static {
         Inject::none()
     }
 
-    /// Services this component declares it will provide once active.
+    /// Names reserved for this fiber as in [`Component::provides`].
     fn provides(&self) -> Vec<String> {
         Vec::new()
     }

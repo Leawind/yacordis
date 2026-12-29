@@ -161,13 +161,14 @@ pub(crate) struct Core {
     pub(crate) events: Arc<events::EventBus>,
     pub(crate) registry_events: Arc<events::EventBus>,
     pub(crate) service_events: Arc<events::EventBus>,
+    /// Ownership survives the execution-specific publications in `store`.
+    pub(crate) claims: Mutex<crate::provision::Table>,
     pub(crate) store: CowMap<ServiceKey, Arc<ServiceImpl>>,
     /// Cycle shapes already reported (dedup key).
     pub(crate) reported_cycles: Mutex<HashSet<String>>,
     /// Whether `reported_cycles` may be non-empty.
     pub(crate) has_reported_cycles: AtomicBool,
-    /// Service value schemas (the `check` predicate, Rust-shaped): for
-    /// each (name, label), the stacked schema registrations every
+    /// For each (name, label), the stacked schema registrations every
     /// provide/set of that JSON service must satisfy (top entry wins).
     /// Registered as effects.
     pub(crate) service_schemas: CowMap<ServiceKey, Vec<(u64, crate::schema::Schema)>>,
@@ -217,6 +218,7 @@ impl Core {
             events: events::EventBus::new(),
             registry_events: events::EventBus::new(),
             service_events: events::EventBus::new(),
+            claims: Mutex::default(),
             store: CowMap::new(),
             reported_cycles: Mutex::new(HashSet::new()),
             has_reported_cycles: AtomicBool::new(false),
@@ -234,8 +236,8 @@ impl Core {
         core
     }
 
-    pub(crate) fn is_executor_thread(&self) -> bool {
-        self.work.is_executor_thread()
+    pub(crate) fn must_yield(&self) -> bool {
+        crate::lifecycle::polling() || self.work.is_executor_thread()
     }
 
     /// Mint a fiber id. The counter is **process-global**, not per
@@ -539,13 +541,7 @@ impl Context {
         let parent = self.active_fiber("install a component")?;
         let name = component.name().unwrap_or("anonymous").to_owned();
 
-        // Get or create the runtime entry for this component identity.
         let key = component_key(&component);
-        let runtime = {
-            let mut registry = self.core.registry.lock().unwrap();
-            registry.entry(key, name.clone())
-        };
-
         let fiber = Fiber::install(
             &self.core,
             self.isolate.clone(),
@@ -554,26 +550,21 @@ impl Context {
             config,
             name,
             installed_at,
-        );
-        *fiber.runtime.write().unwrap() = Some(runtime.clone());
-        runtime.fibers.lock().unwrap().push(fiber.clone());
-        // Index the declared injects before the body runs: notifies
-        // fired during the body must find this fiber.
-        {
-            let mut registry = self.core.registry.lock().unwrap();
-            registry.register_injects(&fiber);
-        }
+        )?;
 
         // Register disposal with the parent fiber: when the parent
         // unloads, this fiber is torn down with it (cascade). Claimed by
         // the parent's open effect batch when installing from inside
         // another component body.
         let handle = EffectHandle::new("ctx.component()", &parent);
-        handle.push(disposal_disposer(&fiber));
+        handle.push_maybe_async(disposal_disposer(&fiber));
         // The child keeps its own disposal effect, so disposing the child
         // directly retires the parent's cascade entry instead of leaving a
         // spent entry behind for as long as the parent lives.
         fiber.lock_inner().disposal = Some(handle.clone());
+        // Publish the membership, backlink and subscriptions together. Metadata
+        // callbacks above may re-enter the registry, even to remove its last member.
+        self.core.registry.lock().unwrap().install(key, &fiber);
         attach_effect_ctx(self, &parent, handle);
 
         fiber.run_install_effect(&self.core);
@@ -630,7 +621,7 @@ impl Context {
         let mut handles = Vec::new();
         let mut first_error = None;
         for fiber in fibers {
-            if let Err(err) = fiber.replace_component(&self.core, new.clone()) {
+            if let Err(err) = fiber.replace_component(&self.core, &key, new.clone()) {
                 first_error.get_or_insert(err);
             }
             handles.push(FiberHandle {
@@ -663,7 +654,10 @@ impl Context {
         let mut handles = Vec::new();
         let mut first_error = None;
         for fiber in fibers {
-            if let Err(err) = fiber.replace_component_async(&self.core, new.clone()).await {
+            if let Err(err) = fiber
+                .replace_component_async(&self.core, key.clone(), new.clone())
+                .await
+            {
                 first_error.get_or_insert(err);
             }
             handles.push(FiberHandle {
@@ -681,9 +675,9 @@ impl Context {
     // Services
     // -----------------------------------------------------------------
 
-    /// Provide a service from the current fiber. The registration is an
-    /// effect: it is withdrawn (and dependents deactivated) when the
-    /// fiber unloads.
+    /// Publish a service from the current execution. A declared name is
+    /// reserved by the fiber before it runs and across restarts. An undeclared
+    /// name is claimed dynamically for this effect only and can conflict.
     pub fn provide_raw(
         &self,
         name: impl Into<String>,
@@ -707,7 +701,7 @@ impl Context {
         self.provide(S::NAME, value)
     }
 
-    /// Replace the value of a service previously provided by this fiber.
+    /// Set the value of a service declared or previously published by this fiber.
     pub fn set_raw(
         &self,
         name: &str,
@@ -730,10 +724,9 @@ impl Context {
         self.set(S::NAME, value)
     }
 
-    /// Set an intercept override for a JSON service: JSON values
-    /// resolved through this context are merged with the intercept
-    /// layers along the fiber chain, the nearest fiber winning
-    /// (shallow object merge, non-object layers replace). The entry is
+    /// Set an intercept override for a JSON service in this isolation group.
+    /// Values are merged with layers for the same service key along the
+    /// fiber chain, the nearest fiber winning. The entry is
     /// an effect of the current fiber — unload removes it — and never
     /// affects epochs or notifications (view-layer only).
     pub fn intercept(
@@ -746,7 +739,7 @@ impl Context {
     }
 
     /// Set a strongly-typed intercept metadata layer for an
-    /// [`InterceptableService`]. Removed automatically when the fiber unloads.
+    /// [`InterceptableService`] in this isolation group. Removed on unload.
     pub fn intercept_service<S: InterceptableService>(
         &self,
         value: S::Intercept,
@@ -762,9 +755,8 @@ impl Context {
         crate::reflect::resolve_service_intercept::<S>(&self.core, self)
     }
 
-    /// Register a value schema for a JSON service (the `check`
-    /// predicate): every subsequent provide/set of that service — from
-    /// any fiber in this isolation group — must satisfy it, or the
+    /// Register a JSON service value schema. Every later provide/set from
+    /// any fiber in this isolation group must satisfy it, or the
     /// call fails with the validation diagnostics. The registration is
     /// an effect of the current fiber and dies with it.
     pub fn provide_schema(
@@ -806,6 +798,13 @@ impl Context {
     pub fn service_checked<S: Service>(&self) -> Option<ServiceRef<S>> {
         let svc = self.service::<S>()?;
         svc.check(self).then(|| ServiceRef::new(svc, self.clone()))
+    }
+
+    /// Re-evaluate dependencies in this service's isolation group after an
+    /// internal readiness change (for example, a connection recovering).
+    /// A changed [`Service::check`] result can start or stop consumers.
+    pub fn notify_service(&self, name: &str) {
+        crate::reflect::notify(&self.core, &[(name.to_owned(), self.isolate_label(name))]);
     }
 
     /// Provide a dynamic async RPC service under `name` whose methods receive
@@ -1103,11 +1102,7 @@ impl Context {
         F: Fn(&Context, &FiberHandle, &str) + Send + Sync + 'static,
     {
         let fiber = self.active_fiber("register a component error listener")?;
-        Ok(crate::registry::on_error(
-            &self.core,
-            &fiber,
-            Arc::new(listener),
-        ))
+        Ok(crate::registry::on_error(self, &fiber, Arc::new(listener)))
     }
 
     /// Dispatch an event: all listeners run in registration order,
@@ -1379,7 +1374,7 @@ impl Default for Context {
 impl Core {
     /// Wait only for synchronous lifecycle ops in this runtime.
     pub(crate) fn quiesce_sync_only(self: &Arc<Self>) {
-        if self.is_executor_thread() {
+        if self.must_yield() {
             return;
         }
         if self.pending_ops.wait(crate::fiber::QUIESCE_TIMEOUT) {
@@ -1391,7 +1386,7 @@ impl Core {
     /// Wait until every scheduled lifecycle op (sync and async) in the
     /// runtime has finished executing.
     pub(crate) fn quiesce(self: &Arc<Self>) {
-        if self.is_executor_thread() {
+        if self.must_yield() {
             return;
         }
         let started = Instant::now();
@@ -1711,8 +1706,9 @@ impl FiberHandle {
         }
     }
 
-    /// Non-blocking async counterpart of [`FiberHandle::dispose`]: cancels
-    /// any in-flight async work/load and awaits full teardown.
+    /// Cancel in-flight work and await full teardown. Once polled, dropping
+    /// this waiter leaves cleanup running. Concurrent callers wait for the
+    /// same teardown and only the first request returns `true`.
     pub fn dispose_async(&self) -> BoxFuture<'static, bool> {
         match self.upgrade() {
             Some(fiber) => {
@@ -1734,7 +1730,7 @@ impl FiberHandle {
         let fiber = self.require("set inject on a fiber")?;
         let core = fiber.ctx().core;
         let result = fiber.set_inject(&core, inject);
-        if !crate::fiber::executing_op_on_this_thread() && !core.is_executor_thread() {
+        if !crate::fiber::executing_op_on_this_thread() && !core.must_yield() {
             core.quiesce_sync_only();
         }
         result
@@ -1745,7 +1741,7 @@ impl FiberHandle {
         let fiber = self.require("restart a fiber")?;
         let core = fiber.ctx().core;
         let result = fiber.restart(&core);
-        if !crate::fiber::executing_op_on_this_thread() && !core.is_executor_thread() {
+        if !crate::fiber::executing_op_on_this_thread() && !core.must_yield() {
             core.quiesce_sync_only();
         }
         result
@@ -1754,16 +1750,16 @@ impl FiberHandle {
     /// Dispose the fiber: every effect is reverted in reverse order and
     /// dependent fibers deactivate. Returns false if already disposed.
     ///
-    /// The synchronous contract: when this returns (with `true`), this
-    /// fiber and every fiber the cascade touched have no synchronous
-    /// lifecycle work in flight. Use [`FiberHandle::dispose_async`] to await
-    /// asynchronous teardown without blocking.
+    /// Synchronous cleanup runs inline where possible. From a callback, an
+    /// executor thread or during an asynchronous load, `true` can mean the
+    /// request was accepted while cleanup continues. Use
+    /// [`FiberHandle::dispose_async`] or [`FiberHandle::settled`] for completion.
     pub fn dispose(&self) -> bool {
         match self.upgrade() {
             Some(fiber) => {
                 let core = fiber.ctx().core;
                 let disposed = fiber.dispose(&core);
-                if !crate::fiber::executing_op_on_this_thread() && !core.is_executor_thread() {
+                if !crate::fiber::executing_op_on_this_thread() && !core.must_yield() {
                     core.quiesce_sync_only();
                 }
                 disposed

@@ -206,17 +206,21 @@ fn cdylib_host_errors_preserve_diagnostic_details() {
     let ctx2 = Context::new();
     ctx2.provide("database", Arc::new(json!({ "uri": "pg://host/test" })))
         .expect("provide");
-    ctx2.provide("greeter", Arc::new(json!({ "greeting": "taken" })))
+    let owner = ctx2
+        .effect("host service", |ctx| {
+            ctx.provide("greeter", Arc::new(json!({ "greeting": "taken" })))?;
+            Ok(())
+        })
         .expect("pre-provide conflicting service");
 
     let handle2 = component
         .install(&ctx2, json!({ "greeting": "hi" }))
         .expect("install conflicting");
-    assert_eq!(handle2.state(), FiberState::Failed);
-    let error2 = handle2.error().expect("conflict message");
-    assert!(
-        error2.contains("has been registered"),
-        "expected service conflict diagnostic across ABI, got: {error2}"
-    );
+    assert_eq!(handle2.state(), FiberState::Pending);
+    assert_eq!(handle2.snapshot().conflicts, ["greeter"]);
+    assert!(handle2.error().is_none());
+    owner.dispose();
+    assert!(handle2.is_active());
+    assert_eq!(ctx2.get::<Value>("greeter").unwrap()["greeting"], "hi");
     handle2.dispose();
 }

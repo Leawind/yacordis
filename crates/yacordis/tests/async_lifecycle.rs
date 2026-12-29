@@ -24,6 +24,51 @@ impl Wake for ThreadWaker {
     }
 }
 
+#[test]
+fn suspended_effect_collects_emitter_middleware_and_error_subscriptions() {
+    struct Pipeline;
+    impl Cascade for Pipeline {
+        const NAME: &'static str = "scope";
+        type Value = i32;
+    }
+    let root = Context::new();
+    let emitter = EventEmitter::new(&root);
+    let mut owned = Vec::new();
+    let gate = Gate::new();
+    let ready = gate.clone();
+    let hooks = &mut owned;
+    let mut setup = Box::pin(root.effect_async("async scope", |ctx| async move {
+        ready.wait().await;
+        let bound = emitter.bind(&ctx).unwrap();
+        hooks.push(ctx.on_component_error(|_, _, _| {})?);
+        hooks.push(ctx.middleware_typed::<Pipeline>(|_, value, next| next.call(value))?);
+        hooks.push(ctx.events().on("probe", |_, _| None)?);
+        hooks.push(ctx.component_events().once("probe", |_, _| None)?);
+        hooks.push(EventEmitter::new(&ctx).on("probe", |_, _| None)?);
+        hooks.push(bound.on("probe", |_, _| None)?);
+        hooks.push(bound.middleware("pipe", |_, value, next| next.call(value))?);
+        hooks.push(bound.middleware_typed_prepend::<Pipeline>(|_, value, next| next.call(value))?);
+        Ok(())
+    }));
+    assert!(
+        setup
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    gate.open();
+    let handle = block_on(setup).unwrap();
+    assert!(owned.iter().all(EffectHandle::is_alive));
+    handle.dispose();
+    for hook in owned {
+        assert!(
+            !hook.is_alive(),
+            "subscription survived its scope: {}",
+            hook.label()
+        );
+    }
+}
+
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = std::pin::pin!(fut);
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
@@ -81,6 +126,440 @@ impl Future for GateFuture {
             Poll::Pending
         }
     }
+}
+
+fn poll_once<F: Future + ?Sized>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+    fut.as_mut()
+        .poll(&mut TaskContext::from_waker(Waker::noop()))
+}
+
+#[test]
+fn updating_during_load_never_publishes_stale_config() {
+    struct Loader(Gate, Gate);
+    impl AsyncComponent for Loader {
+        fn apply(&self, ctx: Context, config: Value) -> BoxFuture<'static, ComponentResult> {
+            let (entered, release) = (self.0.clone(), self.1.clone());
+            Box::pin(async move {
+                ctx.provide("partial", Arc::new(config.clone()))?;
+                if config == json!(1) {
+                    entered.open();
+                    release.wait().await;
+                }
+                ctx.provide("seen", Arc::new(config))?;
+                Ok(())
+            })
+        }
+    }
+    let ctx = Context::new();
+    let (entered, release) = (Gate::new(), Gate::new());
+    let h = ctx
+        .component_async_impl(Loader(entered.clone(), release.clone()), json!(1))
+        .unwrap();
+    block_on(entered.wait());
+    let previous = h.signal();
+    h.update(json!(2)).unwrap();
+    release.open();
+    assert_eq!(h.settle(Duration::from_secs(3)).state, FiberState::Active);
+    assert_eq!(h.config(), Some(json!(2)));
+    for name in ["partial", "seen"] {
+        assert_eq!(*ctx.get::<Value>(name).unwrap(), json!(2));
+    }
+    assert!(previous.is_cancelled());
+    h.dispose();
+}
+
+#[test]
+fn withdrawing_a_service_aborts_a_suspended_consumer_before_provider_cleanup() {
+    struct Waiting(Gate);
+    impl AsyncComponent for Waiting {
+        fn inject(&self) -> Inject {
+            Inject::required(&["db"])
+        }
+        fn apply(&self, ctx: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            let entered = self.0.clone();
+            Box::pin(async move {
+                assert!(ctx.get::<Value>("db").is_some());
+                entered.open();
+                std::future::pending().await
+            })
+        }
+    }
+    let ctx = Context::new();
+    let provider = ctx
+        .component(
+            |c: &Context, _: &Value| -> ComponentResult {
+                c.provide("db", Arc::new(json!(1)))?;
+                Ok(())
+            },
+            Value::Null,
+        )
+        .unwrap();
+    let entered = Gate::new();
+    let consumer = ctx
+        .component_async_impl(Waiting(entered.clone()), Value::Null)
+        .unwrap();
+    block_on(entered.wait());
+    let signal = consumer.signal();
+    let mut teardown = provider.dispose_async();
+    let result = poll_once(teardown.as_mut());
+    assert_eq!(
+        provider.settle(Duration::from_secs(3)).state,
+        FiberState::Disposed
+    );
+    if result.is_pending() {
+        assert!(block_on(teardown));
+    }
+    assert!(signal.is_cancelled());
+    let view = consumer.settle(Duration::from_secs(3));
+    assert_eq!(view.state, FiberState::Pending);
+    assert_eq!(view.missing, ["db"]);
+    consumer.dispose();
+}
+
+#[test]
+fn replacement_retires_a_suspended_validator_or_load() {
+    struct Waiting(Gate, bool);
+    impl AsyncComponent for Waiting {
+        fn validate_async(&self, raw: Value) -> MaybeAsync<'static, Result<Value, String>> {
+            if self.1 {
+                self.0.open();
+                return MaybeAsync::Pending(Box::pin(std::future::pending()));
+            }
+            MaybeAsync::Ready(Ok(raw))
+        }
+        fn apply(&self, _: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            let entered = self.0.clone();
+            Box::pin(async move {
+                entered.open();
+                std::future::pending().await
+            })
+        }
+    }
+    struct Replacement(bool);
+    impl AsyncComponent for Replacement {
+        fn validate_async(&self, raw: Value) -> MaybeAsync<'static, Result<Value, String>> {
+            if self.0 {
+                MaybeAsync::Pending(Box::pin(async move { Ok(raw) }))
+            } else {
+                MaybeAsync::Ready(Ok(raw))
+            }
+        }
+        fn apply(&self, ctx: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            Box::pin(async move {
+                ctx.provide("new", Arc::new(json!(true)))?;
+                Ok(())
+            })
+        }
+    }
+    for (validating, async_replacement) in [(true, false), (false, true), (false, false)] {
+        let ctx = Context::new();
+        let entered = Gate::new();
+        let old: Arc<dyn Component> =
+            Arc::new(AsyncAdapter::new(Waiting(entered.clone(), validating)));
+        let h = ctx.component_dyn(old.clone(), json!(1)).unwrap();
+        block_on(entered.wait());
+        let new = Arc::new(AsyncAdapter::new(Replacement(async_replacement)));
+        ctx.replace_component(old, new).unwrap();
+        assert_eq!(h.settle(Duration::from_secs(3)).state, FiberState::Active);
+        assert!(ctx.get::<Value>("new").is_some());
+        h.dispose();
+        block_on(ctx.quiesce_async());
+    }
+}
+
+#[test]
+fn rejected_config_restart_async_returns_the_cached_error_without_relocking() {
+    struct Reject;
+    impl Component for Reject {
+        fn schema(&self) -> Option<Schema> {
+            Some(Schema::string())
+        }
+    }
+    let ctx = Context::new();
+    let h = ctx.component(Reject, Value::Null).unwrap();
+    let expected = h.restart().unwrap_err().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        tx.send(block_on(h.restart_async()).unwrap_err().to_string())
+            .unwrap();
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+}
+
+#[test]
+fn abandoning_an_effect_waiter_does_not_abandon_rollback() {
+    let ctx = Context::new();
+    let release = Gate::new();
+    let gate = release.clone();
+    let effect = ctx
+        .effect("outer", move |c| {
+            c.provide("temporary", Arc::new(1u8))?;
+            Ok(EffectOutcome::AsyncOne(Box::new(move || {
+                Box::pin(async move {
+                    gate.wait().await;
+                })
+            })))
+        })
+        .unwrap();
+    let mut waiter = effect.dispose_async();
+    assert!(poll_once(waiter.as_mut()).is_pending());
+    drop(waiter);
+    assert!(poll_once(std::pin::pin!(ctx.quiesce_async())).is_pending());
+    release.open();
+    block_on(effect.dispose_async());
+    assert!(!ctx.has("temporary"));
+    block_on(ctx.quiesce_async());
+}
+
+#[test]
+fn abandoning_a_teardown_waiter_preserves_the_transition_and_its_accounting() {
+    for restart in [true, false] {
+        let ctx = Context::new();
+        let release = Gate::new();
+        let gate = release.clone();
+        let count = Arc::new(AtomicUsize::new(0));
+        let completed = count.clone();
+        let h = ctx
+            .component(
+                move |c: &Context, _: &Value| -> ComponentResult {
+                    let gate = gate.clone();
+                    let completed = completed.clone();
+                    c.effect("async", move |_| {
+                        Ok(EffectOutcome::AsyncOne(Box::new(move || {
+                            Box::pin(async move {
+                                gate.wait().await;
+                                completed.fetch_add(1, Ordering::SeqCst);
+                            })
+                        })))
+                    })?;
+                    Ok(())
+                },
+                Value::Null,
+            )
+            .unwrap();
+        if restart {
+            let mut waiter = h.restart_async();
+            assert!(poll_once(waiter.as_mut()).is_pending());
+        } else {
+            let mut waiter = h.dispose_async();
+            assert!(poll_once(waiter.as_mut()).is_pending());
+        }
+        assert_eq!(h.state(), FiberState::Unloading);
+        assert!(poll_once(std::pin::pin!(ctx.quiesce_async())).is_pending());
+        let mut repeat = (!restart).then(|| h.dispose_async());
+        if let Some(waiter) = &mut repeat {
+            assert!(poll_once(waiter.as_mut()).is_pending());
+        }
+        release.open();
+        if let Some(waiter) = repeat {
+            assert!(!block_on(waiter));
+        }
+        let snapshot = h.settle(Duration::from_secs(3));
+        assert_eq!(
+            snapshot.state,
+            if restart {
+                FiberState::Active
+            } else {
+                FiberState::Disposed
+            }
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        h.dispose();
+        block_on(ctx.quiesce_async());
+    }
+}
+
+#[test]
+fn direct_teardown_is_observable_by_quiesce_while_a_disposer_runs() {
+    for restart in [false, true] {
+        let ctx = Context::new();
+        let (enter, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Arc::new(Mutex::new(Some(wait)));
+        let h = ctx
+            .component(
+                move |ctx: &Context, _: &Value| -> ComponentResult {
+                    let Some(wait) = wait.lock().unwrap().take() else {
+                        return Ok(());
+                    };
+                    let enter = enter.clone();
+                    ctx.effect("pause teardown", move |_| {
+                        Ok(EffectOutcome::One(Box::new(move || {
+                            enter.send(()).unwrap();
+                            wait.recv_timeout(Duration::from_secs(4)).unwrap();
+                        })))
+                    })?;
+                    Ok(())
+                },
+                Value::Null,
+            )
+            .unwrap();
+        let target = h.clone();
+        let operation = thread::spawn(move || {
+            if restart {
+                target.restart().unwrap()
+            } else {
+                assert!(target.dispose())
+            }
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let pending = poll_once(std::pin::pin!(ctx.quiesce_async())).is_pending();
+        release.send(()).unwrap();
+        operation.join().unwrap();
+        assert!(pending);
+        h.dispose();
+        block_on(ctx.quiesce_async());
+    }
+}
+
+#[test]
+fn a_provider_never_blocks_its_async_caller_on_consumer_teardown() {
+    let ctx = Context::new();
+    let provider = ctx
+        .component(
+            |c: &Context, _: &Value| -> ComponentResult {
+                c.provide("db", Arc::new(json!(1)))?;
+                Ok(())
+            },
+            Value::Null,
+        )
+        .unwrap();
+    let release = Gate::new();
+    let gate = release.clone();
+    let consumer = ctx
+        .inject(Inject::required(&["db"]), move |c: &Context| {
+            let gate = gate.clone();
+            c.effect("hold the binding", move |_| {
+                Ok(EffectOutcome::AsyncOne(Box::new(move || {
+                    Box::pin(async move { gate.wait().await })
+                })))
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut waiter = provider.dispose_async();
+    let worker = thread::spawn(move || {
+        let _ = tx.send(poll_once(waiter.as_mut()));
+    });
+    let poll = rx.recv_timeout(Duration::from_secs(2));
+    let states = (provider.state(), consumer.state());
+    release.open();
+    worker.join().unwrap();
+    assert!(poll.unwrap().is_pending());
+    assert_eq!(states, (FiberState::Unloading, FiberState::Unloading));
+    assert_eq!(
+        provider.settle(Duration::from_secs(3)).state,
+        FiberState::Disposed
+    );
+    assert_eq!(
+        consumer.settle(Duration::from_secs(3)).state,
+        FiberState::Pending
+    );
+    consumer.dispose();
+}
+
+#[test]
+fn a_parent_waits_for_child_teardown_without_blocking_the_polling_thread() {
+    let ctx = Context::new();
+    let release = Gate::new();
+    let gate = release.clone();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let events = order.clone();
+    let parent = ctx
+        .component(
+            move |ctx: &Context, _: &Value| -> ComponentResult {
+                let parent_events = events.clone();
+                ctx.effect("parent", move |_| {
+                    Ok(EffectOutcome::One(Box::new(move || {
+                        parent_events.lock().unwrap().push("parent");
+                    })))
+                })?;
+                let (gate, events) = (gate.clone(), events.clone());
+                ctx.component(
+                    move |child: &Context, _: &Value| -> ComponentResult {
+                        let (gate, events) = (gate.clone(), events.clone());
+                        child.effect("child", move |_| {
+                            Ok(EffectOutcome::AsyncOne(Box::new(move || {
+                                Box::pin(async move {
+                                    gate.wait().await;
+                                    events.lock().unwrap().push("child");
+                                })
+                            })))
+                        })?;
+                        Ok(())
+                    },
+                    Value::Null,
+                )?;
+                Ok(())
+            },
+            Value::Null,
+        )
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut waiter = parent.dispose_async();
+    let worker = thread::spawn(move || {
+        let _ = tx.send(poll_once(waiter.as_mut()));
+    });
+    let poll = rx.recv_timeout(Duration::from_secs(2));
+    let waiting = parent.state();
+    release.open();
+    worker.join().unwrap();
+    assert!(poll.unwrap().is_pending());
+    assert_eq!(waiting, FiberState::Unloading);
+    assert_eq!(
+        parent.settle(Duration::from_secs(3)).state,
+        FiberState::Disposed
+    );
+    assert_eq!(*order.lock().unwrap(), ["child", "parent"]);
+}
+
+#[test]
+fn executor_dispose_drains_another_workers_work_before_rollback() {
+    use std::sync::mpsc::channel;
+    let ctx = Context::new();
+    let (entered, started) = channel();
+    let (release, wait) = channel();
+    let wait = Mutex::new(Some(wait));
+    let (cleaned, result) = channel();
+    let (done, requested) = channel();
+    let h = ctx
+        .component(
+            move |c: &Context, _: &Value| -> ComponentResult {
+                let finished = Arc::new(AtomicBool::new(false));
+                let (cleaned, check) = (cleaned.clone(), finished.clone());
+                c.effect("resource", move |_| {
+                    Ok(EffectOutcome::One(Box::new(move || {
+                        cleaned.send(check.load(Ordering::SeqCst)).unwrap();
+                    })))
+                })?;
+                let wait = wait.lock().unwrap().take().unwrap();
+                let entered = entered.clone();
+                c.run_blocking(
+                    "work",
+                    move |_| {
+                        entered.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(4)).unwrap();
+                        finished.store(true, Ordering::SeqCst);
+                        Ok(Value::Null)
+                    },
+                    |_, _| {},
+                )?;
+                Ok(())
+            },
+            Value::Null,
+        )
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    ctx.spawn_future("unload", async { Ok(Value::Null) }, move |_, _| {
+        done.send(h.dispose()).unwrap();
+    })
+    .unwrap();
+    assert!(requested.recv_timeout(Duration::from_secs(2)).unwrap());
+    release.send(()).unwrap();
+    assert!(result.recv_timeout(Duration::from_secs(2)).unwrap());
+    block_on(ctx.quiesce_async());
 }
 
 #[test]

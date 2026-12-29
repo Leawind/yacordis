@@ -117,10 +117,9 @@ impl Component for DemoComponent {
             .map_err(ComponentError::new)?;
         }
 
-        // A child whose declared `inject` and `provides` form a cycle with
-        // itself: the host should see it through the ABI manifest path.
+        // Two child declarations close a loop through the ABI manifest.
         if config["child_cycle"].as_bool().unwrap_or(false) {
-            struct ChildCycle;
+            struct ChildCycle(&'static str, &'static str);
 
             impl Component for ChildCycle {
                 fn name(&self) -> Option<&str> {
@@ -128,11 +127,11 @@ impl Component for DemoComponent {
                 }
 
                 fn inject(&self) -> Inject {
-                    Inject::required(&["child-loop"])
+                    Inject::required(&[self.0])
                 }
 
                 fn provides(&self) -> Vec<String> {
-                    vec!["child-loop".to_owned()]
+                    vec![self.1.to_owned()]
                 }
 
                 fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
@@ -140,7 +139,9 @@ impl Component for DemoComponent {
                 }
             }
 
-            ctx.component(ChildCycle, &json!(null))
+            ctx.component(ChildCycle("child-a", "child-b"), &json!(null))
+                .map_err(ComponentError::new)?;
+            ctx.component(ChildCycle("child-b", "child-a"), &json!(null))
                 .map_err(ComponentError::new)?;
         }
 

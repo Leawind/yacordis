@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::Duration;
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use yacordis::prelude::*;
@@ -457,6 +460,24 @@ fn bench_lifecycle(c: &mut Criterion) {
         );
     }
 
+    // Keep the matching fan-out constant while growing the number of
+    // unrelated isolation groups subscribing to exactly the same name.
+    for siblings in [0usize, 128, 2048] {
+        let root = Context::new();
+        root.component(ProviderComponent, Value::Null).unwrap();
+        root.component(ConsumerComponent, Value::Null).unwrap();
+        for _ in 0..siblings {
+            root.isolate("svc")
+                .component(ConsumerComponent, Value::Null)
+                .unwrap();
+        }
+        group.bench_with_input(
+            BenchmarkId::new("notify_unrelated_isolates", siblings),
+            &siblings,
+            |b, _| b.iter(|| root.notify_service(black_box("svc"))),
+        );
+    }
+
     for consumers in [1usize, 20, 100] {
         let root = Context::new();
         for _ in 0..consumers {
@@ -474,6 +495,132 @@ fn bench_lifecycle(c: &mut Criterion) {
                     provider.dispose();
                 });
             },
+        );
+    }
+
+    group.finish();
+}
+
+struct NamedProvider {
+    inject: Inject,
+    names: Vec<String>,
+}
+
+impl Component for NamedProvider {
+    fn inject(&self) -> Inject {
+        self.inject.clone()
+    }
+
+    fn provides(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    fn apply(&self, ctx: &Context, _: &Value) -> ComponentResult {
+        for name in &self.names {
+            ctx.provide(name.clone(), Arc::new(DummyService(1)))?;
+        }
+        Ok(())
+    }
+}
+
+/// Keep the graph installed between iterations. Verify both ends of the
+/// cascade before measuring so an inactive graph cannot look fast.
+fn bench_publication(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: BenchmarkId,
+    ctx: &Context,
+    provider: Arc<dyn Component>,
+    leaf: &FiberHandle,
+) {
+    let publish = || ctx.component_dyn(provider.clone(), Value::Null).unwrap();
+    let handle = publish();
+    assert!(handle.is_active() && leaf.is_active());
+    assert!(handle.dispose());
+    assert_eq!(leaf.state(), FiberState::Pending);
+    group.bench_function(id, |b| b.iter(|| black_box(publish().dispose())));
+    assert_eq!(leaf.state(), FiberState::Pending);
+}
+
+fn bench_dependency_scaling(c: &mut Criterion) {
+    let mut group = c.benchmark_group("dependency_scaling");
+    group.sample_size(12);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+
+    // Same-label fan-out. Compare refreshing already committed bindings
+    // with replacing their provider and rerunning every consumer.
+    for consumers in [1usize, 32, 128] {
+        let ctx = Context::new().isolate("svc");
+        let mut current: Arc<dyn Component> = Arc::new(ProviderComponent);
+        let mut next: Arc<dyn Component> = Arc::new(ProviderComponent);
+        let provider = ctx.component_dyn(current.clone(), Value::Null).unwrap();
+        let handles: Vec<_> = (0..consumers)
+            .map(|_| ctx.component(ConsumerComponent, Value::Null).unwrap())
+            .collect();
+        assert!(handles.iter().all(FiberHandle::is_active));
+        group.bench_function(BenchmarkId::new("notify_fanout", consumers), |b| {
+            b.iter(|| ctx.notify_service(black_box("svc")));
+        });
+        group.bench_function(BenchmarkId::new("hot_replace", consumers), |b| {
+            b.iter(|| {
+                black_box(
+                    ctx.replace_component(current.clone(), next.clone())
+                        .unwrap(),
+                );
+                std::mem::swap(&mut current, &mut next);
+            });
+        });
+        assert!(provider.is_active() && handles.iter().all(FiberHandle::is_active));
+    }
+
+    // A single execution publishes a batch. One consumer requires all keys,
+    // exercising the grouping of touched bindings by subscriber.
+    for count in [2usize, 8, 32] {
+        let ctx = Context::new();
+        let names: Vec<_> = (0..count).map(|n| format!("batch/{n}")).collect();
+        let dependencies = names
+            .iter()
+            .fold(Inject::none(), |deps, name| deps.req(name));
+        let leaf = ctx.inject(dependencies, |_| Ok(())).unwrap();
+        let provider = Arc::new(NamedProvider {
+            inject: Inject::none(),
+            names,
+        });
+        bench_publication(
+            &mut group,
+            BenchmarkId::new("batch_provide_withdraw", count),
+            &ctx,
+            provider,
+            &leaf,
+        );
+    }
+
+    // Every intermediate component reserves its own service while pending.
+    // Publishing the head must activate the complete chain in one cascade.
+    for depth in [4usize, 16, 32] {
+        let ctx = Context::new();
+        let mut previous = "svc".to_owned();
+        for n in 0..depth {
+            let name = format!("chain/{n}");
+            ctx.component(
+                NamedProvider {
+                    inject: Inject::none().req(previous),
+                    names: vec![name.clone()],
+                },
+                Value::Null,
+            )
+            .unwrap();
+            previous = name;
+        }
+        let leaf = ctx
+            .inject(Inject::none().req(previous), |_| Ok(()))
+            .unwrap();
+        bench_publication(
+            &mut group,
+            BenchmarkId::new("declared_chain", depth),
+            &ctx,
+            Arc::new(ProviderComponent),
+            &leaf,
         );
     }
 
@@ -561,6 +708,7 @@ criterion_group!(
     bench_service_get,
     bench_events_dispatch,
     bench_lifecycle,
+    bench_dependency_scaling,
     bench_work
 );
 criterion_main!(benches);

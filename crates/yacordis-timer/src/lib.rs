@@ -646,6 +646,10 @@ impl Component for TimerComponent {
         Some("timer")
     }
 
+    fn provides(&self) -> Vec<String> {
+        vec![TIMER_SERVICE.to_owned()]
+    }
+
     fn apply(&self, ctx: &Context, _config: &Value) -> ComponentResult {
         let wheel = TimerWheel::new();
         ctx.provide(TIMER_SERVICE, wheel.clone())

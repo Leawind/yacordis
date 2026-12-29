@@ -2,9 +2,8 @@
 //! #66 ("detect circular component dependencies"), which upstream leaves
 //! open: a cycle there pends forever, silently.
 //!
-//! A pending fiber waits for each missing required dependency. A missing
-//! dependency is *claimable* when some installed fiber declares it in
-//! [`Component::provides`](crate::Component::provides). When the claim edges
+//! A pending fiber waits for each missing required dependency. Only the
+//! fiber that actually owns the name can fulfill it. When the wait edges
 //! close a loop, none of the members can ever activate: each one's body
 //! (the thing that actually provides) cannot run until the loop is
 //! broken from outside. We report such groups once per shape, and expose
@@ -20,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::context::{Core, IsolateLabel};
+use crate::context::{Core, ServiceKey};
 use crate::fiber::{Fiber, FiberState};
 
 fn can_have_cycles(core: &Core) -> bool {
@@ -53,42 +52,28 @@ pub(crate) fn dependency_cycles(core: &Arc<Core>) -> Vec<Vec<String>> {
 fn cycle_groups(core: &Arc<Core>) -> (Vec<Arc<Fiber>>, Vec<Vec<usize>>) {
     let fibers = {
         let registry = core.registry.lock().unwrap();
-        registry.all_fibers()
+        registry.cycle_candidates()
     };
 
-    // Service (name, isolate label) → fibers claiming it in `Component::provides`.
-    let mut claims: HashMap<(String, IsolateLabel), Vec<usize>> = HashMap::new();
-    for (i, fiber) in fibers.iter().enumerate() {
-        for name in fiber.declared_provides() {
-            let label = fiber.isolate.label(&name);
-            claims.entry((name, label)).or_default().push(i);
-        }
-    }
-    if claims.is_empty() {
-        return (fibers, Vec::new());
-    }
-
-    // Edge i → j for every missing required dependency of a pending fiber i
-    // claimed by j in the same isolation group.
+    let ids: HashMap<_, _> = fibers.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    // A blocked claimant owns no slots, so it cannot supply an edge back
+    // into a cycle. Do not report a loop through a competing waiter.
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); fibers.len()];
     for (i, fiber) in fibers.iter().enumerate() {
         if fiber.state() != FiberState::Pending {
             continue;
         }
-        for (name, required) in fiber.inject_names() {
-            if !required {
-                continue;
-            }
+        let pending = fiber.snapshot();
+        if !pending.conflicts.is_empty() {
+            continue;
+        }
+        let claims = core.claims.lock().unwrap();
+        for name in pending.missing {
             let label = fiber.isolate.label(&name);
-            let satisfied = core
-                .store_impl(&name, label)
-                .and_then(|impl_| impl_.owner.upgrade())
-                .map(|owner| owner.is_ready())
-                .unwrap_or(false);
-            if satisfied {
-                continue;
-            }
-            for &j in claims.get(&(name, label)).into_iter().flatten() {
+            if let Some(&j) = claims
+                .owner(&ServiceKey::new(name, label))
+                .and_then(|id| ids.get(&id))
+            {
                 edges[i].push(j);
             }
         }
@@ -200,7 +185,7 @@ pub(crate) fn report_cycles(core: &Arc<Core>) {
             &fibers[first],
             format!(
                 "dependency cycle: {} cannot ever activate (mutually waiting on declared provides); \
-                 break the loop by providing one of the services elsewhere",
+                  break the loop by changing a declaration or releasing a reservation",
                 labels.join(" -> ")
             ),
         );

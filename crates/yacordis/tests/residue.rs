@@ -47,12 +47,16 @@ fn the_lifecycle_returns_to_its_baseline() {
 
     for _ in 0..500 {
         let dropped = Context::new();
+        let _active = dropped.component(Native, Value::Null).unwrap();
+        let _pending = dropped
+            .inject(Inject::required(&["missing"]), |_| Ok(()))
+            .unwrap();
         std::hint::black_box(&dropped);
     }
     assert_eq!(
         yacordis::test_support::live_objects(),
         (cores, fibers),
-        "a dropped runtime leaves no core or root fiber behind"
+        "dropping the runtime releases the root, active and pending fibers without explicit disposal"
     );
 
     for _ in 0..500 {

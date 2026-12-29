@@ -131,6 +131,11 @@ fn declared_cycle_is_reported_once_and_clears_when_broken() {
         )
         .expect("install D");
     assert_eq!(d.state(), FiberState::Pending);
+    assert_eq!(d.snapshot().conflicts, ["b"]);
+    assert!(ctx.dependency_cycles().is_empty(), "D does not own b yet");
+    assert_eq!(warnings(&capture), 1);
+    b.dispose();
+    assert!(d.snapshot().conflicts.is_empty());
     let cycles = ctx.dependency_cycles();
     assert_eq!(cycles.len(), 1, "{cycles:?}");
     assert_eq!(cycles[0].len(), 2, "{:?}", cycles[0]);
@@ -138,7 +143,38 @@ fn declared_cycle_is_reported_once_and_clears_when_broken() {
 }
 
 #[test]
-fn self_claim_on_own_missing_dependency_is_reported() {
+fn cycle_membership_follows_required_flags_and_replacement() {
+    let ctx = Context::new();
+    let a = Arc::new(Declared {
+        name: "A",
+        inject: Inject::optional(&["b"]),
+        provides: vec!["a"],
+    });
+    let b = Arc::new(Declared {
+        name: "B",
+        inject: Inject::required(&["a"]),
+        provides: vec!["b"],
+    });
+    let leaf = Arc::new(Declared {
+        name: "leaf",
+        inject: Inject::required(&["a"]),
+        provides: vec![],
+    });
+    let handle = ctx.component_dyn(a, Value::Null).unwrap();
+    ctx.component_dyn(b.clone(), Value::Null).unwrap();
+    assert!(ctx.dependency_cycles().is_empty());
+    handle.set_inject(Inject::required(&["b"])).unwrap();
+    assert_eq!(ctx.dependency_cycles().len(), 1);
+    ctx.replace_component(b.clone(), leaf.clone()).unwrap();
+    assert!(ctx.dependency_cycles().is_empty());
+    ctx.replace_component(leaf, b).unwrap();
+    assert_eq!(ctx.dependency_cycles().len(), 1);
+    handle.set_inject(Inject::optional(&["b"])).unwrap();
+    assert!(ctx.dependency_cycles().is_empty());
+}
+
+#[test]
+fn self_claim_is_rejected_before_installation() {
     let ctx = Context::new();
     let solo = ctx
         .component(
@@ -149,14 +185,10 @@ fn self_claim_on_own_missing_dependency_is_reported() {
             },
             json!(null),
         )
-        .expect("install solo");
-    assert_eq!(solo.state(), FiberState::Pending);
-
-    let cycles = ctx.dependency_cycles();
-    assert_eq!(
-        cycles,
-        vec![vec![format!("solo#{}", solo.id().expect("live"))]]
-    );
+        .expect_err("overlapping injection and provision");
+    assert!(solo.to_string().contains("`x`"));
+    assert!(ctx.installed_components().is_empty());
+    assert!(ctx.dependency_cycles().is_empty());
 }
 
 #[test]

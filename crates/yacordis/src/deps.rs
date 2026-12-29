@@ -6,11 +6,149 @@
 //! through teardown so the old execution keeps reading its dependencies
 //! after they have been withdrawn from the store.
 
+use std::any::TypeId;
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::component::Inject;
-use crate::fiber::ServiceImpl;
+use crate::context::{Core, ServiceKeyRef, ServiceLookup};
+use crate::effect::panic_message;
+use crate::fiber::{Fiber, ServiceImpl};
+
+/// Borrow just the requested names. The callback can re-enter the runtime,
+/// so retain the exact publication and readiness revision it examined.
+struct Candidate<'a> {
+    name: &'a str,
+    expected: Option<TypeId>,
+    binding: Option<Arc<ServiceImpl>>,
+    revision: u64,
+    eligible: bool,
+}
+
+impl Candidate<'_> {
+    fn evaluate(&mut self, core: &Arc<Core>, fiber: &Fiber) {
+        self.binding = core.store_impl(self.name, fiber.isolate.label(self.name));
+        let Some(binding) = self.binding.as_ref() else {
+            return;
+        };
+        self.revision = binding.check_revision.load(Ordering::Acquire);
+        let Some(owner) = binding.owner.upgrade() else {
+            return;
+        };
+        if owner.id != fiber.id && !owner.is_ready() {
+            return;
+        }
+        if self.expected.is_some() || binding.check.is_some() {
+            let value = binding.get_value();
+            if self
+                .expected
+                .is_some_and(|ty| value.as_ref().type_id() != ty)
+            {
+                return;
+            }
+            if let Some(check) = binding.check {
+                let caller = fiber.ctx();
+                match catch_unwind(AssertUnwindSafe(|| check(value.as_ref(), &caller))) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(payload) => {
+                        crate::registry::report_error(
+                            core,
+                            &owner,
+                            format!(
+                                "service `{}` check panicked: {}",
+                                self.name,
+                                panic_message(&payload)
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        self.eligible = true;
+    }
+
+    fn is_current(&self, current: Option<&Arc<ServiceImpl>>) -> bool {
+        match (&self.binding, current) {
+            (None, None) => true,
+            (Some(checked), Some(now)) => {
+                Arc::ptr_eq(checked, now)
+                    && now.check_revision.load(Ordering::Acquire) == self.revision
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Fiber {
+    /// Resolve dependencies outside locks, then commit only results still
+    /// current after potentially reentrant service checks.
+    pub(crate) fn stage_services<'a>(
+        &self,
+        core: &Arc<Core>,
+        names: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        let mut candidates = Vec::new();
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.disposed {
+                return false;
+            }
+            for name in names {
+                if !inner.deps.declares(name)
+                    || candidates.iter().any(|c: &Candidate<'_>| c.name == name)
+                {
+                    continue;
+                }
+                candidates.push(Candidate {
+                    name,
+                    expected: inner.deps.inject.required_type(name),
+                    binding: None,
+                    revision: 0,
+                    eligible: false,
+                });
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        for candidate in &mut candidates {
+            candidate.evaluate(core, self);
+        }
+        // Drop publications, replaced bindings and the snapshot outside
+        // the fiber lock. A value destructor can call back into the host.
+        let mut deferred = Vec::new();
+        let mut inner = self.lock_inner();
+        if inner.disposed {
+            return false;
+        }
+        let store = core.store.load();
+        let mut changed = false;
+        for candidate in &mut candidates {
+            let name = candidate.name;
+            let key = ServiceLookup(name, self.isolate.label(name));
+            if !candidate.is_current(store.get(&key as &dyn ServiceKeyRef))
+                || !inner.deps.declares(name)
+                || inner.deps.inject.required_type(name) != candidate.expected
+            {
+                continue;
+            }
+            let binding = if candidate.eligible {
+                candidate.binding.take()
+            } else {
+                None
+            };
+            let (did_change, old) = inner.deps.stage(name, binding);
+            changed |= did_change;
+            deferred.extend(old);
+        }
+        drop(inner);
+        changed
+    }
+}
 
 pub(crate) type CommittedMap = HashMap<Arc<str>, Arc<ServiceImpl>>;
 

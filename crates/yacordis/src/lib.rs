@@ -5,8 +5,8 @@
 //! implementation of the programming paradigm described in
 //! [arXiv:2608.25512](https://arxiv.org/abs/2608.25512), *A Programming
 //! Paradigm for Spatiotemporal Composability* — as a runtime-agnostic,
-//! natively typed Rust library supporting both zero-allocation synchronous
-//! components and native `Future`-based asynchronous components.
+//! natively typed Rust library supporting inline synchronous components
+//! and native `Future`-based asynchronous components.
 //!
 //! Two orthogonal capabilities, one intermediary:
 //!
@@ -30,6 +30,7 @@
 //! struct DatabaseComponent;
 //! impl Component for DatabaseComponent {
 //!     fn name(&self) -> Option<&str> { Some("database") }
+//!     fn provides(&self) -> Vec<String> { vec!["database".into()] }
 //!     fn apply(&self, ctx: &yacordis::Context, config: &serde_json::Value) -> ComponentResult {
 //!         let uri = config["uri"].as_str().unwrap_or_default().to_owned();
 //!         ctx.provide("database", Arc::new(Database { uri }))?;
@@ -145,6 +146,8 @@ mod effect;
 mod error;
 mod events;
 mod fiber;
+mod lifecycle;
+mod provision;
 mod reflect;
 mod registry;
 mod schema;

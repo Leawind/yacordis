@@ -145,6 +145,66 @@ fn isolation_composes_with_the_ffi_channel() {
 }
 
 #[test]
+fn derived_views_keep_json_and_typed_intercepts_with_their_service_key() {
+    struct Options;
+    impl ServiceSpec for Options {
+        const NAME: &'static str = "options";
+        type Value = u16;
+    }
+    impl InterceptableService for Options {
+        type Intercept = u16;
+        fn merge_intercept(layers: &[&u16]) -> u16 {
+            **layers.last().unwrap()
+        }
+    }
+
+    let root = Context::new();
+    let a = root.isolate("database").isolate("options");
+    let b = root.isolate("database").isolate("options");
+    for scope in [&root, &a, &b] {
+        scope
+            .provide("database", Arc::new(json!({"port": 80})))
+            .unwrap();
+    }
+    let layer = a
+        .effect("override a", |scope| {
+            scope.intercept("database", json!({"port": 81}))?;
+            scope.intercept_service::<Options>(1)?;
+            Ok(())
+        })
+        .unwrap();
+    b.intercept("database", json!({"port": 82})).unwrap();
+    b.intercept_service::<Options>(2).unwrap();
+    let port = |ctx: &Context| {
+        ctx.get::<Value>("database").unwrap()["port"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(port(&root), 80);
+    assert_eq!(root.resolve_intercept::<Options>(), None);
+    assert_eq!(port(&a), 81);
+    assert_eq!(a.resolve_intercept::<Options>(), Some(1));
+    let child = a
+        .isolate("other")
+        .component(
+            move |ctx: &Context, _: &Value| {
+                assert_eq!(port(ctx), 81);
+                assert_eq!(ctx.resolve_intercept::<Options>(), Some(1));
+                assert_eq!(ctx.isolate("options").resolve_intercept::<Options>(), None);
+                Ok(())
+            },
+            Value::Null,
+        )
+        .unwrap();
+    assert!(child.is_active(), "{:?}", child.error());
+    layer.dispose();
+    assert_eq!(port(&a), 80);
+    assert_eq!(a.resolve_intercept::<Options>(), None);
+    assert_eq!(port(&b), 82);
+    assert_eq!(b.resolve_intercept::<Options>(), Some(2));
+}
+
+#[test]
 fn service_events_stay_in_their_isolation_group() {
     let ctx = Context::new();
 

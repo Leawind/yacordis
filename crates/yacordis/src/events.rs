@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::async_rt::{BoxFuture, JoinAll, MaybeAsync};
 use crate::context::{Context, Core, IsolateLabel, IsolateMap};
 use crate::cow_map::CowMap;
-use crate::effect::{EffectHandle, attach_effect, attach_effect_ctx};
+use crate::effect::{EffectHandle, WeakEffectHandle, attach_effect, attach_effect_ctx};
 use crate::error::CordisError;
 use crate::fiber::Fiber;
 
@@ -1422,11 +1422,7 @@ fn register_hook(
     handle.push(Box::new(move || {
         bus2.remove_hook(&name_arc, id);
     }));
-    if let Some(scope) = owner.scope.as_ref().filter(|s| s.is_collecting()) {
-        scope.push_child(handle.clone());
-    } else {
-        attach_effect(&owner.fiber, handle.clone());
-    }
+    attach_effect(owner.scope.as_ref(), &owner.fiber, handle.clone());
     handle
 }
 
@@ -1622,14 +1618,14 @@ fn middleware_bus(
 
 fn middleware_typed_bus<T: 'static>(
     bus: &Arc<EventBus>,
-    core: &Arc<Core>,
+    ctx: &Context,
     fiber: &Arc<Fiber>,
     name: &str,
     label: &str,
     mw: TypedMiddlewareFn<T>,
     prepend: bool,
 ) -> EffectHandle {
-    let id = core.next_hook_id();
+    let id = ctx.core.next_hook_id();
     let name_arc: Arc<str> = Arc::from(name);
     let key = (name_arc.clone(), TypeId::of::<T>());
     let entry = Arc::new(TypedMiddlewareEntry {
@@ -1665,7 +1661,7 @@ fn middleware_typed_bus<T: 'static>(
     handle.push(Box::new(move || {
         bus2.remove_typed_middleware::<T>(&name_arc, id);
     }));
-    attach_effect(fiber, handle.clone());
+    attach_effect_ctx(ctx, fiber, handle.clone());
     handle
 }
 
@@ -1838,6 +1834,7 @@ pub struct EventEmitter {
     fiber: Weak<Fiber>,
     fiber_id: u64,
     isolate: IsolateMap,
+    scope: Option<WeakEffectHandle>,
     bus: Arc<EventBus>,
     label: Arc<str>,
 }
@@ -1855,6 +1852,7 @@ impl EventEmitter {
             fiber: ctx.fiber.clone(),
             fiber_id: ctx.fiber_id,
             isolate: ctx.isolate.clone(),
+            scope: ctx.scope.as_ref().map(EffectHandle::downgrade),
             bus: EventBus::new(),
             label: Arc::from(label.into().as_str()),
         }
@@ -1866,6 +1864,7 @@ impl EventEmitter {
             fiber: ctx.fiber.clone(),
             fiber_id: ctx.fiber_id,
             isolate: ctx.isolate.clone(),
+            scope: ctx.scope.as_ref().map(EffectHandle::downgrade),
             bus,
             label: Arc::from(label),
         }
@@ -1888,6 +1887,7 @@ impl EventEmitter {
             fiber: ctx.fiber.clone(),
             fiber_id: ctx.fiber_id,
             isolate: ctx.isolate.clone(),
+            scope: ctx.scope.as_ref().map(EffectHandle::downgrade),
             bus: self.bus.clone(),
             label: self.label.clone(),
         })
@@ -1899,7 +1899,7 @@ impl EventEmitter {
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
             isolate: self.isolate.clone(),
-            scope: None,
+            scope: self.scope.as_ref().and_then(WeakEffectHandle::upgrade),
             caller: None,
         })
     }
@@ -2529,7 +2529,7 @@ impl EventEmitter {
         let fiber = ctx.active_fiber("register a typed middleware")?;
         Ok(middleware_typed_bus::<C::Value>(
             &self.bus,
-            &ctx.core,
+            &ctx,
             &fiber,
             C::NAME,
             &self.label,
@@ -2550,7 +2550,7 @@ impl EventEmitter {
         let fiber = ctx.active_fiber("register a typed middleware")?;
         Ok(middleware_typed_bus::<C::Value>(
             &self.bus,
-            &ctx.core,
+            &ctx,
             &fiber,
             C::NAME,
             &self.label,
@@ -2942,7 +2942,7 @@ impl Context {
         let (bus, routed) = route(&self.core, C::NAME);
         Ok(middleware_typed_bus::<C::Value>(
             bus,
-            &self.core,
+            self,
             &fiber,
             routed,
             "ctx",
@@ -2963,7 +2963,7 @@ impl Context {
         let (bus, routed) = route(&self.core, C::NAME);
         Ok(middleware_typed_bus::<C::Value>(
             bus,
-            &self.core,
+            self,
             &fiber,
             routed,
             "ctx",

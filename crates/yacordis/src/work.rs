@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::async_rt::AsyncSignal;
+use crate::async_rt::{AsyncSignal, MaybeAsync};
 use crate::context::{Context, Core, IsolateMap};
 use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::{ComponentError, CordisError};
@@ -203,16 +203,12 @@ impl WorkUnit {
         if WORK_CURRENT.with(|c| c.get()) == Some(self.id) {
             return;
         }
-        if self
-            .core
-            .upgrade()
-            .is_some_and(|core| core.is_executor_thread())
-        {
-            return;
-        }
+        // Executor callers use join_async. A timeout is never evidence that
+        // a blocking worker has stopped touching component resources.
+        debug_assert!(!self.core.upgrade().is_some_and(|core| core.must_yield()));
         let _ = self.signal.wait_sync_until(
             || (*self.done.lock().unwrap() == DoneState::Done).then_some(()),
-            Duration::from_secs(3600),
+            Duration::MAX,
         );
     }
 
@@ -604,13 +600,16 @@ impl Context {
         }
         let handle = EffectHandle::new(format!("work/{}", unit.label), fiber);
         let dispose_unit = unit.clone();
-        handle.push(Box::new(move || {
-            if !dispose_unit.is_finished() {
-                dispose_unit.cancel();
-                dispose_unit.join();
+        handle.push_maybe_async(Box::new(move || {
+            if dispose_unit.is_finished() {
+                return MaybeAsync::Ready(());
             }
-            fiber_remove_work(&dispose_unit);
-            let _ = dispose_unit.effect.lock().unwrap().take();
+            dispose_unit.cancel();
+            MaybeAsync::Pending(Box::pin(async move {
+                dispose_unit.join_async().await;
+                fiber_remove_work(&dispose_unit);
+                let _ = dispose_unit.effect.lock().unwrap().take();
+            }))
         }));
         *unit.effect.lock().unwrap() = Some(handle.clone());
         attach_effect_ctx(self, fiber, handle.clone());
@@ -640,8 +639,10 @@ pub(crate) fn drain_fiber_works(fiber: &Fiber) {
         let mut inner = fiber.lock_inner();
         std::mem::take(&mut inner.works)
     };
-    for unit in units {
+    for unit in &units {
         unit.cancel();
+    }
+    for unit in units {
         unit.join();
     }
 }
@@ -1032,14 +1033,12 @@ impl WorkExecutor for DefaultWorkExecutor {
 // ---------------------------------------------------------------------
 
 pub(crate) struct WorkRegistry {
-    pub sn: AtomicU64,
     exec: Mutex<Option<Arc<dyn WorkExecutor>>>,
 }
 
 impl Default for WorkRegistry {
     fn default() -> Self {
         Self {
-            sn: AtomicU64::new(1),
             exec: Mutex::new(None),
         }
     }
@@ -1048,13 +1047,14 @@ impl Default for WorkRegistry {
 impl WorkRegistry {
     pub(crate) fn with_executor(executor: Arc<dyn WorkExecutor>) -> Self {
         Self {
-            sn: AtomicU64::new(1),
             exec: Mutex::new(Some(executor)),
         }
     }
 
     pub fn next_work_id(&self) -> u64 {
-        self.sn.fetch_add(1, Ordering::Relaxed)
+        // Multiple roots may share a host executor and its cancellation map.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn executor(&self) -> Arc<dyn WorkExecutor> {
@@ -1295,5 +1295,13 @@ mod tests {
         ));
         assert!(fiber.inner.lock().unwrap().works.is_empty());
         handle.dispose();
+    }
+
+    #[test]
+    fn work_ids_are_distinct_across_roots_sharing_an_executor() {
+        let executor = Arc::new(DefaultWorkExecutor::new());
+        let a = WorkRegistry::with_executor(executor.clone());
+        let b = WorkRegistry::with_executor(executor);
+        assert_ne!(a.next_work_id(), b.next_work_id());
     }
 }
