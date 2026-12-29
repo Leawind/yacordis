@@ -75,6 +75,98 @@ fn unloading_one_library_does_not_wait_for_an_unrelated_runtime() {
 }
 
 #[test]
+fn guest_listeners_keep_their_owner_and_borrow_each_dispatcher() {
+    let root = Context::new();
+    let branch = |uri| {
+        let ctx = root.isolate("database").isolate("greeter");
+        common::provide_database(&ctx, uri);
+        ctx
+    };
+    let load = |name| {
+        Loader::load_file(common::unique_fixture_copy(
+            "event-context",
+            name,
+            "demo-component",
+        ))
+        .expect("load independent library")
+    };
+    let receiver = load("receiver");
+    let sender = load("sender");
+    let owner = receiver
+        .install(&branch("receiver"), json!({ "event_probe": "receiver" }))
+        .unwrap();
+    let emitter = sender
+        .install(&branch("sender"), json!({ "event_probe": "sender" }))
+        .unwrap();
+    assert!(owner.is_active() && emitter.is_active());
+    let a = branch("a");
+    let b = branch("b");
+    let views = |caller: &str| json!({ "owner": "receiver", "caller": caller });
+    let (done, result) = std::sync::mpsc::channel();
+    root.on("probe/done", move |_, args| {
+        done.send(args.clone()).unwrap();
+        None
+    })
+    .unwrap();
+
+    assert_eq!(a.bail("probe/views", &Value::Null), Some(views("a")));
+    assert_eq!(b.bail("probe/views", &Value::Null), Some(views("b")));
+    assert_eq!(root.bail("probe/views", &Value::Null), None);
+    assert_eq!(
+        a.bail("probe/send", &Value::Null),
+        Some(json!({ "nested": views("receiver"), "outer": views("sender") }))
+    );
+    assert_eq!(a.bail("probe/send", &Value::Null), None, "one shot");
+    assert_eq!(
+        result
+            .recv_timeout(Duration::from_secs(3))
+            .expect("work completion"),
+        json!({ "owner": { "uri": "receiver" }, "has_caller": false })
+    );
+    assert_eq!(
+        b.bail("probe/later", &Value::Null),
+        Some(json!({ "current": views("b"), "expired": true })),
+        "the first dispatch has ended even though its sender is alive"
+    );
+
+    // Overlap dispatches, then cancel the suspended one. Both nested
+    // registrations must belong to the receiving library.
+    {
+        let args = json!({ "wait": true });
+        let mut pending = std::pin::pin!(a.serial("probe/async", &args));
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(receiver.audit().live_futures, 1);
+        assert_eq!(sender.audit().live_futures, 0);
+        assert_eq!(
+            block_on(b.serial("probe/async", &Value::Null)),
+            Some(views("b"))
+        );
+    }
+    assert_eq!(receiver.audit().live_futures, 0);
+    assert_eq!(root.bail("probe/expired", &Value::Null), Some(json!(true)));
+    emitter.dispose();
+    sender
+        .unload()
+        .expect("unload the dispatcher independently");
+    assert_eq!(
+        block_on(a.serial("probe/async", &Value::Null)),
+        Some(views("a"))
+    );
+    assert_eq!(
+        a.bail("probe/later", &Value::Null),
+        Some(json!({ "current": views("a"), "expired": true }))
+    );
+    owner.dispose();
+    assert_eq!(a.bail("probe/later", &Value::Null), None);
+    receiver.unload().expect("unload the listener library");
+}
+
+#[test]
 fn async_cdylib_full_lifecycle_events_rpc_and_clean_unload() {
     let artifact =
         common::unique_fixture_copy("async_and_verify", "full_lifecycle", "async-component");

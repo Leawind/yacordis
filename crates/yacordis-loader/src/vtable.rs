@@ -170,14 +170,16 @@ fn on_impl(ctx_handle: u64, name: RawSlice, listener: Callback, once: bool) -> u
         set_last_error("yacordis: context handle is not live");
         return 0;
     };
+    let invoke = move |caller: &Context, args: &Value| {
+        // The callback still enters the registering library's lease. Only
+        // service reads are delegated to the caller for this invocation.
+        let dispatch = handles().dispatch(caller.clone());
+        invoke_listener(&listener, dispatch.id(), args)
+    };
     let registration_result = if once {
-        ctx.once(name.as_ref(), move |_, args| {
-            invoke_listener(&listener, ctx_handle, args)
-        })
+        ctx.once(name.as_ref(), invoke)
     } else {
-        ctx.on(name.as_ref(), move |_, args| {
-            invoke_listener(&listener, ctx_handle, args)
-        })
+        ctx.on(name.as_ref(), invoke)
     };
     match registration_result {
         Ok(handle) => handles().insert(HostObject::Effect(handle)),
@@ -258,7 +260,7 @@ unsafe extern "C" fn v_intercept(ctx_handle: u64, name: RawSlice, value: RawSlic
 
 unsafe extern "C" fn v_get(ctx_handle: u64, name: RawSlice, out: *mut RawBuffer) -> bool {
     let name = slice_to_str(name);
-    let Some(ctx) = handles().get_context(ctx_handle) else {
+    let Some(ctx) = handles().get_read_context(ctx_handle) else {
         return false;
     };
     let found = ctx
@@ -279,7 +281,7 @@ unsafe extern "C" fn v_get(ctx_handle: u64, name: RawSlice, out: *mut RawBuffer)
 
 unsafe extern "C" fn v_has(ctx_handle: u64, name: RawSlice) -> bool {
     let name = slice_to_str(name);
-    let Some(ctx) = handles().get_context(ctx_handle) else {
+    let Some(ctx) = handles().get_read_context(ctx_handle) else {
         return false;
     };
     ctx.has(name.as_ref())
@@ -784,10 +786,13 @@ unsafe extern "C" fn v_on_async(ctx_handle: u64, name: RawSlice, listener: Async
         set_last_error("yacordis: context handle is not live");
         return 0;
     };
-    let result = ctx.on_async(name.as_ref(), move |_, args| {
+    let result = ctx.on_async(name.as_ref(), move |caller, args| {
         let listener = Arc::clone(&listener);
         async move {
-            match listener.start("async listener", ctx_handle, &args) {
+            // Keep the guard in the host future across awaits, including
+            // cancellation and future destruction on a different thread.
+            let dispatch = handles().dispatch(caller);
+            match listener.start("async listener", dispatch.id(), &args) {
                 Ok(fut) => match fut.await {
                     Invocation::Ok(value) => value,
                     Invocation::Disposers(_) => None,
@@ -959,9 +964,41 @@ pub(crate) static HOST_VTABLE: HostVTable = HostVTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{slice_to_json, slice_to_str};
+    use super::{HOST_VTABLE, handles, slice_to_json, slice_to_str};
     use serde_json::{Value, json};
-    use yacordis_component_api::RawSlice;
+    use yacordis_component_api::{AsyncCallback, Callback, RawSlice};
+
+    #[test]
+    fn dispatch_handles_cannot_register_effects_on_the_emitter() {
+        let root = yacordis::Context::new();
+        let dispatch = handles().dispatch(root.clone());
+        let id = dispatch.id();
+        assert!(handles().get_read_context(id).is_some());
+        assert!(handles().get_context(id).is_none());
+
+        // Try the raw ABI directly, bypassing the SDK's read-only wrapper.
+        let name = RawSlice::from_bytes(b"event");
+        // SAFETY: the name is static and every callback is handed off once.
+        unsafe {
+            for register in [HOST_VTABLE.on, HOST_VTABLE.once] {
+                assert_eq!(
+                    register(id, name, Callback::listener(|_, _| Some(json!(true)))),
+                    0
+                );
+            }
+            assert_eq!(
+                (HOST_VTABLE.on_async)(id, name, AsyncCallback::listener(|_, _| async { None })),
+                0
+            );
+            assert_eq!((HOST_VTABLE.dispose_handle)(id), -2);
+        }
+        assert!(handles().get_read_context(id).is_some());
+        assert_eq!(root.bail("event", &Value::Null), None);
+        drop(dispatch);
+        let next = handles().dispatch(root);
+        assert_ne!(id, next.id());
+        assert!(handles().get_read_context(id).is_none());
+    }
 
     #[test]
     fn slice_decoders_handle_empty_null_invalid_utf8_and_invalid_json() {

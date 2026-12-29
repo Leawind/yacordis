@@ -38,6 +38,15 @@ fn dispose_and_unload_leave_no_stale_context_handles() {
         .install(&ctx, json!({ "greeting": "hi" }))
         .expect("install");
     assert!(handle.is_active());
+    let steady = yacordis_loader::live_handles();
+    for _ in 0..100 {
+        assert!(ctx.bail("greet", &json!({ "who": "Ada" })).is_some());
+    }
+    assert_eq!(
+        yacordis_loader::live_handles(),
+        steady,
+        "every invocation releases its temporary view while both fibers are still alive"
+    );
     let first_id = handle.id().expect("fiber id stays available");
     assert_eq!(
         yacordis_loader::audit_fiber_handles(u64::MAX),

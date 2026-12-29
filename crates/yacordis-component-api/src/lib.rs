@@ -50,6 +50,10 @@
 //! Build with `crate-type = ["cdylib"]`; the host loads the resulting
 //! binary with `yacordis-loader`.
 //!
+//! The context passed to a guest event listener belongs to the component
+//! that registered it. Use [`Context::caller`] for a read-only view of
+//! the event dispatcher's services during that invocation.
+//!
 //! # Memory protocol
 //!
 //! - Synchronous read-only inputs cross as borrowed [`RawSlice`] views owned
@@ -99,7 +103,9 @@ pub use buffer::{
 };
 pub use callback::Disposable;
 pub use component::{AsyncComponent, Component, ComponentError, ComponentResult, Inject};
-pub use context::{Context, EffectHandle, ListenerHandle, LogLevel, WorkOutcome, WorkToken};
+pub use context::{
+    Context, DispatchContext, EffectHandle, ListenerHandle, LogLevel, WorkOutcome, WorkToken,
+};
 
 /// Generate the exported symbols the loader expects.
 ///
@@ -193,7 +199,7 @@ pub mod prelude {
         AsyncComponent, Component, ComponentError, ComponentResult, Inject,
     };
     pub use crate::context::{
-        Context, EffectHandle, ListenerHandle, LogLevel, WorkOutcome, WorkToken,
+        Context, DispatchContext, EffectHandle, ListenerHandle, LogLevel, WorkOutcome, WorkToken,
     };
     pub use crate::{register_async_component, register_component};
     pub use serde_json::{Value, json};

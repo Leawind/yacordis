@@ -9,6 +9,8 @@ use yacordis::{Context, EffectHandle, FiberHandle, WorkHandle};
 
 pub(crate) enum HostObject {
     Context(Context),
+    // Never grant a listener the ability to register work on the emitter.
+    Dispatch(Context),
     Fiber(FiberHandle),
     Effect(EffectHandle),
     Work(WorkHandle),
@@ -17,7 +19,7 @@ pub(crate) enum HostObject {
 impl HostObject {
     fn is_live(&self) -> bool {
         match self {
-            HostObject::Context(ctx) => ctx.fiber_alive(),
+            HostObject::Context(ctx) | HostObject::Dispatch(ctx) => ctx.fiber_alive(),
             HostObject::Effect(effect) => effect.is_alive(),
             HostObject::Fiber(fiber) => !fiber.is_disposed(),
             HostObject::Work(work) => !work.is_finished(),
@@ -55,6 +57,27 @@ pub(crate) struct HandleTable {
     state: RwLock<TableState>,
 }
 
+/// One dispatch, including all polls of an asynchronous listener. No
+/// registration or library lease is attached to the dispatcher's handle.
+pub(crate) struct DispatchGuard<'a> {
+    table: &'a HandleTable,
+    id: u64,
+}
+
+impl DispatchGuard<'_> {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        // Release the context outside the lock. It can own the last runtime reference.
+        let removed = self.table.state.write().unwrap().map.remove(&self.id);
+        drop(removed);
+    }
+}
+
 impl HandleTable {
     fn new() -> Self {
         Self {
@@ -87,6 +110,18 @@ impl HandleTable {
         drop(removed);
         crate::blobs::blobs().sweep_if_due();
         id
+    }
+
+    pub(crate) fn dispatch(&self, ctx: Context) -> DispatchGuard<'_> {
+        // Scoped entries are removed by their guard and never need to
+        // trigger an unrelated sweep of persistent handles or blobs.
+        let id = self.next_id();
+        self.state
+            .write()
+            .unwrap()
+            .map
+            .insert(id, HostObject::Dispatch(ctx));
+        DispatchGuard { table: self, id }
     }
 
     /// A fresh handle id. Ids are never reused, so a stale one resolves to
@@ -122,9 +157,21 @@ impl HandleTable {
     /// are garbage-collected on sight, so the table cannot grow without
     /// bound across install/dispose cycles.
     pub(crate) fn get_context(&self, id: u64) -> Option<Context> {
+        self.lookup_context(id, false)
+    }
+
+    /// Only the service read operations may accept a dispatcher's handle.
+    pub(crate) fn get_read_context(&self, id: u64) -> Option<Context> {
+        self.lookup_context(id, true)
+    }
+
+    fn lookup_context(&self, id: u64, allow_dispatch: bool) -> Option<Context> {
         {
             let state = self.state.read().unwrap();
             match state.map.get(&id) {
+                Some(HostObject::Dispatch(ctx)) if allow_dispatch => {
+                    return ctx.fiber_alive().then(|| ctx.clone());
+                }
                 Some(HostObject::Context(ctx)) if ctx.fiber_alive() => return Some(ctx.clone()),
                 Some(HostObject::Context(_)) => {}
                 _ => return None,
@@ -145,11 +192,18 @@ impl HandleTable {
     /// Remove a handle, returning the owned effect/fiber/work handle
     /// when the entry held one. Context handles are simply forgotten.
     pub(crate) fn take_lifecycle(&self, id: u64) -> Option<LifecycleHandle> {
-        match self.state.write().unwrap().map.remove(&id)? {
+        let removed = {
+            let mut state = self.state.write().unwrap();
+            if matches!(state.map.get(&id), Some(HostObject::Dispatch(_))) {
+                return None;
+            }
+            state.map.remove(&id)?
+        };
+        match removed {
             HostObject::Effect(e) => Some(LifecycleHandle::Effect(e)),
             HostObject::Fiber(f) => Some(LifecycleHandle::Fiber(f)),
             HostObject::Work(w) => Some(LifecycleHandle::Work(w)),
-            HostObject::Context(_) => None,
+            HostObject::Context(_) | HostObject::Dispatch(_) => None,
         }
     }
 
@@ -174,7 +228,7 @@ impl HandleTable {
                 .map
                 .iter()
                 .filter_map(|(id, object)| match object {
-                    HostObject::Context(ctx) => {
+                    HostObject::Context(ctx) | HostObject::Dispatch(ctx) => {
                         let bound = ctx.fiber().id().unwrap_or(u64::MAX);
                         (bound == fiber_id).then_some(*id)
                     }

@@ -48,6 +48,15 @@ impl Component for DemoComponent {
         ctx.on("intercept/read", |ctx, _| ctx.get("cfg"))
             .map_err(ComponentError::new)?;
 
+        match config["event_probe"].as_str() {
+            Some("receiver") => register_event_probe(ctx).map_err(ComponentError::new)?,
+            Some("sender") => {
+                ctx.on("probe/send", |ctx, args| ctx.bail("probe/once", args))
+                    .map_err(ComponentError::new)?;
+            }
+            _ => {}
+        }
+
         // A listener that reads its config and a host-provided service.
         ctx.on("greet", move |ctx, args| {
             if !ctx.has("database") {
@@ -148,6 +157,64 @@ impl Component for DemoComponent {
 
         Ok(())
     }
+}
+
+fn event_views(ctx: &Context) -> Option<Value> {
+    let caller = ctx.caller()?;
+    if !caller.has("database") {
+        return None;
+    }
+    Some(json!({
+        "owner": ctx.get("database")?["uri"],
+        "caller": caller.get("database")?["uri"]
+    }))
+}
+
+fn register_event_probe(ctx: &Context) -> Result<(), String> {
+    ctx.on("probe/views", |ctx, _| event_views(ctx))?;
+    ctx.once("probe/once", |ctx, _| {
+        let previous = ctx.caller()?;
+        // Register while the sender's library is also on the call stack.
+        ctx.on("probe/later", move |ctx, _| {
+            Some(json!({
+                "current": event_views(ctx)?,
+                "expired": !previous.has("database") && previous.get("database").is_none(),
+            }))
+        })
+        .ok()?;
+        ctx.on_async("probe/async", |ctx, args| async move {
+            let caller = ctx.caller()?;
+            if args["wait"] == true {
+                ctx.once("probe/expired", move |_, _| {
+                    Some(json!(
+                        !caller.has("database") && caller.get("database").is_none()
+                    ))
+                })
+                .ok()?;
+                std::future::pending::<()>().await;
+            }
+            let _ = ctx.sleep(1).await;
+            event_views(&ctx)
+        })
+        .ok()?;
+        ctx.run_blocking(
+            "probe/work",
+            |_| Ok(Value::Null),
+            |done, _| {
+                done.emit(
+                    "probe/done",
+                    &json!({
+                        "owner": done.get("database"),
+                        "has_caller": done.caller().is_some()
+                    }),
+                );
+            },
+        )
+        .ok()?;
+        let nested = ctx.bail("probe/views", &Value::Null)?;
+        Some(json!({ "nested": nested, "outer": event_views(ctx)? }))
+    })?;
+    Ok(())
 }
 
 fn append(path: &str, text: &str) {

@@ -21,8 +21,10 @@ use std::os::raw::c_void;
 /// functions (`serial_async`, `parallel_async`, `sleep_async`, `on_async`,
 /// `spawn_future`, `effect_async`, `call_rpc_async`). v10 removes the
 /// dynamic publication entry. Components declare all service names in
-/// their manifests and publish values through [`HostVTable::set`].
-pub const ABI_VERSION: u32 = 10;
+/// their manifests and publish values through [`HostVTable::set`]. v11
+/// passes the dispatcher's read-only handle to event listener trampolines.
+/// The component retains its registration handle separately.
+pub const ABI_VERSION: u32 = 11;
 
 /// The JSON field that references a blob: `{"$blob": <handle>, "len": <bytes>}`.
 pub const BLOB_KEY: &str = "$blob";
@@ -155,6 +157,10 @@ pub struct Callback {
 /// `env` must be the host vtable pointer the callback was registered
 /// with. `args` is borrowed for the duration of the call and must not be
 /// freed or retained by the callee.
+///
+/// For [`HostVTable::on`] and [`HostVTable::once`], `ctx` is a temporary
+/// dispatch handle. Only [`HostVTable::get`] and [`HostVTable::has`] accept
+/// it. Work completion callbacks still receive their registration handle.
 pub type RawInvoke = unsafe extern "C" fn(
     user_data: *mut c_void,
     env: *const HostVTable,
@@ -211,6 +217,8 @@ pub struct RawFuture {
 
 /// Entry point that constructs a [`RawFuture`] for an asynchronous component
 /// callback (`apply_async`, `on_async`, `effect_async`).
+/// For [`HostVTable::on_async`], `ctx` is the same read-only dispatch handle
+/// as for synchronous listeners. It expires when the future finishes or is dropped.
 pub type RawAsyncStart = unsafe extern "C" fn(
     user_data: *mut c_void,
     env: *const HostVTable,

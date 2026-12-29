@@ -1055,10 +1055,10 @@ mod tests {
         assert_eq!(full.optional, ["cache"]);
         assert_eq!(full.provides, ["greeter", "greeter/extra"]);
 
-        doc["abi"] = serde_json::json!(9);
+        doc["abi"] = serde_json::json!(ABI_VERSION - 1);
         assert!(matches!(
             parse_manifest(&doc),
-            Err(LoadError::AbiMismatch { found: 9 })
+            Err(LoadError::AbiMismatch { found }) if found == ABI_VERSION - 1
         ));
         doc["abi"] = serde_json::json!(ABI_VERSION);
         doc["provides"] = serde_json::json!(["greeter", null]);

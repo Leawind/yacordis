@@ -2,6 +2,7 @@
 //! that forwards every operation through the host vtable.
 
 use std::future::Future;
+use std::num::NonZeroU64;
 
 use serde_json::{Value, json};
 
@@ -19,12 +20,36 @@ use crate::component::{Component, ComponentResult, Inject};
 pub struct Context {
     pub(crate) env: *const HostVTable,
     pub(crate) handle: u64,
+    caller: Option<NonZeroU64>,
 }
 
 // SAFETY: `HostVTable` is a static immutable function-pointer table and host
 // context handles are thread-safe.
 unsafe impl Send for Context {}
 unsafe impl Sync for Context {}
+
+/// A read-only view of the context that dispatched an event.
+///
+/// The host revokes it when the listener returns or its future completes
+/// or is cancelled. Retaining a copy cannot extend its lifetime.
+#[derive(Clone, Copy)]
+pub struct DispatchContext(Context);
+
+impl DispatchContext {
+    /// Read a JSON service in the dispatcher's isolation group. An expired
+    /// view returns `None`.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Value> {
+        self.0.get(name)
+    }
+
+    /// Check service availability from the dispatcher's context. An expired
+    /// view returns `false`.
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        self.0.has(name)
+    }
+}
 
 fn with_json_slice<R>(value: &Value, f: impl FnOnce(RawSlice) -> R) -> R {
     if value.is_null() {
@@ -37,7 +62,31 @@ fn with_json_slice<R>(value: &Value, f: impl FnOnce(RawSlice) -> R) -> R {
 
 impl Context {
     pub(crate) fn from_raw(env: *const HostVTable, handle: u64) -> Self {
-        Self { env, handle }
+        Self {
+            env,
+            handle,
+            caller: None,
+        }
+    }
+
+    // Capture only the registration handle. Nested listeners receive their
+    // own dispatch handle on every invocation, including after a restart.
+    fn for_listener(owner: u64, dispatch: &Context) -> Self {
+        Self {
+            env: dispatch.env,
+            handle: owner,
+            caller: NonZeroU64::new(dispatch.handle),
+        }
+    }
+
+    /// Inside [`Self::on`], [`Self::once`] and [`Self::on_async`], read the
+    /// event dispatcher's services through a temporary [`DispatchContext`].
+    /// The listener's own context still belongs to the registering component.
+    /// Other callbacks, including work completion, receive no caller.
+    #[must_use]
+    pub fn caller(&self) -> Option<DispatchContext> {
+        self.caller
+            .map(|id| DispatchContext(Self::from_raw(self.env, id.get())))
     }
 
     /// The raw host handle for this context (usable across the ABI).
@@ -64,7 +113,18 @@ impl Context {
         fallback.into()
     }
 
-    /// Register a listener. Returns a handle that removes it when
+    fn event_listener<F>(&self, listener: F) -> Callback
+    where
+        F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+    {
+        let owner = self.handle;
+        Callback::listener(move |dispatch, args| {
+            listener(&Self::for_listener(owner, dispatch), args)
+        })
+    }
+
+    /// Register a listener. Its context exposes the dispatcher via
+    /// [`Self::caller`]. Returns a handle that removes it when
     /// disposed; it is removed automatically when the fiber unloads.
     pub fn on<F>(&self, name: &str, listener: F) -> Result<ListenerHandle, String>
     where
@@ -74,13 +134,13 @@ impl Context {
             ((*self.env).on)(
                 self.handle,
                 RawSlice::from_bytes(name.as_bytes()),
-                Callback::listener(listener),
+                self.event_listener(listener),
             )
         };
         ListenerHandle::new(self.env, id).ok_or_else(|| self.last_error("yacordis: ctx.on failed"))
     }
 
-    /// Register a one-shot listener.
+    /// Register a one-shot listener with the same context as [`Self::on`].
     pub fn once<F>(&self, name: &str, listener: F) -> Result<ListenerHandle, String>
     where
         F: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
@@ -89,7 +149,7 @@ impl Context {
             ((*self.env).once)(
                 self.handle,
                 RawSlice::from_bytes(name.as_bytes()),
-                Callback::listener(listener),
+                self.event_listener(listener),
             )
         };
         ListenerHandle::new(self.env, id)
@@ -444,17 +504,21 @@ impl Context {
     }
 
     /// Register an asynchronous event listener participating in host `serial`
-    /// and `parallel` dispatches.
+    /// and `parallel` dispatches. [`Self::caller`] remains available across
+    /// await points until the listener finishes or is cancelled.
     pub fn on_async<F, Fut>(&self, name: &str, listener: F) -> Result<ListenerHandle, String>
     where
         F: Fn(Context, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<Value>> + Send + 'static,
     {
+        let owner = self.handle;
         let id = unsafe {
             ((*self.env).on_async)(
                 self.handle,
                 RawSlice::from_bytes(name.as_bytes()),
-                AsyncCallback::listener(listener),
+                AsyncCallback::listener(move |dispatch, args| {
+                    listener(Self::for_listener(owner, &dispatch), args)
+                }),
             )
         };
         ListenerHandle::new(self.env, id)

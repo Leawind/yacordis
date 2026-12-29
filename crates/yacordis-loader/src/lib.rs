@@ -37,6 +37,14 @@
 //! restarting — is [`Loader::build_and_load`], which shells out to
 //! `cargo` and loads the fresh cdylib.
 //!
+//! # Guest event listeners
+//!
+//! The guest SDK passes the registering component's context to listeners.
+//! [`yacordis_component_api::Context::caller`] exposes the dispatcher's
+//! services through a read-only handle for that invocation, including across
+//! async polls. New registrations stay on the listening component's fiber
+//! and use the library lease of the executing callback.
+//!
 //! # Blobs
 //!
 //! Bulk data crosses the boundary by reference rather than as JSON: a

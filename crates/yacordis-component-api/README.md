@@ -1,8 +1,8 @@
 # yacordis-component-api
 
-Stable C-ABI (v10) boundary for writing prebuilt `cdylib` components loaded by [`yacordis-loader`](https://crates.io/crates/yacordis-loader).
+Stable C-ABI (v11) boundary for writing prebuilt `cdylib` components loaded by [`yacordis-loader`](https://crates.io/crates/yacordis-loader).
 
-Rebuild older binaries for ABI v10. Declare every service name in `provides()` and publish its value with `ctx.set`. An undeclared write fails.
+Rebuild older binaries for ABI v11. Declare every service name in `provides()` and publish its value with `ctx.set`. An undeclared write fails.
 
 ## Setup
 
@@ -50,3 +50,16 @@ register_component!(Greeter);
 For a child provider, use `ctx.provide(&["name"], body)` or `ctx.inject_provide(inject, &["name"], body)` and call `set` on the child's context. The host reserves all names together before running the body.
 
 For asynchronous components, implement `AsyncComponent` and export via `register_async_component!`.
+
+## Event contexts
+
+In guest `on`, `once` and `on_async` listeners, `ctx` retains the registering component's services and effects. Use `ctx.caller()` to read services from the context that dispatched this particular event.
+
+```rust
+ctx.on("request", |ctx, _| {
+    let caller = ctx.caller()?;
+    Some(json!({ "local": ctx.get("config"), "remote": caller.get("config") }))
+}).map_err(ComponentError::new)?;
+```
+
+The caller view supports only `get` and `has`. It stays valid across awaits in the listener. After return or cancellation, saved copies read `None` or `false`. A nested listener gets a fresh caller on each dispatch. Work completion callbacks receive the registering context without a caller.

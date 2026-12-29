@@ -1,8 +1,10 @@
 # yacordis-loader
 
-Dynamic `cdylib` component loader for [`yacordis`](https://crates.io/crates/yacordis) with hot replacement and verified unloading (ABI v10).
+Dynamic `cdylib` component loader for [`yacordis`](https://crates.io/crates/yacordis) with hot replacement and verified unloading (ABI v11).
 
 Rebuild older binaries against the matching component API. The loader checks the exported ABI version before reading a manifest. Root and child manifests must include `inject.required`, `inject.optional` and `provides` arrays. The host accepts `set` only for names reserved by the calling fiber.
+
+Guest event listeners keep their registration context. During each `on`, `once` or `on_async` invocation, `ctx.caller()` exposes the dispatcher's service view through `get` and `has`. The host revokes that view on return or cancellation. Effects and callbacks registered inside the listener belong to the receiving component and are tracked by its library's unload gate.
 
 ## Install
 
