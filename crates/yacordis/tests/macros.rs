@@ -94,7 +94,7 @@ fn component_macro_schema_gates_install_and_update() {
 
     #[component(
         name = "validated",
-provides = ["db"],
+        provides = ["db"],
         schema = Schema::object()
             .req("uri", Schema::string())
             .opt_default("port", Schema::integer().at_least(1.0).at_most(65535.0), json!(5432))
@@ -141,4 +141,133 @@ provides = ["db"],
         ctx.get::<Value>("db").map(|v| v.as_ref().clone()),
         Some(json!({ "uri": "pg://z", "port": 5432 }))
     );
+}
+
+#[test]
+fn component_macro_sync_typed_shares_type_identity_with_component_typed() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Cfg {
+        label: String,
+    }
+
+    #[component(name = "typed_sync", provides = ["typed_out"])]
+    fn typed_sync(ctx: &Context, cfg: &Cfg) -> ComponentResult {
+        ctx.set("typed_out", Arc::new(cfg.label.clone()))?;
+        Ok(())
+    }
+
+    let ctx = Context::new();
+    let h1 = ctx
+        .component(TypedSync, json!({ "label": "one" }))
+        .expect("install via component");
+    let h2 = ctx
+        .isolate("typed_out")
+        .component_typed(TypedSync, json!({ "label": "two" }))
+        .expect("install via component_typed");
+    assert!(h1.is_active() && h2.is_active());
+
+    let summaries = ctx.installed_components();
+    let entry = summaries
+        .iter()
+        .find(|s| s.name.as_deref() == Some("typed_sync"))
+        .expect("summary");
+    assert_eq!(
+        entry.fibers.len(),
+        2,
+        "component and component_typed must share TypeId identity"
+    );
+    h1.dispose();
+    h2.dispose();
+}
+
+#[test]
+fn component_macro_async_owned_arc_and_json_branches() {
+    use std::future::Future;
+    use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+    struct ParkWaker(std::thread::Thread);
+    impl Wake for ParkWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = Waker::from(Arc::new(ParkWaker(std::thread::current())));
+        let mut cx = TaskContext::from_waker(&waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct OwnedCfg {
+        count: u32,
+    }
+
+    #[component(name = "async_owned", provides = ["ao"])]
+    async fn async_owned(ctx: Context, cfg: OwnedCfg) -> ComponentResult {
+        ctx.set("ao", Arc::new(cfg.count))?;
+        Ok(())
+    }
+
+    #[component(name = "async_arc", provides = ["aa"])]
+    async fn async_arc(ctx: Context, cfg: Arc<OwnedCfg>) -> ComponentResult {
+        ctx.set("aa", Arc::new(cfg.count * 2))?;
+        Ok(())
+    }
+
+    #[component(name = "async_json", required = ["ao"], provides = ["aj"])]
+    async fn async_json(ctx: Context, cfg: Value) -> ComponentResult {
+        let base = *ctx.get::<u32>("ao").unwrap();
+        let extra = cfg["extra"].as_u64().unwrap_or(0) as u32;
+        ctx.set("aj", Arc::new(base + extra))?;
+        Ok(())
+    }
+
+    let ctx = Context::new();
+    let h_json = block_on(ctx.component_async(AsyncJson, json!({ "extra": 5 }))).unwrap();
+    assert_eq!(h_json.state(), FiberState::Pending);
+    let h_owned = block_on(ctx.component_async(AsyncOwned, json!({ "count": 10 }))).unwrap();
+    let h_arc = block_on(ctx.component_async(AsyncArc, json!({ "count": 7 }))).unwrap();
+    assert_eq!(h_owned.state(), FiberState::Active);
+    assert_eq!(h_arc.state(), FiberState::Active);
+    assert_eq!(h_json.state(), FiberState::Active);
+    assert_eq!(*ctx.get::<u32>("ao").unwrap(), 10);
+    assert_eq!(*ctx.get::<u32>("aa").unwrap(), 14);
+    assert_eq!(*ctx.get::<u32>("aj").unwrap(), 15);
+    h_json.dispose();
+    h_owned.dispose();
+    h_arc.dispose();
+}
+
+#[test]
+fn component_macro_raw_ident_top_level_keys_and_generic_service() {
+    #[component(required = [], optional = [], provides = ["kw"])]
+    fn r#type(ctx: &Context, _config: &Value) -> ComponentResult {
+        ctx.set("kw", Arc::new(true))?;
+        Ok(())
+    }
+
+    #[service(name = "generic_box")]
+    struct GenericBox<T>(T);
+
+    let ctx = Context::new();
+    let h = ctx.component(Type, json!(null)).expect("install r#type");
+    assert!(h.is_active());
+    assert_eq!(ctx.get::<bool>("kw").as_deref(), Some(&true));
+
+    ctx.provide(&["generic_box"], |c| {
+        c.set_service::<GenericBox<u32>>(Arc::new(GenericBox(99)))?;
+        Ok(())
+    })
+    .expect("provide generic service");
+    assert_eq!(ctx.service::<GenericBox<u32>>().unwrap().0, 99);
+    h.dispose();
 }

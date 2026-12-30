@@ -6,6 +6,9 @@
 //! to every record. The service also logs component errors reported by
 //! the core registry.
 //!
+//! Spatial overrides can be layered per fiber subtree using
+//! `ctx.intercept_service::<LoggerService>(LoggerIntercept::new().with_level(...))`.
+//!
 //! ```no_run
 //! use yacordis::prelude::*;
 //! use yacordis_logger::{LoggerComponent, LoggerContextExt};
@@ -27,13 +30,43 @@
 
 #![deny(missing_docs)]
 
+use std::any::TypeId;
+use std::cell::Cell;
 use std::fmt;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::SystemTime;
 
 use serde_json::Value;
-use yacordis::{Component, ComponentError, ComponentResult, Context, Disposer, FiberHandle};
+use yacordis::{
+    Component, ComponentError, ComponentIdentity, ComponentResult, Context, Disposer, EffectHandle,
+    FiberHandle, InterceptableService,
+};
+
+thread_local! {
+    /// Prevents unbounded recursion if a sink calls `LoggerService::log`
+    /// while handling a record on the same thread.
+    static IN_SINK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct InSinkGuard(bool);
+
+impl InSinkGuard {
+    fn enter() -> Option<Self> {
+        if IN_SINK.get() {
+            return None;
+        }
+        Some(Self(IN_SINK.replace(true)))
+    }
+}
+
+impl Drop for InSinkGuard {
+    fn drop(&mut self) {
+        IN_SINK.set(self.0);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 /// Severity of a log record.
@@ -63,9 +96,60 @@ impl fmt::Display for LogLevel {
 /// The name under which [`LoggerComponent`] provides [`LoggerService`].
 pub const LOGGER_SERVICE: &str = "logger";
 
+/// Per-fiber intercept override for [`LoggerService`].
+///
+/// Register with `ctx.intercept_service::<LoggerService>(...)` to override
+/// the threshold level or scope name strictly within the calling fiber subtree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoggerIntercept {
+    /// Minimum severity threshold for logs emitted in this subtree.
+    pub level: Option<LogLevel>,
+    /// Override scope label attached to logs emitted in this subtree.
+    pub scope: Option<String>,
+}
+
+impl LoggerIntercept {
+    /// Create an empty intercept layer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the minimum severity threshold for this subtree.
+    #[must_use]
+    pub fn with_level(mut self, level: LogLevel) -> Self {
+        self.level = Some(level);
+        self
+    }
+
+    /// Override the emitting scope label for this subtree.
+    #[must_use]
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+}
+
 impl yacordis::ServiceSpec for LoggerService {
     const NAME: &'static str = LOGGER_SERVICE;
     type Value = LoggerService;
+}
+
+impl InterceptableService for LoggerService {
+    type Intercept = LoggerIntercept;
+
+    fn merge_intercept(layers: &[&Self::Intercept]) -> Self::Intercept {
+        let mut merged = LoggerIntercept::default();
+        for layer in layers {
+            if let Some(level) = layer.level {
+                merged.level = Some(level);
+            }
+            if let Some(scope) = &layer.scope {
+                merged.scope = Some(scope.clone());
+            }
+        }
+        merged
+    }
 }
 
 /// One log record handed to every sink.
@@ -79,6 +163,12 @@ pub struct LogRecord {
     pub message: String,
     /// When the record was created.
     pub timestamp: SystemTime,
+}
+
+impl fmt::Display for LogRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] [{}] {}", self.level, self.scope, self.message)
+    }
 }
 
 /// Where log records go. Sinks receive every record the service accepts
@@ -95,7 +185,7 @@ pub struct StderrSink;
 
 impl LogSink for StderrSink {
     fn write(&self, record: &LogRecord) {
-        eprintln!("[{}] [{}] {}", record.level, record.scope, record.message);
+        let _ = writeln!(std::io::stderr().lock(), "{record}");
     }
 }
 
@@ -123,6 +213,23 @@ impl MemorySink {
     #[must_use]
     pub fn records(&self) -> Vec<LogRecord> {
         self.records.read().unwrap().clone()
+    }
+
+    /// Number of records currently stored.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.read().unwrap().len()
+    }
+
+    /// Whether no records are currently stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.read().unwrap().is_empty()
+    }
+
+    /// Remove all stored records.
+    pub fn clear(&self) {
+        self.records.write().unwrap().clear();
     }
 }
 
@@ -185,6 +292,10 @@ impl LoggerService {
             .retain(|(entry_id, _)| *entry_id != id);
     }
 
+    fn has_sinks(&self) -> bool {
+        !self.sinks.read().unwrap().is_empty()
+    }
+
     /// Register a sink (on an `Arc`'d service); returns a handle that
     /// removes it when disposed.
     ///
@@ -203,6 +314,7 @@ impl LoggerService {
         SinkHandle {
             service: Arc::downgrade(self),
             id,
+            effect: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -216,11 +328,12 @@ impl LoggerService {
         if level < min {
             return;
         }
-        let record = LogRecord {
-            level,
-            scope: scope.to_owned(),
-            message: message.to_owned(),
-            timestamp: SystemTime::now(),
+        self.emit_unchecked(level, scope, message);
+    }
+
+    fn emit_unchecked(&self, level: LogLevel, scope: &str, message: &str) {
+        let Some(_reentry) = InSinkGuard::enter() else {
+            return;
         };
         let sinks: Vec<Arc<dyn LogSink>> = self
             .sinks
@@ -229,11 +342,23 @@ impl LoggerService {
             .iter()
             .map(|entry| entry.sink.clone())
             .collect();
+        if sinks.is_empty() {
+            return;
+        }
+        let record = LogRecord {
+            level,
+            scope: scope.to_owned(),
+            message: message.to_owned(),
+            timestamp: SystemTime::now(),
+        };
         for sink in sinks {
-            // A broken sink must not block the remaining sinks or unwind
-            // into framework code that was only emitting a log.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sink.write(&record);
+            // Move `sink` into `catch_unwind` so a panicking `Drop` on a
+            // concurrently removed sink cannot skip the remaining sinks or
+            // unwind into callers.
+            let record_ref = &record;
+            let _ = catch_unwind(AssertUnwindSafe(move || {
+                sink.write(record_ref);
+                drop(sink);
             }));
         }
     }
@@ -244,11 +369,11 @@ impl LoggerService {
 pub struct SinkHandle {
     service: Weak<LoggerService>,
     id: u64,
+    effect: Arc<Mutex<Option<EffectHandle>>>,
 }
 
 impl SinkHandle {
-    /// Remove the sink. No-op when the service is already gone.
-    pub fn remove(&self) {
+    fn remove_entry(&self) {
         if let Some(service) = self.service.upgrade() {
             let removed = {
                 let mut sinks = service.sinks.write().unwrap();
@@ -260,6 +385,16 @@ impl SinkHandle {
             // Drop the sink outside the lock so its destructor may
             // re-enter the service without deadlocking.
             drop(removed);
+        }
+    }
+
+    /// Remove the sink and retire any scoped fiber effect. No-op when the
+    /// service is already gone.
+    pub fn remove(&self) {
+        self.remove_entry();
+        let effect = self.effect.lock().unwrap().take();
+        if let Some(effect) = effect {
+            effect.dispose();
         }
     }
 }
@@ -295,6 +430,9 @@ pub trait LoggerContextExt {
     /// Set the level threshold scoped to the current fiber: the previous
     /// threshold is restored when the fiber unloads (an effect, so the
     /// change composes with nesting and reverts in reverse order).
+    ///
+    /// For strict spatial subtree isolation, use
+    /// `ctx.intercept_service::<LoggerService>(LoggerIntercept::new().with_level(...))`.
     fn set_scoped_level(&self, level: Option<LogLevel>) -> Result<(), String>;
 
     /// Register a sink scoped to the current fiber: removed automatically
@@ -315,24 +453,34 @@ impl LoggerContextExt for Context {
         let Some(service) = self.logger() else {
             return;
         };
-        let scope = self.fiber().name().unwrap_or_else(|| "root".to_owned());
-        service.log(level, &scope, message);
+        let intercept = self.resolve_intercept::<LoggerService>();
+        let min = intercept
+            .as_ref()
+            .and_then(|layer| layer.level)
+            .or_else(|| service.level())
+            .unwrap_or(LogLevel::Info);
+        if level < min || !service.has_sinks() {
+            return;
+        }
+        let scope = intercept
+            .and_then(|layer| layer.scope)
+            .or_else(|| self.fiber().name())
+            .unwrap_or_else(|| "root".to_owned());
+        service.emit_unchecked(level, &scope, message);
     }
 
     fn set_scoped_level(&self, level: Option<LogLevel>) -> Result<(), String> {
         let service = self
             .logger()
             .ok_or_else(|| "logger service not available".to_owned())?;
-        let id = service.sn.fetch_add(1, Ordering::Relaxed);
-        service.push_scoped_level(id, level);
-        let restore = service.clone();
-        if let Err(error) = self.effect("logger/level", move |_| {
+        self.effect("logger/level", move |_| {
+            let id = service.sn.fetch_add(1, Ordering::Relaxed);
+            service.push_scoped_level(id, level);
+            let restore = service.clone();
             let disposer: Disposer = Box::new(move || restore.remove_scoped_level(id));
             Ok(Some(disposer))
-        }) {
-            service.remove_scoped_level(id);
-            return Err(error.to_string());
-        }
+        })
+        .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -344,18 +492,28 @@ impl LoggerContextExt for Context {
         let service = self
             .logger()
             .ok_or_else(|| "logger service not available".to_owned())?;
-        let handle = service.add_arc_sink(sink);
-        // The removal is an effect of the calling fiber: unload reverts
-        // the registration even when the handle itself was dropped.
-        let remove = handle.clone();
-        if let Err(error) = self.effect("logger/sink", move |_| {
-            let remove = remove.clone();
-            let disposer: Disposer = Box::new(move || remove.remove());
-            Ok(Some(disposer))
-        }) {
-            handle.remove();
-            return Err(error.to_string());
-        }
+        let slot: Arc<Mutex<Option<SinkHandle>>> = Arc::new(Mutex::new(None));
+        let slot_for_setup = slot.clone();
+        // Register the sink inside the effect setup so an inactive or
+        // unloading fiber fails before mutating the sink list.
+        let effect = self
+            .effect("logger/sink", move |_| {
+                let handle = service.add_arc_sink(sink);
+                *slot_for_setup.lock().unwrap() = Some(handle.clone());
+                let remove = handle.clone();
+                let disposer: Disposer = Box::new(move || {
+                    let _ = remove.effect.lock().unwrap().take();
+                    remove.remove_entry();
+                });
+                Ok(Some(disposer))
+            })
+            .map_err(|error| error.to_string())?;
+        let handle = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("logger/sink setup ran before effect returned");
+        *handle.effect.lock().unwrap() = Some(effect);
         Ok(handle)
     }
 }
@@ -366,6 +524,10 @@ pub struct LoggerComponent;
 impl Component for LoggerComponent {
     fn name(&self) -> Option<&str> {
         Some("logger")
+    }
+
+    fn identity(&self) -> ComponentIdentity {
+        ComponentIdentity::Type(TypeId::of::<Self>())
     }
 
     fn provides(&self) -> Vec<String> {

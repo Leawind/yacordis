@@ -150,8 +150,10 @@ fn parse_string_list(input: syn::parse::ParseStream) -> syn::Result<Vec<LitStr>>
     Ok(list.into_iter().collect())
 }
 
-fn pascal_case(snake: &str) -> String {
-    snake
+fn pascal_case_name(fn_name: &syn::Ident) -> syn::Result<String> {
+    let raw = fn_name.to_string();
+    let stripped = raw.strip_prefix("r#").unwrap_or(&raw);
+    let pascal: String = stripped
         .split('_')
         .filter(|part| !part.is_empty())
         .map(|part| {
@@ -161,15 +163,52 @@ fn pascal_case(snake: &str) -> String {
                 None => String::new(),
             }
         })
-        .collect()
+        .collect();
+    if pascal.is_empty() {
+        return Err(syn::Error::new(
+            fn_name.span(),
+            "#[component] function name must contain at least one non-underscore character",
+        ));
+    }
+    let first = pascal.chars().next().expect("checked non-empty");
+    if !(first.is_alphabetic() || first == '_') {
+        return Err(syn::Error::new(
+            fn_name.span(),
+            format!("#[component] cannot derive a valid struct name `{pascal}` from `{raw}`"),
+        ));
+    }
+    if pascal == stripped {
+        return Err(syn::Error::new(
+            fn_name.span(),
+            format!(
+                "#[component] derived struct name `{pascal}` collides with function `{raw}`; use snake_case"
+            ),
+        ));
+    }
+    Ok(pascal)
+}
+
+fn strip_type_wrappers(mut ty: &syn::Type) -> &syn::Type {
+    loop {
+        match ty {
+            syn::Type::Group(group) => ty = &group.elem,
+            syn::Type::Paren(paren) => ty = &paren.elem,
+            _ => return ty,
+        }
+    }
 }
 
 fn is_json_value_path(ty: &syn::Type) -> bool {
-    let syn::Type::Path(type_path) = ty else {
+    let syn::Type::Path(type_path) = strip_type_wrappers(ty) else {
         return false;
     };
     if type_path.qself.is_some() {
         return false;
+    }
+    if let Some(last) = type_path.path.segments.last() {
+        if !matches!(last.arguments, syn::PathArguments::None) {
+            return false;
+        }
     }
     let segments: Vec<String> = type_path
         .path
@@ -183,44 +222,110 @@ fn is_json_value_path(ty: &syn::Type) -> bool {
             .map(String::as_str)
             .collect::<Vec<_>>()
             .as_slice(),
-        ["Value"] | ["serde_json", "Value"] | ["yacordis", "serde_json", "Value"]
+        ["Value"]
+            | ["serde_json", "Value"]
+            | ["yacordis", "serde_json", "Value"]
+            | ["yacordis", "prelude", "serde_json", "Value"]
     )
 }
 
-fn typed_config_type(func: &ItemFn) -> Option<syn::Type> {
-    let syn::FnArg::Typed(pat_type) = func.sig.inputs.iter().nth(1)? else {
-        return None;
-    };
-    match pat_type.ty.as_ref() {
-        syn::Type::Reference(reference) => {
-            if reference.mutability.is_some() || is_json_value_path(&reference.elem) {
-                return None;
-            }
-            Some((*reference.elem).clone())
-        }
-        other => {
-            if is_json_value_path(other) {
-                return None;
-            }
-            Some(other.clone())
-        }
-    }
-}
-
 fn unwrap_arc_inner(ty: &syn::Type) -> Option<syn::Type> {
-    let syn::Type::Path(type_path) = ty else {
+    let syn::Type::Path(type_path) = strip_type_wrappers(ty) else {
         return None;
     };
-    let last = type_path.path.segments.last()?;
-    if last.ident != "Arc" {
+    if type_path.qself.is_some() {
         return None;
     }
+    let segments: Vec<String> = type_path
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    let is_arc_path = matches!(
+        segments
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["Arc"] | ["sync", "Arc"] | ["std", "sync", "Arc"] | ["alloc", "sync", "Arc"]
+    );
+    if !is_arc_path {
+        return None;
+    }
+    let last = type_path.path.segments.last()?;
     let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
         return None;
     };
+    if args.args.len() != 1 {
+        return None;
+    }
     match args.args.first()? {
-        syn::GenericArgument::Type(inner) => Some(inner.clone()),
+        syn::GenericArgument::Type(inner) => Some(strip_type_wrappers(inner).clone()),
         _ => None,
+    }
+}
+
+enum ConfigKind {
+    SyncJsonValue,
+    SyncTypedRef(syn::Type),
+    AsyncJsonValue,
+    AsyncTypedOwned(syn::Type),
+    AsyncTypedArc(syn::Type),
+}
+
+fn classify_config_param(func: &ItemFn, is_async: bool) -> syn::Result<ConfigKind> {
+    let pat_type = match func.sig.inputs.iter().nth(1) {
+        Some(syn::FnArg::Typed(pt)) => pt,
+        Some(other) => {
+            return Err(syn::Error::new(
+                other.span(),
+                "#[component] config parameter must be a typed argument",
+            ));
+        }
+        None => {
+            return Err(syn::Error::new(
+                func.sig.inputs.span(),
+                "#[component] functions take exactly (ctx, config)",
+            ));
+        }
+    };
+    let ty = strip_type_wrappers(&pat_type.ty);
+    if is_async {
+        if let syn::Type::Reference(reference) = ty {
+            return Err(syn::Error::new(
+                reference.span(),
+                "async #[component] config parameter must be owned (`Value`, `T`, or `Arc<T>`), not a reference",
+            ));
+        }
+        if is_json_value_path(ty) {
+            return Ok(ConfigKind::AsyncJsonValue);
+        }
+        if let Some(inner) = unwrap_arc_inner(ty) {
+            return Ok(ConfigKind::AsyncTypedArc(inner));
+        }
+        Ok(ConfigKind::AsyncTypedOwned(ty.clone()))
+    } else {
+        match ty {
+            syn::Type::Reference(reference) => {
+                if reference.mutability.is_some() {
+                    return Err(syn::Error::new(
+                        reference.span(),
+                        "#[component] config parameter must be immutable (`&Value` or `&T`)",
+                    ));
+                }
+                let inner = strip_type_wrappers(&reference.elem);
+                if is_json_value_path(inner) {
+                    Ok(ConfigKind::SyncJsonValue)
+                } else {
+                    Ok(ConfigKind::SyncTypedRef(inner.clone()))
+                }
+            }
+            other => Err(syn::Error::new(
+                other.span(),
+                "sync #[component] config parameter must be a reference (`&Value` or `&T`)",
+            )),
+        }
     }
 }
 
@@ -230,19 +335,23 @@ pub fn component(args: TokenStream, item: TokenStream) -> TokenStream {
     let attr_args = parse_macro_input!(args as ComponentArgs);
     let func = parse_macro_input!(item as ItemFn);
 
-    if func.sig.inputs.len() != 2 {
-        return syn::Error::new(
-            func.sig.inputs.span(),
-            "#[component] functions take exactly (ctx, config)",
-        )
-        .to_compile_error()
-        .into();
+    if let Err(err) = validate_component_sig(&func) {
+        return err.to_compile_error().into();
     }
 
     let is_async = func.sig.asyncness.is_some();
-    let vis = &func.vis;
+    let config_kind = match classify_config_param(&func, is_async) {
+        Ok(kind) => kind,
+        Err(err) => return err.to_compile_error().into(),
+    };
     let fn_name = &func.sig.ident;
-    let struct_name = format_ident!("{}", pascal_case(&fn_name.to_string()));
+    let pascal = match pascal_case_name(fn_name) {
+        Ok(name) => name,
+        Err(err) => return err.to_compile_error().into(),
+    };
+
+    let vis = &func.vis;
+    let struct_name = format_ident!("{}", pascal, span = fn_name.span());
     let component_name = attr_args
         .name
         .clone()
@@ -268,180 +377,27 @@ pub fn component(args: TokenStream, item: TokenStream) -> TokenStream {
 
     let schema_impl = attr_args.schema.as_ref().map(|expr| {
         quote! {
-            fn schema(&self) -> Option<::yacordis::Schema> {
-                Some(#expr)
+            fn schema(&self) -> ::std::option::Option<::yacordis::Schema> {
+                ::std::option::Option::Some(#expr)
             }
         }
     });
 
-    let expanded = if is_async {
-        if let Some(raw_config_ty) = typed_config_type(&func) {
-            if let Some(inner_ty) = unwrap_arc_inner(&raw_config_ty) {
-                quote! {
-                    #func
+    let doc = format!("Component adapter generated by `#[component]` for `{fn_name}`.");
 
-                    #[doc = concat!("Async component adapter generated by `#[component]` for `", stringify!(#fn_name), "`.")]
-                    #vis struct #struct_name;
-
-                    impl ::yacordis::TypedAsyncComponent for #struct_name {
-                        type Config = #inner_ty;
-
-                        fn name(&self) -> Option<&str> {
-                            Some(#component_name)
-                        }
-
-                        fn identity(&self) -> ::yacordis::ComponentIdentity {
-                            ::yacordis::ComponentIdentity::Type(::std::any::TypeId::of::<Self>())
-                        }
-
-                        fn inject(&self) -> ::yacordis::Inject {
-                            let inject = ::yacordis::Inject::none();
-                            #( let inject = inject.req(#required); )*
-                            #( let inject = inject.opt(#optional); )*
-                            inject
-                        }
-
-                        fn provides(&self) -> Vec<String> {
-                            vec![ #( #provides.to_string() ),* ]
-                        }
-
-                        #schema_impl
-
-                        fn apply(
-                            &self,
-                            ctx: ::yacordis::Context,
-                            config: ::std::sync::Arc<Self::Config>,
-                        ) -> ::yacordis::BoxFuture<'static, ::yacordis::ComponentResult> {
-                            ::std::boxed::Box::pin(#fn_name(ctx, config))
-                        }
-                    }
-
-                    impl ::yacordis::Component for #struct_name {
-                        fn name(&self) -> Option<&str> {
-                            <Self as ::yacordis::TypedAsyncComponent>::name(self)
-                        }
-
-                        fn identity(&self) -> ::yacordis::ComponentIdentity {
-                            <Self as ::yacordis::TypedAsyncComponent>::identity(self)
-                        }
-
-                        fn inject(&self) -> ::yacordis::Inject {
-                            <Self as ::yacordis::TypedAsyncComponent>::inject(self)
-                        }
-
-                        fn provides(&self) -> Vec<String> {
-                            <Self as ::yacordis::TypedAsyncComponent>::provides(self)
-                        }
-
-                        fn schema(&self) -> Option<::yacordis::Schema> {
-                            <Self as ::yacordis::TypedAsyncComponent>::schema(self)
-                        }
-
-                        fn resolve_config(
-                            &self,
-                            raw: &::yacordis::serde_json::Value,
-                        ) -> ::std::result::Result<(
-                            ::yacordis::serde_json::Value,
-                            ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
-                        ), ::std::string::String> {
-                            ::yacordis::Component::resolve_config(
-                                &::yacordis::TypedAsyncAdapter::new(#struct_name),
-                                raw,
-                            )
-                        }
-
-                        fn apply_async(
-                            &self,
-                            ctx: ::yacordis::Context,
-                            config: ::yacordis::serde_json::Value,
-                            parsed: ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
-                        ) -> ::yacordis::MaybeAsync<'static, ::yacordis::ComponentResult> {
-                            ::yacordis::Component::apply_async(
-                                &::yacordis::TypedAsyncAdapter::new(#struct_name),
-                                ctx,
-                                config,
-                                parsed,
-                            )
-                        }
-                    }
-                }
-            } else {
-                quote! {
-                    #func
-
-                    #[doc = concat!("Async component adapter generated by `#[component]` for `", stringify!(#fn_name), "`.")]
-                    #vis struct #struct_name;
-
-                    impl ::yacordis::Component for #struct_name {
-                        fn name(&self) -> Option<&str> {
-                            Some(#component_name)
-                        }
-
-                        fn identity(&self) -> ::yacordis::ComponentIdentity {
-                            ::yacordis::ComponentIdentity::Type(::std::any::TypeId::of::<Self>())
-                        }
-
-                        fn inject(&self) -> ::yacordis::Inject {
-                            let inject = ::yacordis::Inject::none();
-                            #( let inject = inject.req(#required); )*
-                            #( let inject = inject.opt(#optional); )*
-                            inject
-                        }
-
-                        fn provides(&self) -> Vec<String> {
-                            vec![ #( #provides.to_string() ),* ]
-                        }
-
-                        #schema_impl
-
-                        fn resolve_config(
-                            &self,
-                            raw: &::yacordis::serde_json::Value,
-                        ) -> ::std::result::Result<(
-                            ::yacordis::serde_json::Value,
-                            ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
-                        ), ::std::string::String> {
-                            let resolved = match self.schema() {
-                                Some(schema) => schema.resolve(raw).map_err(|diagnostics| {
-                                    diagnostics
-                                        .iter()
-                                        .map(|d| d.to_string())
-                                        .collect::<Vec<_>>()
-                                        .join("; ")
-                                })?,
-                                None => raw.clone(),
-                            };
-                            let _parsed: #raw_config_ty = ::yacordis::serde_json::from_value(resolved.clone())
-                                .map_err(|err| format!("failed to parse config: {err}"))?;
-                            Ok((resolved, None))
-                        }
-
-                        fn apply_async(
-                            &self,
-                            ctx: ::yacordis::Context,
-                            config: ::yacordis::serde_json::Value,
-                            _parsed: ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
-                        ) -> ::yacordis::MaybeAsync<'static, ::yacordis::ComponentResult> {
-                            match ::yacordis::serde_json::from_value::<#raw_config_ty>(config) {
-                                Ok(typed) => ::yacordis::MaybeAsync::Pending(::std::boxed::Box::pin(#fn_name(ctx, typed))),
-                                Err(err) => ::yacordis::MaybeAsync::Ready(Err(
-                                    ::yacordis::ComponentError::new(format!("invalid config: {err}")),
-                                )),
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
+    let expanded = match config_kind {
+        ConfigKind::AsyncTypedArc(inner_ty) => {
             quote! {
                 #func
 
-                #[doc = concat!("Async component adapter generated by `#[component]` for `", stringify!(#fn_name), "`.")]
+                #[doc = #doc]
                 #vis struct #struct_name;
 
-                impl ::yacordis::Component for #struct_name {
-                    fn name(&self) -> Option<&str> {
-                        Some(#component_name)
+                impl ::yacordis::TypedAsyncComponent for #struct_name {
+                    type Config = #inner_ty;
+
+                    fn name(&self) -> ::std::option::Option<&str> {
+                        ::std::option::Option::Some(#component_name)
                     }
 
                     fn identity(&self) -> ::yacordis::ComponentIdentity {
@@ -455,8 +411,163 @@ pub fn component(args: TokenStream, item: TokenStream) -> TokenStream {
                         inject
                     }
 
-                    fn provides(&self) -> Vec<String> {
-                        vec![ #( #provides.to_string() ),* ]
+                    fn provides(&self) -> ::std::vec::Vec<::std::string::String> {
+                        ::std::vec![ #( ::std::string::ToString::to_string(#provides) ),* ]
+                    }
+
+                    #schema_impl
+
+                    fn apply(
+                        &self,
+                        ctx: ::yacordis::Context,
+                        config: ::std::sync::Arc<Self::Config>,
+                    ) -> ::yacordis::BoxFuture<'static, ::yacordis::ComponentResult> {
+                        ::std::boxed::Box::pin(#fn_name(ctx, config))
+                    }
+                }
+
+                impl ::yacordis::Component for #struct_name {
+                    fn name(&self) -> ::std::option::Option<&str> {
+                        <Self as ::yacordis::TypedAsyncComponent>::name(self)
+                    }
+
+                    fn identity(&self) -> ::yacordis::ComponentIdentity {
+                        <Self as ::yacordis::TypedAsyncComponent>::identity(self)
+                    }
+
+                    fn inject(&self) -> ::yacordis::Inject {
+                        <Self as ::yacordis::TypedAsyncComponent>::inject(self)
+                    }
+
+                    fn provides(&self) -> ::std::vec::Vec<::std::string::String> {
+                        <Self as ::yacordis::TypedAsyncComponent>::provides(self)
+                    }
+
+                    fn schema(&self) -> ::std::option::Option<::yacordis::Schema> {
+                        <Self as ::yacordis::TypedAsyncComponent>::schema(self)
+                    }
+
+                    fn resolve_config(
+                        &self,
+                        raw: &::yacordis::serde_json::Value,
+                    ) -> ::std::result::Result<(
+                        ::yacordis::serde_json::Value,
+                        ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+                    ), ::std::string::String> {
+                        ::yacordis::Component::resolve_config(
+                            &::yacordis::TypedAsyncAdapter::new(#struct_name),
+                            raw,
+                        )
+                    }
+
+                    fn apply_async(
+                        &self,
+                        ctx: ::yacordis::Context,
+                        config: ::yacordis::serde_json::Value,
+                        parsed: ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+                    ) -> ::yacordis::MaybeAsync<'static, ::yacordis::ComponentResult> {
+                        ::yacordis::Component::apply_async(
+                            &::yacordis::TypedAsyncAdapter::new(#struct_name),
+                            ctx,
+                            config,
+                            parsed,
+                        )
+                    }
+                }
+            }
+        }
+        ConfigKind::AsyncTypedOwned(raw_config_ty) => {
+            quote! {
+                #func
+
+                #[doc = #doc]
+                #vis struct #struct_name;
+
+                impl ::yacordis::Component for #struct_name {
+                    fn name(&self) -> ::std::option::Option<&str> {
+                        ::std::option::Option::Some(#component_name)
+                    }
+
+                    fn identity(&self) -> ::yacordis::ComponentIdentity {
+                        ::yacordis::ComponentIdentity::Type(::std::any::TypeId::of::<Self>())
+                    }
+
+                    fn inject(&self) -> ::yacordis::Inject {
+                        let inject = ::yacordis::Inject::none();
+                        #( let inject = inject.req(#required); )*
+                        #( let inject = inject.opt(#optional); )*
+                        inject
+                    }
+
+                    fn provides(&self) -> ::std::vec::Vec<::std::string::String> {
+                        ::std::vec![ #( ::std::string::ToString::to_string(#provides) ),* ]
+                    }
+
+                    #schema_impl
+
+                    fn resolve_config(
+                        &self,
+                        raw: &::yacordis::serde_json::Value,
+                    ) -> ::std::result::Result<(
+                        ::yacordis::serde_json::Value,
+                        ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+                    ), ::std::string::String> {
+                        let resolved = match self.schema() {
+                            ::std::option::Option::Some(schema) => schema.resolve(raw).map_err(|diagnostics| {
+                                diagnostics
+                                    .iter()
+                                    .map(|d| ::std::string::ToString::to_string(d))
+                                    .collect::<::std::vec::Vec<_>>()
+                                    .join("; ")
+                            })?,
+                            ::std::option::Option::None => raw.clone(),
+                        };
+                        let _parsed: #raw_config_ty = ::yacordis::serde_json::from_value(resolved.clone())
+                            .map_err(|err| ::std::format!("failed to parse config: {err}"))?;
+                        ::std::result::Result::Ok((resolved, ::std::option::Option::None))
+                    }
+
+                    fn apply_async(
+                        &self,
+                        ctx: ::yacordis::Context,
+                        config: ::yacordis::serde_json::Value,
+                        _parsed: ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+                    ) -> ::yacordis::MaybeAsync<'static, ::yacordis::ComponentResult> {
+                        match ::yacordis::serde_json::from_value::<#raw_config_ty>(config) {
+                            ::std::result::Result::Ok(typed) => ::yacordis::MaybeAsync::Pending(::std::boxed::Box::pin(#fn_name(ctx, typed))),
+                            ::std::result::Result::Err(err) => ::yacordis::MaybeAsync::Ready(::std::result::Result::Err(
+                                ::yacordis::ComponentError::new(::std::format!("invalid config: {err}")),
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+        ConfigKind::AsyncJsonValue => {
+            quote! {
+                #func
+
+                #[doc = #doc]
+                #vis struct #struct_name;
+
+                impl ::yacordis::Component for #struct_name {
+                    fn name(&self) -> ::std::option::Option<&str> {
+                        ::std::option::Option::Some(#component_name)
+                    }
+
+                    fn identity(&self) -> ::yacordis::ComponentIdentity {
+                        ::yacordis::ComponentIdentity::Type(::std::any::TypeId::of::<Self>())
+                    }
+
+                    fn inject(&self) -> ::yacordis::Inject {
+                        let inject = ::yacordis::Inject::none();
+                        #( let inject = inject.req(#required); )*
+                        #( let inject = inject.opt(#optional); )*
+                        inject
+                    }
+
+                    fn provides(&self) -> ::std::vec::Vec<::std::string::String> {
+                        ::std::vec![ #( ::std::string::ToString::to_string(#provides) ),* ]
                     }
 
                     #schema_impl
@@ -472,128 +583,168 @@ pub fn component(args: TokenStream, item: TokenStream) -> TokenStream {
                 }
             }
         }
-    } else if let Some(config_ty) = typed_config_type(&func) {
-        quote! {
-            #func
+        ConfigKind::SyncTypedRef(config_ty) => {
+            quote! {
+                #func
 
-            #[doc = concat!("Component adapter generated by `#[component]` for `", stringify!(#fn_name), "`.")]
-            #vis struct #struct_name;
+                #[doc = #doc]
+                #vis struct #struct_name;
 
-            impl ::yacordis::TypedComponent for #struct_name {
-                type Config = #config_ty;
+                impl ::yacordis::TypedComponent for #struct_name {
+                    type Config = #config_ty;
 
-                fn name(&self) -> Option<&str> {
-                    Some(#component_name)
+                    fn name(&self) -> ::std::option::Option<&str> {
+                        ::std::option::Option::Some(#component_name)
+                    }
+
+                    fn identity(&self) -> ::yacordis::ComponentIdentity {
+                        ::yacordis::ComponentIdentity::Type(::std::any::TypeId::of::<Self>())
+                    }
+
+                    fn inject(&self) -> ::yacordis::Inject {
+                        let inject = ::yacordis::Inject::none();
+                        #( let inject = inject.req(#required); )*
+                        #( let inject = inject.opt(#optional); )*
+                        inject
+                    }
+
+                    fn provides(&self) -> ::std::vec::Vec<::std::string::String> {
+                        ::std::vec![ #( ::std::string::ToString::to_string(#provides) ),* ]
+                    }
+
+                    #schema_impl
+
+                    fn apply(&self, ctx: &::yacordis::Context, config: &Self::Config) -> ::yacordis::ComponentResult {
+                        #fn_name(ctx, config)
+                    }
                 }
 
-                fn inject(&self) -> ::yacordis::Inject {
-                    let inject = ::yacordis::Inject::none();
-                    #( let inject = inject.req(#required); )*
-                    #( let inject = inject.opt(#optional); )*
-                    inject
-                }
+                impl ::yacordis::Component for #struct_name {
+                    fn name(&self) -> ::std::option::Option<&str> {
+                        <Self as ::yacordis::TypedComponent>::name(self)
+                    }
 
-                fn provides(&self) -> Vec<String> {
-                    vec![ #( #provides.to_string() ),* ]
-                }
+                    fn identity(&self) -> ::yacordis::ComponentIdentity {
+                        <Self as ::yacordis::TypedComponent>::identity(self)
+                    }
 
-                #schema_impl
+                    fn inject(&self) -> ::yacordis::Inject {
+                        <Self as ::yacordis::TypedComponent>::inject(self)
+                    }
 
-                fn apply(&self, ctx: &::yacordis::Context, config: &Self::Config) -> ::yacordis::ComponentResult {
-                    #fn_name(ctx, config)
-                }
-            }
+                    fn provides(&self) -> ::std::vec::Vec<::std::string::String> {
+                        <Self as ::yacordis::TypedComponent>::provides(self)
+                    }
 
-            impl ::yacordis::Component for #struct_name {
-                fn name(&self) -> Option<&str> {
-                    <Self as ::yacordis::TypedComponent>::name(self)
-                }
+                    fn schema(&self) -> ::std::option::Option<::yacordis::Schema> {
+                        <Self as ::yacordis::TypedComponent>::schema(self)
+                    }
 
-                fn identity(&self) -> ::yacordis::ComponentIdentity {
-                    ::yacordis::ComponentIdentity::Type(::std::any::TypeId::of::<Self>())
-                }
+                    fn resolve_config(
+                        &self,
+                        raw: &::yacordis::serde_json::Value,
+                    ) -> ::std::result::Result<(
+                        ::yacordis::serde_json::Value,
+                        ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+                    ), ::std::string::String> {
+                        ::yacordis::Component::resolve_config(&::yacordis::TypedAdapter::new(#struct_name), raw)
+                    }
 
-                fn inject(&self) -> ::yacordis::Inject {
-                    <Self as ::yacordis::TypedComponent>::inject(self)
-                }
+                    fn apply(
+                        &self,
+                        ctx: &::yacordis::Context,
+                        config: &::yacordis::serde_json::Value,
+                    ) -> ::yacordis::ComponentResult {
+                        ::yacordis::Component::apply(&::yacordis::TypedAdapter::new(#struct_name), ctx, config)
+                    }
 
-                fn provides(&self) -> Vec<String> {
-                    <Self as ::yacordis::TypedComponent>::provides(self)
-                }
-
-                fn schema(&self) -> Option<::yacordis::Schema> {
-                    <Self as ::yacordis::TypedComponent>::schema(self)
-                }
-
-                fn resolve_config(
-                    &self,
-                    raw: &::yacordis::serde_json::Value,
-                ) -> ::std::result::Result<(
-                    ::yacordis::serde_json::Value,
-                    ::std::option::Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
-                ), ::std::string::String> {
-                    ::yacordis::Component::resolve_config(&::yacordis::TypedAdapter::new(#struct_name), raw)
-                }
-
-                fn apply(
-                    &self,
-                    ctx: &::yacordis::Context,
-                    config: &::yacordis::serde_json::Value,
-                ) -> ::yacordis::ComponentResult {
-                    ::yacordis::Component::apply(&::yacordis::TypedAdapter::new(#struct_name), ctx, config)
-                }
-
-                fn apply_resolved(
-                    &self,
-                    ctx: &::yacordis::Context,
-                    config: &::yacordis::serde_json::Value,
-                    parsed: ::std::option::Option<&(dyn ::std::any::Any + Send + Sync)>,
-                ) -> ::yacordis::ComponentResult {
-                    ::yacordis::Component::apply_resolved(
-                        &::yacordis::TypedAdapter::new(#struct_name),
-                        ctx,
-                        config,
-                        parsed,
-                    )
+                    fn apply_resolved(
+                        &self,
+                        ctx: &::yacordis::Context,
+                        config: &::yacordis::serde_json::Value,
+                        parsed: ::std::option::Option<&(dyn ::std::any::Any + Send + Sync)>,
+                    ) -> ::yacordis::ComponentResult {
+                        ::yacordis::Component::apply_resolved(
+                            &::yacordis::TypedAdapter::new(#struct_name),
+                            ctx,
+                            config,
+                            parsed,
+                        )
+                    }
                 }
             }
         }
-    } else {
-        quote! {
-            #func
+        ConfigKind::SyncJsonValue => {
+            quote! {
+                #func
 
-            #[doc = concat!("Component adapter generated by `#[component]` for `", stringify!(#fn_name), "`.")]
-            #vis struct #struct_name;
+                #[doc = #doc]
+                #vis struct #struct_name;
 
-            impl ::yacordis::Component for #struct_name {
-                fn name(&self) -> Option<&str> {
-                    Some(#component_name)
-                }
+                impl ::yacordis::Component for #struct_name {
+                    fn name(&self) -> ::std::option::Option<&str> {
+                        ::std::option::Option::Some(#component_name)
+                    }
 
-                fn identity(&self) -> ::yacordis::ComponentIdentity {
-                    ::yacordis::ComponentIdentity::Type(::std::any::TypeId::of::<Self>())
-                }
+                    fn identity(&self) -> ::yacordis::ComponentIdentity {
+                        ::yacordis::ComponentIdentity::Type(::std::any::TypeId::of::<Self>())
+                    }
 
-                fn inject(&self) -> ::yacordis::Inject {
-                    let inject = ::yacordis::Inject::none();
-                    #( let inject = inject.req(#required); )*
-                    #( let inject = inject.opt(#optional); )*
-                    inject
-                }
+                    fn inject(&self) -> ::yacordis::Inject {
+                        let inject = ::yacordis::Inject::none();
+                        #( let inject = inject.req(#required); )*
+                        #( let inject = inject.opt(#optional); )*
+                        inject
+                    }
 
-                fn provides(&self) -> Vec<String> {
-                    vec![ #( #provides.to_string() ),* ]
-                }
+                    fn provides(&self) -> ::std::vec::Vec<::std::string::String> {
+                        ::std::vec![ #( ::std::string::ToString::to_string(#provides) ),* ]
+                    }
 
-                #schema_impl
+                    #schema_impl
 
-                fn apply(&self, ctx: &::yacordis::Context, config: &::yacordis::serde_json::Value) -> ::yacordis::ComponentResult {
-                    #fn_name(ctx, config)
+                    fn apply(&self, ctx: &::yacordis::Context, config: &::yacordis::serde_json::Value) -> ::yacordis::ComponentResult {
+                        #fn_name(ctx, config)
+                    }
                 }
             }
         }
     };
     expanded.into()
+}
+
+fn validate_component_sig(func: &ItemFn) -> syn::Result<()> {
+    if !func.sig.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            func.sig.generics.span(),
+            "#[component] functions cannot declare generic parameters",
+        ));
+    }
+    if let Some(unsafety) = func.sig.unsafety {
+        return Err(syn::Error::new(
+            unsafety.span(),
+            "#[component] functions cannot be `unsafe`",
+        ));
+    }
+    if let Some(variadic) = &func.sig.variadic {
+        return Err(syn::Error::new(
+            variadic.span(),
+            "#[component] functions cannot be variadic",
+        ));
+    }
+    if func.sig.inputs.len() != 2 {
+        return Err(syn::Error::new(
+            func.sig.inputs.span(),
+            "#[component] functions take exactly (ctx, config)",
+        ));
+    }
+    if let Some(syn::FnArg::Receiver(receiver)) = func.sig.inputs.first() {
+        return Err(syn::Error::new(
+            receiver.span(),
+            "#[component] functions cannot take a `self` receiver",
+        ));
+    }
+    Ok(())
 }
 
 struct ServiceArgs {
@@ -602,6 +753,12 @@ struct ServiceArgs {
 
 impl syn::parse::Parse for ServiceArgs {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        if input.is_empty() {
+            return Err(syn::Error::new(
+                input.span(),
+                "#[service] expects `name = \"...\"`",
+            ));
+        }
         let key: syn::Ident = input.parse()?;
         if key != "name" {
             return Err(syn::Error::new(
@@ -626,6 +783,24 @@ pub fn service(args: TokenStream, item: TokenStream) -> TokenStream {
     let ident = &item_struct.ident;
     let (impl_generics, ty_generics, where_clause) = item_struct.generics.split_for_impl();
     let name = args.name;
+    let where_clause = match where_clause {
+        Some(wc) => {
+            let predicates = &wc.predicates;
+            let trailing = if predicates.trailing_punct() || predicates.is_empty() {
+                quote! {}
+            } else {
+                quote! { , }
+            };
+            quote! {
+                where #predicates #trailing Self: ::core::marker::Send + ::core::marker::Sync + 'static
+            }
+        }
+        None => {
+            quote! {
+                where Self: ::core::marker::Send + ::core::marker::Sync + 'static
+            }
+        }
+    };
     let expanded = quote! {
         #item_struct
 
@@ -639,7 +814,9 @@ pub fn service(args: TokenStream, item: TokenStream) -> TokenStream {
 
 #[cfg(test)]
 mod tests {
-    use super::ComponentArgs;
+    use super::{ComponentArgs, ServiceArgs, pascal_case_name};
+    use proc_macro2::Span;
+    use syn::Ident;
 
     #[test]
     fn rejects_duplicate_or_conflicting_component_keys() {
@@ -659,5 +836,34 @@ mod tests {
                 "unexpected error for `{input}`: {err}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_unknown_component_and_inject_keys() {
+        assert!(syn::parse_str::<ComponentArgs>(r#"bogus = "x""#).is_err());
+        assert!(syn::parse_str::<ComponentArgs>(r#"inject(bogus = ["x"])"#).is_err());
+    }
+
+    #[test]
+    fn pascal_case_handles_raw_and_rejects_invalid_or_colliding_names() {
+        assert_eq!(
+            pascal_case_name(&Ident::new("database_pool", Span::call_site())).unwrap(),
+            "DatabasePool"
+        );
+        assert_eq!(
+            pascal_case_name(&Ident::new_raw("type", Span::call_site())).unwrap(),
+            "Type"
+        );
+        assert!(pascal_case_name(&Ident::new("___", Span::call_site())).is_err());
+        assert!(pascal_case_name(&Ident::new("_1", Span::call_site())).is_err());
+        assert!(pascal_case_name(&Ident::new("Database", Span::call_site())).is_err());
+    }
+
+    #[test]
+    fn service_args_accept_valid_and_reject_invalid() {
+        assert!(syn::parse_str::<ServiceArgs>(r#"name = "cache""#).is_ok());
+        assert!(syn::parse_str::<ServiceArgs>(r#"name = "cache","#).is_ok());
+        assert!(syn::parse_str::<ServiceArgs>("").is_err());
+        assert!(syn::parse_str::<ServiceArgs>(r#"id = "cache""#).is_err());
     }
 }

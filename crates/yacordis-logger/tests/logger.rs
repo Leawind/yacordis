@@ -3,8 +3,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use yacordis::prelude::*;
 use yacordis_logger::{
-    LOGGER_SERVICE, LogLevel, LogRecord, LogSink, LoggerComponent, LoggerContextExt, LoggerService,
-    MemorySink,
+    LOGGER_SERVICE, LogLevel, LogRecord, LogSink, LoggerComponent, LoggerContextExt,
+    LoggerIntercept, LoggerService, MemorySink, SinkHandle,
 };
 
 #[test]
@@ -389,4 +389,172 @@ fn out_of_order_scoped_level_unload_preserves_remaining_override() {
         None,
         "disposing the last override restores the base level"
     );
+}
+
+#[test]
+fn intercept_service_isolates_level_and_scope_per_subtree() {
+    let ctx = Context::new();
+    let logger = ctx
+        .component(LoggerComponent, json!(null))
+        .expect("install logger");
+    let memory = Arc::new(MemorySink::new());
+    ctx.logger()
+        .expect("logger service")
+        .add_arc_sink(memory.clone());
+
+    let verbose = ctx
+        .component(
+            |c: &Context, _: &Value| -> ComponentResult {
+                c.intercept_service::<LoggerService>(
+                    LoggerIntercept::new()
+                        .with_level(LogLevel::Debug)
+                        .with_scope("verbose"),
+                )?;
+                c.log_debug("visible in verbose subtree");
+                let child = c.component(
+                    |cc: &Context, _: &Value| -> ComponentResult {
+                        cc.log_debug("inherited from parent intercept");
+                        Ok(())
+                    },
+                    json!(null),
+                )?;
+                assert!(child.is_active());
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install verbose");
+
+    let quiet = ctx
+        .component(
+            |c: &Context, _: &Value| -> ComponentResult {
+                c.intercept_service::<LoggerService>(
+                    LoggerIntercept::new().with_level(LogLevel::Error),
+                )?;
+                c.log_warn("muted in quiet subtree");
+                c.log_error("kept in quiet subtree");
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install quiet");
+
+    // Root stays at default Info and is unaffected by either subtree.
+    ctx.log_debug("hidden on root");
+    ctx.log_info("visible on root");
+
+    let records = memory.records();
+    assert_eq!(records.len(), 4, "{records:?}");
+    assert_eq!(records[0].scope, "verbose");
+    assert_eq!(records[0].message, "visible in verbose subtree");
+    assert_eq!(records[1].scope, "verbose");
+    assert_eq!(records[1].message, "inherited from parent intercept");
+    assert_eq!(records[2].level, LogLevel::Error);
+    assert_eq!(records[2].message, "kept in quiet subtree");
+    assert_eq!(records[3].scope, "root");
+    assert_eq!(records[3].message, "visible on root");
+
+    memory.clear();
+    assert!(memory.is_empty());
+    assert_eq!(memory.len(), 0);
+
+    verbose.dispose();
+    quiet.dispose();
+    logger.dispose();
+}
+
+#[test]
+fn early_scoped_sink_remove_retires_effect_batch_and_missing_service_errors() {
+    let bare = Context::new();
+    assert!(bare.set_scoped_level(Some(LogLevel::Debug)).is_err());
+    assert!(bare.add_scoped_sink(MemorySink::new()).is_err());
+    assert!(
+        bare.add_scoped_arc_sink(Arc::new(MemorySink::new()))
+            .is_err()
+    );
+
+    let ctx = Context::new();
+    let logger = ctx
+        .component(LoggerComponent, json!(null))
+        .expect("install logger");
+    let slot: Arc<std::sync::Mutex<Option<Context>>> = Arc::default();
+    let slot_body = slot.clone();
+    let owner = ctx
+        .component(
+            move |c: &Context, _: &Value| -> ComponentResult {
+                *slot_body.lock().unwrap() = Some(c.clone());
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install owner");
+    let owner_ctx = slot.lock().unwrap().clone().expect("owner ctx");
+
+    for _ in 0..20 {
+        let handle = owner_ctx
+            .add_scoped_sink(MemorySink::new())
+            .expect("add scoped sink");
+        handle.remove();
+    }
+    assert!(
+        yacordis::test_support::fiber_residue(&owner).0 <= 2,
+        "early sink removal leaked batches: {:?}",
+        yacordis::test_support::fiber_residue(&owner)
+    );
+    drop(owner_ctx);
+    owner.dispose();
+    assert!(owner.is_disposed());
+    logger.dispose();
+}
+
+#[test]
+fn reentrant_log_and_panicking_sink_drop_are_contained() {
+    struct ReentrantSink(Arc<LoggerService>);
+    impl LogSink for ReentrantSink {
+        fn write(&self, record: &LogRecord) {
+            self.0.log(LogLevel::Error, "reenter", &record.message);
+        }
+    }
+
+    let service = LoggerService::new();
+    let memory = Arc::new(MemorySink::new());
+    service.add_sink(ReentrantSink(service.clone()));
+    service.add_arc_sink(memory.clone());
+    service.log(LogLevel::Info, "outer", "once");
+    assert_eq!(memory.len(), 1);
+
+    struct SelfRemovingPanicDrop {
+        handle: std::sync::Mutex<Option<SinkHandle>>,
+    }
+    impl LogSink for SelfRemovingPanicDrop {
+        fn write(&self, _: &LogRecord) {
+            if let Some(h) = self.handle.lock().unwrap().take() {
+                h.remove();
+            }
+        }
+    }
+    impl Drop for SelfRemovingPanicDrop {
+        fn drop(&mut self) {
+            panic!("concurrent drop boom");
+        }
+    }
+    let service3 = LoggerService::new();
+    let tail = Arc::new(MemorySink::new());
+    let sink = Arc::new(SelfRemovingPanicDrop {
+        handle: std::sync::Mutex::new(None),
+    });
+    let h3 = service3.add_arc_sink(sink.clone());
+    *sink.handle.lock().unwrap() = Some(h3);
+    service3.add_arc_sink(tail.clone());
+    drop(sink);
+    service3.log(LogLevel::Info, "s", "still reaches tail");
+    assert_eq!(tail.len(), 1);
+    assert_eq!(
+        format!("{}", tail.records()[0]),
+        "[INFO] [s] still reaches tail"
+    );
+    assert_eq!(LogLevel::Debug.to_string(), "DEBUG");
+    assert_eq!(LogLevel::Info.to_string(), "INFO");
+    assert_eq!(LogLevel::Warn.to_string(), "WARN");
+    assert_eq!(LogLevel::Error.to_string(), "ERROR");
 }

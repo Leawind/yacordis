@@ -29,7 +29,7 @@ fn wait_until(budget: Duration, mut check: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn timeout_fires_once() {
-    let (ctx, _timer_fiber) = install_timer();
+    let (ctx, timer_fiber) = install_timer();
     let (tx, rx) = mpsc::channel();
 
     let worker = ctx
@@ -48,11 +48,12 @@ fn timeout_fires_once() {
 
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok("fired"));
     worker.dispose();
+    timer_fiber.dispose();
 }
 
 #[test]
 fn unloading_the_fiber_cancels_pending_timeouts() {
-    let (ctx, _timer_fiber) = install_timer();
+    let (ctx, timer_fiber) = install_timer();
     let (tx, rx) = mpsc::channel::<&'static str>();
 
     let worker = ctx
@@ -73,11 +74,12 @@ fn unloading_the_fiber_cancels_pending_timeouts() {
     assert!(!wait_until(Duration::from_millis(900), || rx
         .try_recv()
         .is_ok()));
+    timer_fiber.dispose();
 }
 
 #[test]
 fn manual_cancel_works() {
-    let (ctx, _timer_fiber) = install_timer();
+    let (ctx, timer_fiber) = install_timer();
     let (tx, rx) = mpsc::channel::<&'static str>();
 
     let worker = ctx
@@ -101,11 +103,12 @@ fn manual_cancel_works() {
     assert!(!wait_until(Duration::from_millis(700), || rx
         .try_recv()
         .is_ok()));
+    timer_fiber.dispose();
 }
 
 #[test]
 fn interval_fires_repeatedly_until_cancelled() {
-    let (ctx, _timer_fiber) = install_timer();
+    let (ctx, timer_fiber) = install_timer();
     let (tx, rx) = mpsc::channel::<u32>();
 
     let worker = ctx
@@ -145,6 +148,7 @@ fn interval_fires_repeatedly_until_cancelled() {
         .try_recv()
         .is_ok()));
     worker.dispose();
+    timer_fiber.dispose();
 }
 
 #[test]
@@ -523,5 +527,277 @@ fn sleep_async_completes_and_cancels_on_fiber_unload() {
         assert!(!elapsed);
     }
 
+    timer_fiber.dispose();
+}
+
+fn block_on_timer<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+    struct ParkWaker(std::thread::Thread);
+    impl Wake for ParkWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let mut fut = std::pin::pin!(fut);
+    let waker = Waker::from(Arc::new(ParkWaker(std::thread::current())));
+    let mut cx = TaskContext::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+#[test]
+fn self_cancelling_interval_and_concurrent_dispose_do_not_deadlock() {
+    let (ctx, timer_fiber) = install_timer();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let slot: Arc<Mutex<Option<CancelHandle>>> = Arc::default();
+    let fired = Arc::new(AtomicBool::new(false));
+
+    let worker = ctx
+        .component(
+            {
+                let slot = slot.clone();
+                let fired = fired.clone();
+                move |ctx: &Context, _: &Value| -> ComponentResult {
+                    let entered_tx = entered_tx.clone();
+                    let release_rx = release_rx.clone();
+                    let slot_cb = slot.clone();
+                    let fired_cb = fired.clone();
+                    let handle = ctx
+                        .set_interval(Duration::from_millis(10), move || {
+                            if !fired_cb.swap(true, Ordering::SeqCst) {
+                                let _ = entered_tx.send(());
+                                let _ = release_rx.lock().unwrap().recv();
+                                if let Some(stopper) = slot_cb.lock().unwrap().as_ref() {
+                                    stopper.cancel();
+                                }
+                            }
+                        })
+                        .map_err(ComponentError::new)?;
+                    *slot.lock().unwrap() = Some(handle);
+                    Ok(())
+                }
+            },
+            json!(null),
+        )
+        .expect("install worker");
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("callback entered");
+    let (done_tx, done_rx) = mpsc::channel::<bool>();
+    std::thread::spawn(move || {
+        let _ = done_tx.send(worker.dispose());
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    let _ = release_tx.send(());
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(3)),
+        Ok(true),
+        "self-cancelling callback deadlocked against concurrent dispose"
+    );
+    let handle = slot.lock().unwrap().clone().expect("handle");
+    assert!(!handle.is_pending());
+    timer_fiber.dispose();
+}
+
+#[test]
+fn sleep_async_returns_false_when_timer_component_disposes() {
+    let (ctx, timer_fiber) = install_timer();
+    let (tx, rx) = mpsc::channel::<bool>();
+    let fut = ctx.sleep_async(Duration::from_secs(60));
+    let waiter = std::thread::spawn(move || {
+        let _ = tx.send(block_on_timer(fut));
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    timer_fiber.dispose();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(false),
+        "sleep_async must wake with false when TimerWheel shuts down"
+    );
+    waiter.join().expect("waiter joined");
+}
+
+#[test]
+fn huge_and_zero_durations_do_not_panic_or_poison_wheel() {
+    let (ctx, timer_fiber) = install_timer();
+
+    let h1 = ctx
+        .set_timeout(Duration::MAX, || {})
+        .expect("set_timeout Duration::MAX");
+    let h2 = ctx
+        .set_interval(Duration::MAX, || {})
+        .expect("set_interval Duration::MAX");
+    let fut = ctx.sleep_async(Duration::MAX);
+    drop(fut);
+    h1.cancel();
+    h2.cancel();
+
+    let (tx, rx) = mpsc::channel();
+    ctx.set_timeout(Duration::ZERO, move || {
+        let _ = tx.send(());
+    })
+    .expect("set_timeout Duration::ZERO");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+    assert_eq!(
+        ctx.sleep(Duration::ZERO).expect("sleep Duration::ZERO"),
+        SleepOutcome::Elapsed
+    );
+    assert!(block_on_timer(ctx.sleep_async(Duration::ZERO)));
+
+    let (sleep_tx, sleep_rx) = mpsc::channel();
+    let sleep_ctx = ctx.clone();
+    let sleeper = std::thread::spawn(move || {
+        let _ = sleep_tx.send(sleep_ctx.sleep(Duration::MAX));
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    timer_fiber.dispose();
+    assert_eq!(
+        sleep_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Ok(SleepOutcome::Cancelled))
+    );
+    sleeper.join().expect("sleeper joined");
+}
+
+#[test]
+fn sleep_inside_timer_callback_returns_err_instead_of_deadlocking() {
+    let (ctx, timer_fiber) = install_timer();
+    let (tx, rx) = mpsc::channel::<Result<SleepOutcome, String>>();
+    let cb_ctx = ctx.clone();
+    ctx.set_timeout(Duration::from_millis(10), move || {
+        let _ = tx.send(cb_ctx.sleep(Duration::from_millis(10)));
+    })
+    .expect("schedule");
+    let res = rx.recv_timeout(Duration::from_secs(2)).expect("result");
+    assert!(res.is_err(), "expected Err when sleeping inside callback");
+    timer_fiber.dispose();
+}
+
+#[test]
+fn cancelled_long_timeout_drops_captured_resources_promptly() {
+    let (ctx, timer_fiber) = install_timer();
+    let token = Arc::new(());
+    let weak = Arc::downgrade(&token);
+    let handle = ctx
+        .set_timeout(Duration::from_secs(3600), move || {
+            let _keep = token;
+        })
+        .expect("schedule");
+    assert!(weak.upgrade().is_some());
+    handle.cancel();
+    assert!(
+        weak.upgrade().is_none(),
+        "cancelling a timer must immediately release captured resources"
+    );
+    timer_fiber.dispose();
+}
+
+#[test]
+fn panicking_interval_and_dropping_callback_do_not_kill_wheel() {
+    struct PanicOnDrop(Arc<AtomicBool>);
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            if self.0.swap(true, Ordering::SeqCst) {
+                panic!("drop boom");
+            }
+        }
+    }
+
+    let (ctx, timer_fiber) = install_timer();
+    let (tx, rx) = mpsc::channel();
+    let worker = ctx
+        .component(
+            move |c: &Context, _: &Value| -> ComponentResult {
+                let tx = tx.clone();
+                c.set_interval(Duration::from_millis(10), move || {
+                    let _ = tx.send(());
+                    panic!("interval boom");
+                })
+                .map_err(ComponentError::new)?;
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install worker");
+    rx.recv_timeout(Duration::from_secs(2)).expect("first tick");
+    assert!(!wait_until(Duration::from_millis(120), || rx
+        .try_recv()
+        .is_ok()));
+    worker.dispose();
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let guard = PanicOnDrop(armed);
+    let (done_tx, done_rx) = mpsc::channel();
+    ctx.set_timeout(Duration::from_millis(10), move || {
+        let _ = &guard;
+        let _ = done_tx.send(());
+    })
+    .expect("schedule panic-on-drop");
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+
+    let (ok_tx, ok_rx) = mpsc::channel();
+    ctx.set_timeout(Duration::from_millis(10), move || {
+        let _ = ok_tx.send(());
+    })
+    .expect("schedule after panic-on-drop");
+    assert_eq!(ok_rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+    timer_fiber.dispose();
+}
+
+#[test]
+fn dropping_context_without_disposing_timer_component_reclaims_wheel() {
+    let ctx = Context::new();
+    let wheel = {
+        ctx.component(TimerComponent, json!(null))
+            .expect("install timer");
+        Arc::downgrade(&ctx.timer_wheel().expect("wheel"))
+    };
+    assert!(wheel.upgrade().is_some());
+    drop(ctx);
+    assert!(
+        wheel.upgrade().is_none(),
+        "TimerWheel must not hold a strong self-cycle through its background thread"
+    );
+}
+
+#[test]
+fn early_dropped_sleep_async_leaves_no_effect_residue_and_missing_service_returns_false() {
+    let bare = Context::new();
+    assert!(!block_on_timer(bare.sleep_async(Duration::from_millis(10))));
+
+    let (ctx, timer_fiber) = install_timer();
+    let slot: Arc<Mutex<Option<Context>>> = Arc::default();
+    let slot_body = slot.clone();
+    let worker = ctx
+        .component(
+            move |c: &Context, _: &Value| -> ComponentResult {
+                *slot_body.lock().unwrap() = Some(c.clone());
+                Ok(())
+            },
+            json!(null),
+        )
+        .expect("install worker");
+    let worker_ctx = slot.lock().unwrap().clone().expect("worker ctx");
+    for _ in 0..20 {
+        let fut = worker_ctx.sleep_async(Duration::from_secs(60));
+        drop(fut);
+    }
+    assert!(
+        yacordis::test_support::fiber_residue(&worker).0 <= 2,
+        "dropped sleep_async futures leaked effect batches: {:?}",
+        yacordis::test_support::fiber_residue(&worker)
+    );
+    drop(worker_ctx);
+    worker.dispose();
     timer_fiber.dispose();
 }
