@@ -681,6 +681,7 @@ mod tests {
 
     #[test]
     fn disarmed_callback_state_is_released_exactly_once() {
+        let _serial = crate::blobs::serial_blob_tests();
         let drops = Arc::new(AtomicUsize::new(0));
         let guard = DropCounter(Arc::clone(&drops));
         let callback = Callback::apply(move |_: &Context, _: &Value| {

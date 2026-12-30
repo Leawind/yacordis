@@ -690,28 +690,29 @@ impl Drop for HostBlob {
     }
 }
 
+/// Root callback exits can reclaim or re-register entries anywhere in the
+/// process-wide table, even when that callback allocated no blobs.
+#[cfg(test)]
+pub(crate) fn serial_blob_tests() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
     use yacordis::{Component, ComponentResult, Context, Inject};
 
-    use super::{HostBlob, blobs, peek};
+    use super::{HostBlob, blobs, peek, serial_blob_tests};
     use crate::frames::RootFrame;
-
-    /// The table is process-wide, so the two tests below take turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
-
-    fn serial() -> MutexGuard<'static, ()> {
-        SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 
     #[test]
     fn a_callback_reference_keeps_its_bytes_until_the_frame_ends() {
-        let _serial = serial();
+        let _serial = serial_blob_tests();
         let ctx = Context::new();
         let frame = RootFrame::enter();
         let (id, ptr, len) = blobs().allocate(4, &ctx).expect("allocate a blob");
@@ -755,7 +756,7 @@ mod tests {
 
     #[test]
     fn a_keep_alive_reload_keeps_the_references_of_a_live_fiber() {
-        let _serial = serial();
+        let _serial = serial_blob_tests();
         let root = Context::new();
         let seen: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
         let handle = root
@@ -781,7 +782,7 @@ mod tests {
 
     #[test]
     fn a_host_reference_ends_with_the_guard_of_a_disposed_fiber() {
-        let _serial = serial();
+        let _serial = serial_blob_tests();
         let root = Context::new();
         let seen: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
         let handle = root
@@ -816,7 +817,7 @@ mod tests {
 
     #[test]
     fn blob_frame_mint_open_release_and_take_interop() {
-        let _serial = serial();
+        let _serial = serial_blob_tests();
         let root = Context::new();
         let seen: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
         let handle = root
@@ -864,7 +865,7 @@ mod tests {
 
     #[test]
     fn mint_rejects_disposed_fiber() {
-        let _serial = serial();
+        let _serial = serial_blob_tests();
         let root = Context::new();
         let seen: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
         let handle = root

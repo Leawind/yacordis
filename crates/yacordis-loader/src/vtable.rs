@@ -970,6 +970,7 @@ mod tests {
 
     #[test]
     fn dispatch_handles_cannot_register_effects_on_the_emitter() {
+        let _serial = crate::blobs::serial_blob_tests();
         let root = yacordis::Context::new();
         let dispatch = handles().dispatch(root.clone());
         let id = dispatch.id();
