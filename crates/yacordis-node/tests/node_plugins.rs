@@ -1859,6 +1859,47 @@ export function apply(ctx, mode) {
 }
 
 #[test]
+fn bound_rpc_does_not_switch_node_generations_when_the_event_is_reused() {
+    let dir = TempPluginDir::new("bound-rpc");
+    let entry = dir.write(
+        "rpc.mjs",
+        r#"
+export const provides = ['counter']
+export function apply(ctx) {
+  let calls = 0
+  const options = { event: 'counter/request' }
+  ctx.setRpc('counter', {
+    async swap() {
+      await ctx.setRpc('counter', {
+        next() { return ++calls },
+        fail() { throw new Error('method failed') },
+      }, options)
+      return 'old'
+    },
+  }, options)
+}
+"#,
+    );
+    let root = Context::new();
+    let host = NodeLoader::load_file(entry).unwrap();
+    block_on(async {
+        let owner = host.install_async(&root, Value::Null).await.unwrap();
+        let old = root.bind_rpc("counter").unwrap();
+        assert_eq!(old.call("swap", Value::Null).await.unwrap(), "old");
+        let stale = old.call("next", Value::Null).await.unwrap_err();
+        assert!(stale.source().is::<yacordis::StaleRpcBinding>());
+        let current = root.bind_rpc("counter").unwrap();
+        assert_eq!(current.call("next", Value::Null).await.unwrap(), 1);
+        let error = current.call("fail", Value::Null).await.unwrap_err();
+        assert_eq!(error.to_string(), "method failed");
+        owner.dispose_async().await;
+        assert!(!current.is_current());
+        assert_eq!(host.resource_counts(), (0, 0));
+        host.unload_async().await.unwrap();
+    });
+}
+
+#[test]
 fn rpc_publications_follow_the_value_across_rewrites_and_nested_effects() {
     let dir = TempPluginDir::new("rpc-rewrite");
     let entry = dir.write(

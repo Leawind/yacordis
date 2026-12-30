@@ -171,8 +171,8 @@ pub use isolate::{IsolateLabel, IsolateNamespace};
 pub use schema::{Diagnostic, Schema, SchemaBuilder, merge_config};
 pub use serde_json;
 pub use service::{
-    AsyncRpcHandler, InterceptableService, RpcService, Service, ServiceComponent, ServiceRef,
-    ServiceSpec,
+    AsyncRpcHandler, InterceptableService, RpcBinding, RpcService, Service, ServiceComponent,
+    ServiceRef, ServiceSpec, StaleRpcBinding,
 };
 pub use work::{CancellationToken, WorkExecutor, WorkHandle, WorkOutcome};
 pub use yacordis_macros::{component, service};
@@ -272,8 +272,8 @@ pub mod prelude {
     pub use crate::schema::{Diagnostic, Schema, SchemaBuilder, merge_config};
     pub use crate::serde_json;
     pub use crate::service::{
-        AsyncRpcHandler, InterceptableService, RpcService, Service, ServiceComponent, ServiceRef,
-        ServiceSpec,
+        AsyncRpcHandler, InterceptableService, RpcBinding, RpcService, Service, ServiceComponent,
+        ServiceRef, ServiceSpec, StaleRpcBinding,
     };
     pub use crate::work::{CancellationToken, WorkExecutor, WorkHandle, WorkOutcome};
     pub use crate::{component, quiesce, quiesce_async, service};

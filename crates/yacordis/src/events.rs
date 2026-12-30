@@ -726,16 +726,11 @@ fn call_hook(
     }
 }
 
-async fn call_hook_async(
-    bus: &Arc<EventBus>,
-    name: &str,
-    hook: &Arc<Hook>,
+async fn invoke_async_hook(
+    hook: &Hook,
     ctx: &Context,
     payload: &Arc<OwnedEventPayload>,
 ) -> Option<EventReturn> {
-    if !claim_hook(bus, name, hook) {
-        return None;
-    }
     match &hook.listener {
         HookFn::Sync(listener) => {
             let borrowed = payload.as_borrowed();
@@ -756,7 +751,10 @@ async fn serial_bus(
 ) -> Option<EventReturn> {
     let hooks = bus.snapshot(name)?;
     for hook in hooks.iter() {
-        if let Some(value) = call_hook_async(bus, name, hook, ctx, &payload).await {
+        if !claim_hook(bus, name, hook) {
+            continue;
+        }
+        if let Some(value) = invoke_async_hook(hook, ctx, &payload).await {
             return Some(value);
         }
     }
@@ -1372,7 +1370,7 @@ enum HookMode {
     Once,
 }
 
-pub(crate) struct Subscription {
+struct Subscription {
     bus: Arc<EventBus>,
     name: Arc<str>,
     id: u64,
@@ -1406,21 +1404,38 @@ where
     }
 }
 
+/// A published endpoint owns its event subscription. A bound RPC targets
+/// this hook directly, even when another service uses the same event name.
+pub(crate) struct RpcEndpoint {
+    _subscription: Subscription,
+    pub(crate) hook: Arc<Hook>,
+}
+
+pub(crate) async fn call_rpc_hook(hook: &Hook, ctx: &Context, request: Value) -> Option<Value> {
+    invoke_async_hook(hook, ctx, &OwnedEventPayload::from_json(request))
+        .await
+        .map(EventReturn::into_json)
+}
+
 pub(crate) fn rpc_subscription(
     ctx: &Context,
     fiber: &Arc<Fiber>,
     event: &str,
     handler: HookFn,
-) -> Subscription {
+) -> RpcEndpoint {
     let (bus, routed) = route(&ctx.core, event);
-    insert_hook(
+    let (subscription, hook) = insert_hook(
         bus,
         &ListenerOwner::from_ctx(fiber.clone(), ctx),
         routed,
         ctx.core.next_hook_id(),
         handler,
         HookMode::Append,
-    )
+    );
+    RpcEndpoint {
+        _subscription: subscription,
+        hook,
+    }
 }
 
 fn register_hook(
@@ -1432,7 +1447,7 @@ fn register_hook(
     listener: HookFn,
     mode: HookMode,
 ) -> EffectHandle {
-    let subscription = insert_hook(bus, owner, &name, id, listener, mode);
+    let (subscription, _) = insert_hook(bus, owner, &name, id, listener, mode);
     let handle = EffectHandle::new(format!("{label}.on({name})"), &owner.fiber);
     handle.push(Box::new(move || drop(subscription)));
     attach_effect(owner.scope.as_ref(), &owner.fiber, handle.clone());
@@ -1446,7 +1461,7 @@ fn insert_hook(
     id: u64,
     listener: HookFn,
     mode: HookMode,
-) -> Subscription {
+) -> (Subscription, Arc<Hook>) {
     let name_arc: Arc<str> = Arc::from(name);
     let initial_state = match mode {
         HookMode::Once => HOOK_ONCE_ARMED,
@@ -1478,11 +1493,12 @@ fn insert_hook(
         }
         map.insert(name_arc.clone(), Arc::from(next));
     });
-    Subscription {
+    let subscription = Subscription {
         bus: bus.clone(),
         name: name_arc,
         id,
-    }
+    };
+    (subscription, hook)
 }
 
 fn on_bus(

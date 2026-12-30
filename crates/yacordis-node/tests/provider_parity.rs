@@ -2,8 +2,8 @@
 
 mod common;
 
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use common::{TempPluginDir, block_on};
 use serde_json::{Value, json};
@@ -11,19 +11,82 @@ use yacordis::prelude::*;
 use yacordis_loader::{BuildOptions, ComponentLibrary, Loader};
 use yacordis_node::NodeLoader;
 
-fn demo_library() -> ComponentLibrary {
+fn fixture(name: &str, cache: &OnceLock<PathBuf>) -> ComponentLibrary {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let target = root.join("../../target/loader-fixtures");
-    let image = Loader::build(
-        root.join("../yacordis-loader/tests/fixtures/demo-component"),
-        &BuildOptions {
-            offline: true,
-            lint: false,
-            target_dir: Some(target.clone()),
-        },
-    )
-    .unwrap();
+    let image = cache.get_or_init(|| {
+        Loader::build(
+            root.join("../yacordis-loader/tests/fixtures").join(name),
+            &BuildOptions {
+                offline: true,
+                lint: false,
+                target_dir: Some(target.clone()),
+            },
+        )
+        .unwrap()
+    });
     Loader::load_materialized_ephemeral(image, target.join("parity")).unwrap()
+}
+
+fn demo_library() -> ComponentLibrary {
+    static IMAGE: OnceLock<PathBuf> = OnceLock::new();
+    fixture("demo-component", &IMAGE)
+}
+
+#[test]
+fn cdylib_calls_a_rust_service_that_binds_a_node_rpc_in_the_callers_group() {
+    static IMAGE: OnceLock<PathBuf> = OnceLock::new();
+    let library = fixture("async-component", &IMAGE);
+    let dir = TempPluginDir::new("rpc-relay");
+    let entry = dir.write(
+        "math.mjs",
+        r#"
+export const provides = ['backend']
+export function apply(ctx) {
+  ctx.setRpc('backend', { double(n) { return n * 2 } })
+}
+"#,
+    );
+    let root = Context::new();
+    let branch = root.isolate("backend");
+    let host = NodeLoader::load_file(entry).unwrap();
+    let relay = root
+        .provide(&["math"], |ctx| {
+            ctx.set_rpc(
+                "math",
+                Arc::new(|caller, method, args| {
+                    Box::pin(async move {
+                        let backend = caller
+                            .bind_rpc("backend")
+                            .ok_or_else(|| ComponentError::new("backend not visible"))?;
+                        backend.call(method, args).await
+                    })
+                }),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    root.once("async-demo/rpc-reply", move |_, reply| {
+        tx.send(reply.clone()).unwrap();
+        None
+    })
+    .unwrap();
+    block_on(async {
+        let node = host.install_async(&branch, Value::Null).await.unwrap();
+        assert!(root.bind_rpc("backend").is_none());
+        let guest = library
+            .install_async(&branch, json!({"rpc_service": "math"}))
+            .await
+            .unwrap();
+        assert!(guest.is_active(), "{:?}", guest.error());
+        assert_eq!(rx.try_recv().unwrap(), 42);
+        guest.dispose_async().await;
+        library.unload_async().await.unwrap();
+        relay.dispose_async().await;
+        node.dispose_async().await;
+        host.unload_async().await.unwrap();
+    });
 }
 
 struct Greeter;

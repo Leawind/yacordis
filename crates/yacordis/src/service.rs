@@ -12,15 +12,16 @@
 //! automatic reservation and publication of `ServiceSpec::NAME`.
 
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde_json::Value;
 
 use crate::async_rt::{BoxFuture, MaybeAsync};
 use crate::component::{Component, Inject};
-use crate::context::Context;
+use crate::context::{Context, WeakContext};
 use crate::effect::EffectOutcome;
 use crate::error::{ComponentError, ComponentResult};
+use crate::reflect::{self, Publication};
 use crate::schema::Schema;
 
 /// The predicate is stateless. It inspects the current value, including
@@ -248,4 +249,146 @@ impl RpcService {
     ) -> BoxFuture<'static, Result<Value, ComponentError>> {
         (self.handler)(caller, method.into(), args)
     }
+}
+
+/// A caller's binding to one publication of an RPC service.
+///
+/// Clones keep neither the runtime nor the provider alive. Each call checks
+/// that the caller still resolves the same publication before dispatch.
+/// Rebinding after replacement is an explicit decision for the caller.
+#[derive(Clone)]
+pub struct RpcBinding {
+    caller: WeakContext,
+    name: Arc<str>,
+    publication: Weak<Publication>,
+}
+
+/// A bound RPC failed before dispatch because its caller or publication
+/// was no longer available.
+#[derive(Debug)]
+pub struct StaleRpcBinding {
+    /// The service name in the original caller's isolation group.
+    pub name: Arc<str>,
+}
+
+impl std::fmt::Display for StaleRpcBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RPC binding for `{}` is no longer current", self.name)
+    }
+}
+
+impl std::error::Error for StaleRpcBinding {}
+
+impl Context {
+    /// Bind to the current publication of a [`Self::set_rpc`] or
+    /// [`Self::set_rpc_event`] service, including Node `ctx.setRpc`.
+    ///
+    /// Returns `None` for unavailable services, ordinary values and raw
+    /// `$rpc` metadata without a registered endpoint. Use [`Self::call_rpc`]
+    /// to resolve by name on every call.
+    ///
+    /// ```
+    /// # async fn example(ctx: &yacordis::Context) -> yacordis::ComponentResult {
+    /// use yacordis::{StaleRpcBinding, serde_json::json};
+    /// if let Some(client) = ctx.bind_rpc("counter") {
+    ///     match client.call("increment", json!(1)).await {
+    ///         Ok(value) => println!("{value}"),
+    ///         Err(e) if e.source().is::<StaleRpcBinding>() => {
+    ///             // Discard work intended for the previous publication.
+    ///         }
+    ///         Err(e) => return Err(e),
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn bind_rpc(&self, name: &str) -> Option<RpcBinding> {
+        let binding = reflect::resolve(&self.core, self, name)?;
+        let value = binding.value.load();
+        let publication = value.as_ref()?;
+        if !publication.data.is::<RpcService>() && publication.endpoint.is_none() {
+            return None;
+        }
+        Some(RpcBinding {
+            caller: self.downgrade(),
+            name: Arc::from(name),
+            publication: Arc::downgrade(publication),
+        })
+    }
+}
+
+impl RpcBinding {
+    fn current(&self) -> Option<(Context, Arc<Publication>)> {
+        let caller = self.caller.upgrade()?;
+        let binding = reflect::resolve(&caller.core, &caller, &self.name)?;
+        let value = binding.value.load_full()?;
+        // Each set allocates a fresh publication. The weak reference prevents
+        // its address from being reused, even for identical payloads.
+        std::ptr::eq(self.publication.as_ptr(), Arc::as_ptr(&value)).then_some((caller, value))
+    }
+
+    /// Whether this publication is still visible to the original caller.
+    /// This is a snapshot. [`Self::call`] always checks again.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.current().is_some()
+    }
+
+    /// Call the bound handler, preserving the original caller's context.
+    ///
+    /// On first poll a stale binding returns a [`ComponentError`] whose
+    /// [`source`](ComponentError::source) is [`StaleRpcBinding`]. A call
+    /// already dispatched can finish on the original handler. No call is
+    /// retried or redirected to a replacement.
+    pub async fn call(
+        &self,
+        method: impl Into<String>,
+        args: Value,
+    ) -> Result<Value, ComponentError> {
+        let method = method.into();
+        let (caller, publication) = self.current().ok_or_else(|| StaleRpcBinding {
+            name: self.name.clone(),
+        })?;
+        // Keep only the selected handler across user code. In particular an
+        // in-flight call must not keep an old subscription on the event bus.
+        if let Some(rpc) = publication.data.downcast_ref::<RpcService>() {
+            let handler = rpc.handler.clone();
+            drop(publication);
+            return handler(caller, method, args).await;
+        }
+        let hook = publication
+            .endpoint
+            .as_ref()
+            .expect("bound RPC endpoint")
+            .hook
+            .clone();
+        drop(publication);
+        let payload = serde_json::json!({ "method": method, "args": args });
+        let reply = crate::events::call_rpc_hook(&hook, &caller, payload).await;
+        rpc_result(&self.name, &method, reply)
+    }
+}
+
+pub(crate) fn rpc_result(
+    service: &str,
+    method: &str,
+    reply: Option<Value>,
+) -> Result<Value, ComponentError> {
+    let mut reply = reply.ok_or_else(|| {
+        ComponentError::new(format!(
+            "rpc service `{service}` did not respond to `{method}`"
+        ))
+    })?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(reply
+            .get_mut("value")
+            .map(Value::take)
+            .unwrap_or(Value::Null));
+    }
+    let message = reply
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("rpc call `{service}.{method}` failed"));
+    Err(ComponentError::new(message))
 }

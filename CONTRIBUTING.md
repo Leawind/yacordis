@@ -60,6 +60,12 @@ The registering fiber owns the subscription and receives listener errors. The co
 
 The cross-runtime tests in `crates/yacordis-node/tests/provider_parity.rs` exercise both forwarding choices with a separate database service in each isolation group.
 
+## RPC bindings
+
+Use `ctx.call_rpc` for a fresh lookup on each call. For work that belongs to a particular publication, capture `ctx.bind_rpc(name)` once in the Rust host and keep that `RpcBinding` with the work. It supports native `set_rpc` and event-backed `set_rpc_event` (including Node `setRpc`). Raw JSON metadata alone cannot identify a handler.
+
+Every new assignment creates a different publication, even when the provider, event name and metadata stay the same. `binding.call(method, args).await` checks identity on first poll. Handle `error.source().is::<StaleRpcBinding>()` separately from a method error. Rebind explicitly only when the work can target a new provider. An in-flight call keeps its original handler, and an idle binding holds no guest or runtime resources alive.
+
 ## Intentional Divergences from cordis v4
 
 These are deliberate design choices; do not change them back to TS behavior:

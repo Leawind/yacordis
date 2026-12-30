@@ -25,7 +25,7 @@ pub(crate) struct Publication {
     pub(crate) data: Arc<dyn Any + Send + Sync>,
     // An RPC endpoint must outlive the effect that wrote the metadata and
     // retire with that value, including when replaced by an ordinary write.
-    _endpoint: Option<Box<events::Subscription>>,
+    pub(crate) endpoint: Option<Box<events::RpcEndpoint>>,
 }
 
 pub(crate) enum Write {
@@ -114,7 +114,7 @@ pub(crate) fn set(
     let ty = value.as_ref().type_id();
     let previous = binding.value.swap(Some(Arc::new(Publication {
         data: value,
-        _endpoint: endpoint,
+        endpoint,
     })));
     let recheck = inner.is_ready()
         && (binding.check.get().is_some()

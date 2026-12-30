@@ -96,6 +96,127 @@ fn emitter_views_preserve_the_caller_through_listeners_and_middleware() {
 }
 
 #[test]
+fn rpc_binding_tracks_a_publication_even_when_the_same_handler_is_reused() {
+    let root = Context::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handler = Arc::new(RpcService::new(
+        "calc",
+        Arc::new(|caller, _, args| {
+            Box::pin(async move { Ok(json!([caller.get::<u32>("tenant").as_deref(), args])) })
+        }),
+    ));
+    let retained = handler.clone();
+    let owner = root
+        .provide(&["calc"], move |ctx| {
+            ctx.set("calc", retained.clone())?;
+            tx.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let publisher = rx.try_recv().unwrap();
+    let caller = root.isolate("tenant");
+    let tenant = caller
+        .provide(&["tenant"], |c| {
+            c.set("tenant", Arc::new(42u32))?;
+            Ok(())
+        })
+        .unwrap();
+    let binding = caller.bind_rpc("calc").unwrap();
+    assert!(binding.is_current());
+    assert_eq!(
+        block_on(binding.call("get", json!(1))).unwrap(),
+        json!([42, 1])
+    );
+
+    let deferred = binding.call("get", Value::Null);
+    publisher.set("calc", handler).unwrap();
+    assert!(!binding.is_current());
+    let err = block_on(deferred).unwrap_err();
+    assert!(err.source().is::<StaleRpcBinding>());
+    let next = caller.bind_rpc("calc").unwrap();
+    assert!(next.is_current());
+    owner.dispose();
+    assert!(!next.is_current());
+    assert!(caller.bind_rpc("calc").is_none());
+    tenant.dispose();
+}
+
+#[test]
+fn idle_rpc_binding_retains_neither_runtime_nor_handler() {
+    let marker = Arc::new(());
+    let weak = Arc::downgrade(&marker);
+    let binding = {
+        let root = Context::new();
+        root.provide(&["identity"], move |ctx| {
+            let witness = marker.clone();
+            ctx.set_rpc(
+                "identity",
+                Arc::new(move |_, _, _| {
+                    let _ = &witness;
+                    Box::pin(async { Ok(Value::Null) })
+                }),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        root.bind_rpc("identity").unwrap()
+    };
+    assert!(weak.upgrade().is_none());
+    assert!(!binding.is_current());
+}
+
+#[test]
+fn bound_rpc_targets_only_its_own_hook_and_releases_it_during_replacement() {
+    let root = Context::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = root
+        .provide(&["echo", "raw"], move |ctx| {
+            let meta = json!({"$rpc": {"event": "shared"}});
+            ctx.set("raw", Arc::new(meta.clone()))?;
+            ctx.set_rpc_event(
+                "echo",
+                meta,
+                |_, _| Some(json!("old")),
+                |_, _| async { std::future::pending().await },
+            )?;
+            tx.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let publisher = rx.try_recv().unwrap();
+    assert!(root.bind_rpc("raw").is_none());
+    let original = root.bind_rpc("echo").unwrap();
+    let mut suspended = std::pin::pin!(original.call("get", Value::Null));
+    assert!(
+        suspended
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    publisher
+        .set_rpc_event(
+            "echo",
+            json!({"$rpc": {"event": "shared"}}),
+            |_, _| Some(json!("new")),
+            |_, _| async { Some(json!({"ok": true, "value": "new"})) },
+        )
+        .unwrap();
+    assert_eq!(root.bail("shared", &Value::Null), Some(json!("new")));
+    assert!(!original.is_current());
+    let replacement = root.bind_rpc("echo").unwrap();
+    // A normal event listener may answer before the service on this channel.
+    let first = root
+        .on_prepend("shared", |_, _| Some(json!({"ok": true, "value": "other"})))
+        .unwrap();
+    assert_eq!(
+        block_on(replacement.call("get", Value::Null)).unwrap(),
+        "new"
+    );
+    first.dispose();
+    owner.dispose();
+}
+
+#[test]
 fn rpc_listeners_using_the_same_event_are_filtered_by_the_service_label() {
     let root = Context::new();
     let label = IsolateLabel::new();

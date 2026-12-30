@@ -823,6 +823,7 @@ impl Context {
     ///
     /// Resolves both native [`Context::set_rpc`] services and `$rpc`-backed
     /// cross-language services (such as `@yacordis/sdk`'s `setRpc`).
+    /// Use [`Self::bind_rpc`] to reject calls after a service is replaced.
     pub async fn call_rpc(
         &self,
         service: &str,
@@ -840,20 +841,11 @@ impl Context {
                 .and_then(Value::as_str)
             {
                 let payload = serde_json::json!({ "method": method, "args": args });
-                let reply = self.serial(event, &payload).await.ok_or_else(|| {
-                    ComponentError::new(format!(
-                        "rpc service `{service}` did not respond to `{method}`"
-                    ))
-                })?;
-                if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-                    return Ok(reply.get("value").cloned().unwrap_or(Value::Null));
-                }
-                let message = reply
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("rpc call `{service}.{method}` failed"));
-                return Err(ComponentError::new(message));
+                return crate::service::rpc_result(
+                    service,
+                    &method,
+                    self.serial(event, &payload).await,
+                );
             }
         }
         Err(ComponentError::new(format!(
