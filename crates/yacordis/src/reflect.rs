@@ -18,7 +18,7 @@ use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::CordisError;
 use crate::events;
 use crate::fiber::{Fiber, InterceptValue, ServiceImpl, drive_ops};
-use crate::isolate::{IsolateLabel, IsolateMap, ServiceKey, ServiceKeyRef, ServiceLookup};
+use crate::isolate::{IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup};
 use crate::service::InterceptableService;
 
 pub(crate) struct Publication {
@@ -129,7 +129,7 @@ pub(crate) fn set(
         ctx.notify_service(name);
     }
     if ready {
-        events::emit_publication(core, &ctx.isolate, name);
+        events::emit_publication(ctx, name);
     }
     Ok(())
 }
@@ -186,6 +186,12 @@ fn resolve_declared(ctx: &Context, own: &Fiber, name: &str) -> Option<Arc<Servic
 pub(crate) fn resolve(core: &Arc<Core>, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> {
     let own = ctx.fiber.upgrade()?;
     let label = ctx.isolate_label(name);
+    if ctx.registry_view {
+        let slot = core.store_impl(name, label)?;
+        return (own.state() != crate::fiber::FiberState::Disposed
+            && slot.owner.upgrade()?.is_ready())
+        .then_some(slot);
+    }
     if own.has_provisions() {
         if let Some(impl_) = own.resolve_own_impl(name, label) {
             return Some(impl_);
@@ -473,14 +479,10 @@ fn apply_intercepts(
 /// Activation and withdrawal affect both dependency readiness and the
 /// publication visible to observers. A manual readiness check only affects
 /// the former.
-pub(crate) fn notify_publications(
-    core: &Arc<Core>,
-    isolate: &IsolateMap,
-    touched: &[(String, IsolateLabel)],
-) {
-    notify(core, isolate, touched);
+pub(crate) fn notify_publications(ctx: &Context, touched: &[(String, IsolateLabel)]) {
+    notify(ctx, touched);
     for (name, _) in touched {
-        events::emit_publication(core, isolate, name);
+        events::emit_publication(ctx, name);
     }
 }
 
@@ -488,7 +490,8 @@ pub(crate) fn notify_publications(
 /// `(name, label)` services, drive their activation transitions, and
 /// announce each change on `internal/service`. Fibers in other isolation
 /// groups are never disturbed.
-pub(crate) fn notify(core: &Arc<Core>, isolate: &IsolateMap, touched: &[(String, IsolateLabel)]) {
+pub(crate) fn notify(ctx: &Context, touched: &[(String, IsolateLabel)]) {
+    let core = &ctx.core;
     // Activation changes readiness without replacing the implementation.
     // Invalidate observations made before that transition, including those
     // suspended in a user-supplied check on another dependency.
@@ -525,7 +528,7 @@ pub(crate) fn notify(core: &Arc<Core>, isolate: &IsolateMap, touched: &[(String,
     drive_ops(ops);
 
     for (name, _) in touched {
-        events::emit_service(core, isolate, name);
+        events::emit_service(ctx, name);
     }
 
     // Service availability changed: pending fibers may now form (or

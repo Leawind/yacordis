@@ -157,6 +157,9 @@ pub struct Context {
     /// collected, without keeping the fiber alive.
     pub(crate) fiber_id: u64,
     pub(crate) isolate: IsolateMap,
+    /// Registry observers see ready publications, never an execution's
+    /// private loading or teardown slots. The emitter still owns effects.
+    pub(crate) registry_view: bool,
     /// Explicit enclosing effect batch collecting nested registrations across
     /// `.await` points and threads.
     pub(crate) scope: Option<EffectHandle>,
@@ -173,6 +176,7 @@ pub(crate) struct WeakContext {
     pub(crate) fiber: Weak<Fiber>,
     fiber_id: u64,
     isolate: IsolateMap,
+    registry_view: bool,
     scope: Option<WeakEffectHandle>,
     caller: Option<Arc<WeakContext>>,
 }
@@ -184,6 +188,7 @@ impl WeakContext {
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
             isolate: self.isolate.clone(),
+            registry_view: self.registry_view,
             scope: self.scope.as_ref().and_then(WeakEffectHandle::upgrade),
             caller: self.caller.as_deref().and_then(Self::upgrade).map(Arc::new),
         })
@@ -197,6 +202,7 @@ impl Context {
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
             isolate: self.isolate.clone(),
+            registry_view: self.registry_view,
             scope: self.scope.as_ref().map(EffectHandle::downgrade),
             caller: self.caller().map(|ctx| Arc::new(ctx.downgrade())),
         }
@@ -212,6 +218,7 @@ impl Context {
             fiber_id,
             core,
             isolate: IsolateMap::default(),
+            registry_view: false,
             scope: None,
             caller: None,
         }
@@ -227,6 +234,7 @@ impl Context {
             fiber_id,
             core,
             isolate: IsolateMap::default(),
+            registry_view: false,
             scope: None,
             caller: None,
         }
@@ -239,6 +247,7 @@ impl Context {
             fiber: Arc::downgrade(&self.core.root),
             fiber_id: self.core.root.id(),
             isolate: IsolateMap::default(),
+            registry_view: false,
             scope: None,
             caller: None,
         }
@@ -287,6 +296,7 @@ impl Context {
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
             isolate: self.isolate.isolated(name, label),
+            registry_view: self.registry_view,
             scope: self.scope.clone(),
             caller: self.caller.clone(),
         }
@@ -298,6 +308,7 @@ impl Context {
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
             isolate: self.isolate.clone(),
+            registry_view: self.registry_view,
             scope: Some(handle),
             caller: self.caller.clone(),
         }
@@ -311,6 +322,7 @@ impl Context {
             fiber: self.fiber.clone(),
             fiber_id: self.fiber_id,
             isolate: self.isolate.clone(),
+            registry_view: self.registry_view,
             scope: self.scope.clone(),
             caller: Some(Arc::new(caller)),
         }
@@ -770,11 +782,7 @@ impl Context {
     /// internal readiness change (for example, a connection recovering).
     /// A changed [`Service::check`] result can start or stop consumers.
     pub fn notify_service(&self, name: &str) {
-        crate::reflect::notify(
-            &self.core,
-            &self.isolate,
-            &[(name.to_owned(), self.isolate_label(name))],
-        );
+        crate::reflect::notify(self, &[(name.to_owned(), self.isolate_label(name))]);
     }
 
     /// Set a declared async RPC service whose methods receive
@@ -887,8 +895,13 @@ impl Context {
     ///   of any type. It does not trigger dependency re-evaluation.
     ///
     /// Treat `publication` as an invalidation. A listener can itself
-    /// replace a value. Use [`Self::bind_service`] on the dispatch context
-    /// to read the current publication, or detect its absence.
+    /// replace a value. Use [`Self::bind_service`] to read the current
+    /// publication or detect its absence.
+    ///
+    /// The dispatch context preserves the notifying fiber, its intercepts
+    /// and effect scope. It reads only ready registry entries, including
+    /// during loading and teardown. Bind through the host's own context
+    /// when future calls should carry the host's identity.
     pub fn service_events(&self) -> events::EventEmitter {
         events::EventEmitter::from_bus(self, self.core.service_events.clone(), "ctx[services]")
     }

@@ -126,6 +126,65 @@ fn service_notification_reads_the_announced_group_and_only_ready_values() {
 }
 
 #[test]
+fn registry_dispatch_uses_the_emitters_identity_intercepts_and_effect_lifetime() {
+    let root = Context::new();
+    let (send, seen) = std::sync::mpsc::channel();
+    for event in ["service", "publication"] {
+        let send = send.clone();
+        root.service_events()
+            .on(event, move |ctx, args| {
+                let value = ctx.bind_service("database").and_then(|b| b.get::<Value>());
+                let attached = ctx.on(event, |_, _| Some(json!(true))).is_ok();
+                send.send((
+                    event,
+                    ctx.fiber().id(),
+                    ctx.caller().map(Context::is_root),
+                    args.clone(),
+                    value,
+                    attached,
+                ))
+                .unwrap();
+                None
+            })
+            .unwrap();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = root
+        .provide(&["database"], move |ctx| {
+            ctx.intercept("database", json!({"view": "publisher"}))?;
+            ctx.set("database", Arc::new(json!({"n": 1})))?;
+            tx.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let writer = rx.try_recv().unwrap().with_caller(root.clone());
+    writer.notify_service("database");
+    writer.set("database", Arc::new(json!({"n": 2}))).unwrap();
+    for (event, caller, n) in [
+        ("service", None, 1),
+        ("publication", None, 1),
+        ("service", Some(true), 1),
+        ("publication", Some(true), 2),
+    ] {
+        let (kind, id, source, args, value, attached) = seen.try_recv().unwrap();
+        assert_eq!((kind, id, source), (event, owner.id(), caller));
+        assert!(attached);
+        if event == "service" {
+            assert_eq!(args, json!(["database", {"n": n}]));
+        }
+        assert_eq!(*value.unwrap(), json!({"n": n, "view": "publisher"}));
+        assert_eq!(root.bail(event, &Value::Null), Some(json!(true)));
+    }
+    owner.dispose();
+    for name in ["service", "publication"] {
+        let (kind, id, _, _, value, attached) = seen.try_recv().unwrap();
+        assert_eq!((kind, id), (name, owner.id()));
+        assert!(value.is_none() && !attached);
+        assert_eq!(root.bail(name, &Value::Null), None);
+    }
+}
+
+#[test]
 fn isolated_subtrees_get_their_own_service_instances() {
     let ctx = Context::new();
 

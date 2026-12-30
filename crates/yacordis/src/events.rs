@@ -2686,6 +2686,7 @@ fn root_ctx(core: &Arc<Core>) -> Context {
         fiber: core.root_weak(),
         fiber_id: core.root.id(),
         isolate: IsolateMap::default(),
+        registry_view: false,
         scope: None,
         caller: None,
     }
@@ -2807,9 +2808,9 @@ pub(crate) fn emit_status(core: &Arc<Core>, fiber: &Fiber, old: crate::fiber::Fi
 /// whose registering context shares the touched service's isolation group
 /// observe the event — the same per-group visibility as resolution
 /// itself (upstream dispatches with an equivalent filter).
-pub(crate) fn emit_service(core: &Arc<Core>, isolate: &IsolateMap, name: &str) {
-    emit_service_event(core, isolate, name, HOST_SERVICE, |ctx| {
-        let value = crate::reflect::resolve(core, ctx, name)
+pub(crate) fn emit_service(ctx: &Context, name: &str) {
+    emit_service_event(ctx, name, HOST_SERVICE, |ctx| {
+        let value = crate::reflect::resolve(&ctx.core, ctx, name)
             .and_then(|slot| slot.get_value())
             .and_then(|value| value.downcast::<Value>().ok());
         json!([name, value.as_deref()])
@@ -2818,33 +2819,33 @@ pub(crate) fn emit_service(core: &Arc<Core>, isolate: &IsolateMap, name: &str) {
 
 /// Invalidate cached publications without retaining their values or
 /// endpoints. Observers re-read the current binding even on nested emits.
-pub(crate) fn emit_publication(core: &Arc<Core>, isolate: &IsolateMap, name: &str) {
-    emit_service_event(core, isolate, name, HOST_PUBLICATION, |_| json!([name]));
+pub(crate) fn emit_publication(ctx: &Context, name: &str) {
+    emit_service_event(ctx, name, HOST_PUBLICATION, |_| json!([name]));
 }
 
 fn emit_service_event(
-    core: &Arc<Core>,
-    isolate: &IsolateMap,
+    emitter: &Context,
     name: &str,
     event: &str,
     args: impl FnOnce(&Context) -> Value,
 ) {
-    let Some(hooks) = core.service_events.snapshot(event) else {
+    let bus = &emitter.core.service_events;
+    let Some(hooks) = bus.snapshot(event) else {
         return;
     };
-    let label = isolate.label(name);
+    let label = emitter.isolate_label(name);
     if !hooks.iter().any(|hook| hook.isolate.label(name) == label) {
         return;
     }
     let ctx = Context {
-        isolate: isolate.clone(),
-        ..root_ctx(core)
+        registry_view: true,
+        ..emitter.clone()
     };
     let args = args(&ctx);
     let payload = EventPayload::from_json(&args);
     for hook in hooks.iter() {
         if hook.isolate.label(name) == label {
-            let _ = call_hook(&core.service_events, event, hook, &ctx, &payload);
+            let _ = call_hook(bus, event, hook, &ctx, &payload);
         }
     }
 }

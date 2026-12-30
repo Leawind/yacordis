@@ -1506,6 +1506,7 @@ impl Fiber {
                 .expect("a live fiber carries its own weak handle"),
             fiber_id: self.id,
             isolate: self.isolate.clone(),
+            registry_view: false,
             scope: None,
             caller: None,
         }
@@ -2347,7 +2348,7 @@ impl Fiber {
                 self.settle_signal.notify_all();
                 events::emit_status(core, self, FiberState::Loading);
                 if !provided.is_empty() {
-                    crate::reflect::notify_publications(core, &self.isolate, &provided);
+                    crate::reflect::notify_publications(&self.ctx(), &provided);
                 }
                 drive_ops(self.refresh());
                 return;
@@ -2484,7 +2485,7 @@ impl Fiber {
         crate::work::drain_fiber_works_async(self).await;
         let touched = crate::reflect::withdraw_provisions(core, &provisions);
         if !touched.is_empty() {
-            crate::reflect::notify_publications(core, &self.isolate, &touched);
+            crate::reflect::notify_publications(&self.ctx(), &touched);
         }
         for provision in &provisions {
             provision.wait_for_dependents_async().await;
@@ -2506,7 +2507,7 @@ impl Fiber {
         // views, and the provider's disposers run only after that cleanup.
         let touched = crate::reflect::withdraw_provisions(core, &provisions);
         if !touched.is_empty() {
-            crate::reflect::notify_publications(core, &self.isolate, &touched);
+            crate::reflect::notify_publications(&self.ctx(), &touched);
         }
         // Wait until every execution that committed one of these provisions
         // has finished its cleanup, including consumers that have already
