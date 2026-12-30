@@ -23,14 +23,28 @@ use crate::context::Context;
 /// surrounding effect or fiber is reverted.
 pub struct Disposable(Callback);
 
+// SAFETY: `Disposable::new` requires `F: FnOnce() + Send + 'static` and
+// `Disposable` owns its single-use callback exclusively until `into_raw` or
+// `Drop`.
+unsafe impl Send for Disposable {}
+
 impl Disposable {
     /// Wrap a cleanup closure.
     pub fn new<F: FnOnce() + Send + 'static>(f: F) -> Self {
         Self(erase_oneshot(f, disposer_trampoline::<F>))
     }
 
-    pub(crate) fn into_raw(self) -> Callback {
-        self.0
+    pub(crate) fn into_raw(mut self) -> Callback {
+        std::mem::replace(&mut self.0, Callback::NULL)
+    }
+}
+
+impl Drop for Disposable {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.0.drop_fn.take() {
+            // SAFETY: `self.0.user_data` is owned by `Disposable` and dropped once.
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe { drop_fn(self.0.user_data) }));
+        }
     }
 }
 
@@ -93,17 +107,17 @@ where
 unsafe extern "C" fn drop_shared<F>(user_data: *mut c_void) {
     // SAFETY: produced by `erase_shared` for the matching type; called
     // exactly once by the host.
-    unsafe {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         drop(Box::from_raw(user_data.cast::<F>()));
-    }
+    }));
 }
 
 unsafe extern "C" fn drop_oneshot<F>(user_data: *mut c_void) {
     // SAFETY: produced by `erase_oneshot` for the matching state type;
     // called exactly once by the host.
-    unsafe {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         drop(Box::from_raw(user_data.cast::<OneShot<F>>()));
-    }
+    }));
 }
 
 /// # Safety
@@ -139,15 +153,21 @@ unsafe fn take_oneshot<F>(state_ptr: *mut c_void, run: impl FnOnce(F) -> i32) ->
 }
 
 fn write_json(env: *const HostVTable, out: *mut RawBuffer, value: &Value) {
+    if out.is_null() {
+        return;
+    }
     let bytes = serde_json::to_vec(value).unwrap_or_default();
-    // SAFETY: the host always passes a valid out-pointer.
+    // SAFETY: `out` was verified non-null above.
     unsafe {
         *out = buffer::buffer_from_vec_with(env, bytes);
     }
 }
 
 fn write_error_message(env: *const HostVTable, out: *mut RawBuffer, message: &str) {
-    // SAFETY: the host always passes a valid out-pointer.
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: `out` was verified non-null above.
     unsafe {
         *out = buffer::buffer_from_slice_with(env, message.as_bytes());
     }
@@ -303,16 +323,20 @@ where
             let context = Context::from_raw(env, ctx);
             match f(&context) {
                 Ok(disposers) => {
-                    let callbacks: Vec<Callback> =
-                        disposers.into_iter().map(Disposable::into_raw).collect();
-                    let len = callbacks.len();
-                    let ptr = buffer::alloc_buffer_with(env, len * std::mem::size_of::<Callback>())
-                        as *mut Callback;
-                    if len > 0 {
-                        std::ptr::copy_nonoverlapping(callbacks.as_ptr(), ptr, len);
+                    let len = disposers.len();
+                    if len > 0 && !out_callbacks.is_null() {
+                        let ptr =
+                            buffer::alloc_buffer_with(env, len * std::mem::size_of::<Callback>())
+                                .cast::<Callback>();
+                        if !ptr.is_null() {
+                            let callbacks: Vec<Callback> =
+                                disposers.into_iter().map(Disposable::into_raw).collect();
+                            std::ptr::copy_nonoverlapping(callbacks.as_ptr(), ptr, len);
+                            *out_callbacks = RawCallbacks { ptr, len };
+                        }
+                    } else if !out_callbacks.is_null() {
+                        *out_callbacks = RawCallbacks::EMPTY;
                     }
-                    // SAFETY: the host always passes a valid out-pointer.
-                    *out_callbacks = RawCallbacks { ptr, len };
                     2
                 }
                 Err(err) => {
@@ -335,7 +359,10 @@ extern "C" fn work_trampoline<F>(
 where
     F: Fn(u64, &'static HostVTable) -> Result<Value, String> + Send + Sync + 'static,
 {
-    // SAFETY: the host passes the process-static vtable pointer.
+    if env.is_null() {
+        return CODE_PANIC;
+    }
+    // SAFETY: `env` was checked non-null and is the host's static vtable pointer.
     let env_ref: &'static HostVTable = unsafe { &*env };
     unsafe {
         with_shared::<F>(user_data, |f| match f(ctx, env_ref) {
@@ -568,5 +595,317 @@ mod tests {
         );
         let callback = Arc::try_unwrap(callback).ok().expect("sole owner");
         drop_callback(&callback.0);
+    }
+
+    #[test]
+    fn dropping_disposable_without_into_raw_frees_state() {
+        use std::sync::atomic::AtomicBool;
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Flag(Arc::clone(&dropped));
+        let d = Disposable::new(move || {
+            let _ = &flag;
+        });
+        drop(d);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn effect_setup_handles_empty_multiple_error_reuse_panic_and_null_out() {
+        let empty = Callback::effect_setup(|_| Ok(Vec::new()));
+        let (code, _, cbs) = invoke(&empty, &json!(null));
+        assert_eq!(code, 2);
+        assert!(cbs.ptr.is_null());
+        assert_eq!(cbs.len, 0);
+        let (reused, _, _) = invoke(&empty, &json!(null));
+        assert_eq!(reused, CODE_REUSED);
+        drop_callback(&empty);
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let multi = Callback::effect_setup({
+            let runs = Arc::clone(&runs);
+            move |_| {
+                let r1 = Arc::clone(&runs);
+                let r2 = Arc::clone(&runs);
+                Ok(vec![
+                    Disposable::new(move || {
+                        r1.fetch_add(1, Ordering::SeqCst);
+                    }),
+                    Disposable::new(move || {
+                        r2.fetch_add(10, Ordering::SeqCst);
+                    }),
+                ])
+            }
+        });
+        let (code, _, cbs) = invoke(&multi, &json!(null));
+        assert_eq!(code, 2);
+        assert_eq!(cbs.len, 2);
+        let slice = unsafe { std::slice::from_raw_parts(cbs.ptr, cbs.len) };
+        for cb in slice {
+            let (c, _, _) = invoke(cb, &json!(null));
+            assert_eq!(c, 0);
+            drop_callback(cb);
+        }
+        buffer::free_buffer(RawBuffer {
+            ptr: cbs.ptr.cast::<u8>(),
+            len: cbs.len * std::mem::size_of::<Callback>(),
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 11);
+        drop_callback(&multi);
+
+        let err_cb = Callback::effect_setup(|_| Err("setup failed".into()));
+        let (code, out, _) = invoke(&err_cb, &json!(null));
+        assert_eq!(code, 3);
+        assert_eq!(buffer::buffer_to_string(out), "setup failed");
+        buffer::free_buffer(out);
+        drop_callback(&err_cb);
+
+        let panic_cb = Callback::effect_setup(|_| panic!("setup boom"));
+        let (code, _, _) = invoke(&panic_cb, &json!(null));
+        assert_eq!(code, CODE_PANIC);
+        drop_callback(&panic_cb);
+
+        let null_out = Callback::effect_setup(|_| Ok(vec![Disposable::new(|| {})]));
+        let invoke_fn = null_out.invoke.unwrap();
+        let code = unsafe {
+            invoke_fn(
+                null_out.user_data,
+                std::ptr::null(),
+                0,
+                RawSlice::EMPTY,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(code, 2);
+        drop_callback(&null_out);
+    }
+
+    #[test]
+    fn work_fn_maps_ok_err_panic_and_rejects_null_env() {
+        use crate::abi::{ABI_VERSION, AsyncCallback, HostVTable, RawFuture};
+        unsafe extern "C" fn dummy_alloc(len: usize) -> *mut u8 {
+            buffer::alloc_buffer(len)
+        }
+        unsafe extern "C" fn dummy_free(buf: RawBuffer) {
+            buffer::free_buffer(buf);
+        }
+        unsafe extern "C" fn dummy_err(_: *mut RawBuffer) -> bool {
+            false
+        }
+        unsafe extern "C" fn dummy_log(_: u64, _: i32, _: RawSlice, _: RawSlice) {}
+        unsafe extern "C" fn dummy_reg(_: u64, _: RawSlice, _: Callback) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_handle(_: u64) -> i32 {
+            0
+        }
+        unsafe extern "C" fn dummy_set(_: u64, _: RawSlice, _: RawSlice) -> i32 {
+            0
+        }
+        unsafe extern "C" fn dummy_get(_: u64, _: RawSlice, _: *mut RawBuffer) -> bool {
+            false
+        }
+        unsafe extern "C" fn dummy_has(_: u64, _: RawSlice) -> bool {
+            false
+        }
+        unsafe extern "C" fn dummy_emit(_: u64, _: RawSlice, _: RawSlice) {}
+        unsafe extern "C" fn dummy_bail(
+            _: u64,
+            _: RawSlice,
+            _: RawSlice,
+            _: *mut RawBuffer,
+        ) -> bool {
+            false
+        }
+        unsafe extern "C" fn dummy_comp(_: u64, _: RawSlice, _: Callback, _: RawSlice) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_work(_: u64, _: RawSlice, _: Callback, _: Callback) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_blob(_: u64, _: usize, _: *mut RawBuffer) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_open(_: u64, _: u64, _: *mut RawBuffer) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_fut(_: u64, _: RawSlice, _: RawSlice) -> RawFuture {
+            RawFuture::EMPTY
+        }
+        unsafe extern "C" fn dummy_sleep(_: u64, _: u64) -> RawFuture {
+            RawFuture::EMPTY
+        }
+        unsafe extern "C" fn dummy_on_async(_: u64, _: RawSlice, _: AsyncCallback) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_spawn(_: u64, _: RawSlice, _: RawFuture) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_eff_async(_: u64, _: RawSlice, _: AsyncCallback) -> RawFuture {
+            RawFuture::EMPTY
+        }
+        unsafe extern "C" fn dummy_rpc(_: u64, _: RawSlice, _: RawSlice, _: RawSlice) -> RawFuture {
+            RawFuture::EMPTY
+        }
+        static VTABLE: HostVTable = HostVTable {
+            abi_version: ABI_VERSION,
+            alloc_buffer: dummy_alloc,
+            free_buffer: dummy_free,
+            take_last_error: dummy_err,
+            log: dummy_log,
+            effect: dummy_reg,
+            on: dummy_reg,
+            once: dummy_reg,
+            dispose_handle: dummy_handle,
+            set: dummy_set,
+            intercept: dummy_set,
+            get: dummy_get,
+            has: dummy_has,
+            emit: dummy_emit,
+            bail: dummy_bail,
+            component: dummy_comp,
+            fiber_dispose: dummy_handle,
+            run_blocking: dummy_work,
+            work_cancelled: dummy_handle,
+            work_cancel: dummy_handle,
+            blob_alloc: dummy_blob,
+            work_blob_alloc: dummy_blob,
+            blob_open: dummy_open,
+            blob_release: dummy_handle,
+            work_blob_open: dummy_open,
+            serial_async: dummy_fut,
+            parallel_async: dummy_fut,
+            sleep_async: dummy_sleep,
+            on_async: dummy_on_async,
+            spawn_future: dummy_spawn,
+            effect_async: dummy_eff_async,
+            call_rpc_async: dummy_rpc,
+        };
+
+        let ok = Callback::work_fn(|tok, _| Ok(json!({ "tok": tok })));
+        let (code, _, _) = invoke(&ok, &json!(null));
+        assert_eq!(code, CODE_PANIC);
+        let mut out = RawBuffer::EMPTY;
+        let mut cbs = RawCallbacks::EMPTY;
+        let code = unsafe {
+            (ok.invoke.unwrap())(
+                ok.user_data,
+                &VTABLE,
+                99,
+                RawSlice::EMPTY,
+                &mut out,
+                &mut cbs,
+            )
+        };
+        assert_eq!(code, 1);
+        assert_eq!(buffer::buffer_to_json(out), Some(json!({ "tok": 99 })));
+        buffer::free_buffer(out);
+        drop_callback(&ok);
+
+        let err = Callback::work_fn(|_, _| Err("work err".into()));
+        let mut out = RawBuffer::EMPTY;
+        let code = unsafe {
+            (err.invoke.unwrap())(
+                err.user_data,
+                &VTABLE,
+                1,
+                RawSlice::EMPTY,
+                &mut out,
+                &mut cbs,
+            )
+        };
+        assert_eq!(code, 3);
+        assert_eq!(buffer::buffer_to_string(out), "work err");
+        buffer::free_buffer(out);
+        drop_callback(&err);
+
+        let boom = Callback::work_fn(|_, _| panic!("work boom"));
+        let code = unsafe {
+            (boom.invoke.unwrap())(
+                boom.user_data,
+                &VTABLE,
+                1,
+                RawSlice::EMPTY,
+                &mut out,
+                &mut cbs,
+            )
+        };
+        assert_eq!(code, CODE_PANIC);
+        drop_callback(&boom);
+    }
+
+    #[test]
+    fn apply_panic_listener_none_and_empty_or_malformed_args() {
+        let apply_boom = Callback::apply(|_, _| panic!("apply boom"));
+        let (code, _, _) = invoke(&apply_boom, &json!({}));
+        assert_eq!(code, CODE_PANIC);
+        drop_callback(&apply_boom);
+
+        let echo = Callback::listener(|_, payload| {
+            if payload.is_null() {
+                None
+            } else {
+                Some(payload.clone())
+            }
+        });
+        let invoke_fn = echo.invoke.unwrap();
+        let mut out = RawBuffer::EMPTY;
+        let mut cbs = RawCallbacks::EMPTY;
+        assert_eq!(
+            unsafe {
+                invoke_fn(
+                    echo.user_data,
+                    std::ptr::null(),
+                    0,
+                    RawSlice::EMPTY,
+                    &mut out,
+                    &mut cbs,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                invoke_fn(
+                    echo.user_data,
+                    std::ptr::null(),
+                    0,
+                    RawSlice::from_bytes(b"{bad json"),
+                    &mut out,
+                    &mut cbs,
+                )
+            },
+            0
+        );
+        drop_callback(&echo);
+    }
+
+    #[test]
+    fn drop_shared_and_oneshot_catch_panicking_drop() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("drop boom");
+            }
+        }
+        let guard1 = PanicOnDrop;
+        let shared = Callback::listener(move |_, _| {
+            let _ = &guard1;
+            None
+        });
+        drop_callback(&shared);
+
+        let guard2 = PanicOnDrop;
+        let oneshot = Disposable::new(move || {
+            let _ = &guard2;
+        })
+        .into_raw();
+        drop_callback(&oneshot);
     }
 }

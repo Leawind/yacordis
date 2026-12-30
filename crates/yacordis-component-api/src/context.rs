@@ -704,9 +704,23 @@ pub enum LogLevel {
 }
 
 /// Handle that removes a listener when disposed.
+#[derive(Clone)]
 pub struct ListenerHandle {
     env: *const HostVTable,
     id: u64,
+}
+
+// SAFETY: `HostVTable` is a static immutable function-pointer table and host
+// handles are thread-safe.
+unsafe impl Send for ListenerHandle {}
+unsafe impl Sync for ListenerHandle {}
+
+impl std::fmt::Debug for ListenerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListenerHandle")
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 impl ListenerHandle {
@@ -727,9 +741,23 @@ impl ListenerHandle {
 }
 
 /// Handle that disposes an effect early.
+#[derive(Clone)]
 pub struct EffectHandle {
     env: *const HostVTable,
     id: u64,
+}
+
+// SAFETY: `HostVTable` is a static immutable function-pointer table and host
+// handles are thread-safe.
+unsafe impl Send for EffectHandle {}
+unsafe impl Sync for EffectHandle {}
+
+impl std::fmt::Debug for EffectHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectHandle")
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 impl EffectHandle {
@@ -1093,6 +1121,67 @@ mod tests {
             .run_blocking("work", |_| Ok(json!(null)), |_, _| {})
             .expect_err("mock run_blocking returns 0");
         assert_eq!(err, "detailed host failure");
+        OUTPUTS.with_borrow(|outputs| assert!(outputs.is_empty()));
+        HOST_ALLOCS.with_borrow(|allocs| assert!(allocs.is_empty()));
+    }
+
+    #[test]
+    fn async_wrappers_handles_caller_and_work_token_behave_cleanly() {
+        use std::future::Future;
+        use std::task::{Context as TaskContext, Poll, Waker};
+
+        fn poll_once<F: Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let mut cx = TaskContext::from_waker(Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => v,
+                Poll::Pending => panic!("expected immediate Ready"),
+            }
+        }
+        fn assert_send_sync<T: Send + Sync + Clone + std::fmt::Debug>() {}
+        assert_send_sync::<super::ListenerHandle>();
+        assert_send_sync::<super::EffectHandle>();
+
+        let ctx = Context::from_raw(&HOST, 7);
+        assert!(ctx.caller().is_none());
+        let with_caller = Context::for_listener(7, &Context::from_raw(&HOST, 99));
+        assert_eq!(with_caller.handle(), 7);
+        let caller = with_caller.caller().expect("caller present");
+        assert_eq!(caller.get("svc"), Some(json!({ "answer": 42 })));
+        assert!(caller.has("svc"));
+
+        assert_eq!(poll_once(ctx.serial_async("evt", &json!({}))), None);
+        poll_once(ctx.parallel_async("evt", &json!({})));
+        assert!(poll_once(ctx.sleep(10)));
+        let lh = ctx
+            .on_async("evt", |_, _| async { None })
+            .expect("on_async");
+        lh.clone().dispose().expect("dispose listener");
+        assert!(format!("{lh:?}").contains("ListenerHandle"));
+        assert_eq!(ctx.spawn("task", async {}).expect("spawn"), 1);
+        assert!(poll_once(ctx.effect_async("eff", |_| async { Ok(Vec::new()) })).is_err());
+        assert_eq!(
+            poll_once(ctx.call_rpc_async("svc", "m", &json!({}))),
+            Ok(Value::Null)
+        );
+
+        let token = super::WorkToken { raw: 1, env: &HOST };
+        assert!(!token.is_cancelled());
+        assert!(token.blob(4).is_none());
+        assert_eq!(ctx.last_error("fallback"), "fallback");
+
+        // Error-returning vtable exercises EffectHandle::dispose failure and RPC errors.
+        static FAIL_HOST: HostVTable = HostVTable {
+            dispose_handle: declined,
+            ..HOST
+        };
+        let fail_ctx = Context::from_raw(&FAIL_HOST, 7);
+        let lh_fail = fail_ctx.on("evt", |_, _| None).expect("listener");
+        assert!(lh_fail.dispose().is_err());
+        let eh_fail = fail_ctx.effect("eff", |_| Ok(Vec::new())).expect("effect");
+        assert!(eh_fail.dispose().is_err());
+        assert!(format!("{eh_fail:?}").contains("EffectHandle"));
+
         OUTPUTS.with_borrow(|outputs| assert!(outputs.is_empty()));
         HOST_ALLOCS.with_borrow(|allocs| assert!(allocs.is_empty()));
     }

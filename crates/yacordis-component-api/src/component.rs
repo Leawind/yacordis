@@ -168,3 +168,34 @@ pub trait AsyncComponent: Send + Sync + 'static {
         config: Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ComponentResult> + Send>>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_builders_and_component_error_behave_as_documented() {
+        assert!(Inject::none().is_empty());
+        let mixed = Inject::new().req("db").opt("cache");
+        assert!(!mixed.is_empty());
+        assert_eq!(mixed.required_names().collect::<Vec<_>>(), vec!["db"]);
+        assert_eq!(mixed.optional_names().collect::<Vec<_>>(), vec!["cache"]);
+        assert_eq!(
+            Inject::required(&["a", "b"])
+                .required_names()
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            Inject::optional(&["c"])
+                .optional_names()
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
+
+        let err = ComponentError::new("boom");
+        assert_eq!(err.to_string(), "boom");
+        let io_err = ComponentError::from(std::io::Error::other("io fail"));
+        assert!(io_err.to_string().contains("io fail"));
+    }
+}

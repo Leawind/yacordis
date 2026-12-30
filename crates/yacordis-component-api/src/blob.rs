@@ -241,4 +241,158 @@ mod tests {
         assert!(written.is_err(), "a published reference must reject writes");
         assert_eq!(blob.as_slice(), &bytes);
     }
+
+    #[test]
+    fn blob_rejects_invalid_raw_handles_and_releases_once() {
+        use crate::abi::{ABI_VERSION, AsyncCallback, Callback, HostVTable, RawFuture, RawSlice};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static RELEASED: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn blob_release(handle: u64) -> i32 {
+            RELEASED.store(handle, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn dummy_alloc(_: usize) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn dummy_free(_: RawBuffer) {}
+        unsafe extern "C" fn dummy_err(_: *mut RawBuffer) -> bool {
+            false
+        }
+        unsafe extern "C" fn dummy_log(_: u64, _: i32, _: RawSlice, _: RawSlice) {}
+        unsafe extern "C" fn dummy_reg(_: u64, _: RawSlice, _: Callback) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_handle(_: u64) -> i32 {
+            0
+        }
+        unsafe extern "C" fn dummy_set(_: u64, _: RawSlice, _: RawSlice) -> i32 {
+            0
+        }
+        unsafe extern "C" fn dummy_get(_: u64, _: RawSlice, _: *mut RawBuffer) -> bool {
+            false
+        }
+        unsafe extern "C" fn dummy_has(_: u64, _: RawSlice) -> bool {
+            false
+        }
+        unsafe extern "C" fn dummy_emit(_: u64, _: RawSlice, _: RawSlice) {}
+        unsafe extern "C" fn dummy_bail(
+            _: u64,
+            _: RawSlice,
+            _: RawSlice,
+            _: *mut RawBuffer,
+        ) -> bool {
+            false
+        }
+        unsafe extern "C" fn dummy_comp(_: u64, _: RawSlice, _: Callback, _: RawSlice) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_work(_: u64, _: RawSlice, _: Callback, _: Callback) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_blob(_: u64, _: usize, _: *mut RawBuffer) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_open(_: u64, _: u64, _: *mut RawBuffer) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_fut(_: u64, _: RawSlice, _: RawSlice) -> RawFuture {
+            RawFuture::EMPTY
+        }
+        unsafe extern "C" fn dummy_sleep(_: u64, _: u64) -> RawFuture {
+            RawFuture::EMPTY
+        }
+        unsafe extern "C" fn dummy_on_async(_: u64, _: RawSlice, _: AsyncCallback) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_spawn(_: u64, _: RawSlice, _: RawFuture) -> u64 {
+            0
+        }
+        unsafe extern "C" fn dummy_eff_async(_: u64, _: RawSlice, _: AsyncCallback) -> RawFuture {
+            RawFuture::EMPTY
+        }
+        unsafe extern "C" fn dummy_rpc(_: u64, _: RawSlice, _: RawSlice, _: RawSlice) -> RawFuture {
+            RawFuture::EMPTY
+        }
+        static HOST: HostVTable = HostVTable {
+            abi_version: ABI_VERSION,
+            alloc_buffer: dummy_alloc,
+            free_buffer: dummy_free,
+            take_last_error: dummy_err,
+            log: dummy_log,
+            effect: dummy_reg,
+            on: dummy_reg,
+            once: dummy_reg,
+            dispose_handle: dummy_handle,
+            set: dummy_set,
+            intercept: dummy_set,
+            get: dummy_get,
+            has: dummy_has,
+            emit: dummy_emit,
+            bail: dummy_bail,
+            component: dummy_comp,
+            fiber_dispose: dummy_handle,
+            run_blocking: dummy_work,
+            work_cancelled: dummy_handle,
+            work_cancel: dummy_handle,
+            blob_alloc: dummy_blob,
+            work_blob_alloc: dummy_blob,
+            blob_open: dummy_open,
+            blob_release,
+            work_blob_open: dummy_open,
+            serial_async: dummy_fut,
+            parallel_async: dummy_fut,
+            sleep_async: dummy_sleep,
+            on_async: dummy_on_async,
+            spawn_future: dummy_spawn,
+            effect_async: dummy_eff_async,
+            call_rpc_async: dummy_rpc,
+        };
+
+        let mut buf = [0u8; 2];
+        assert!(Blob::from_raw(std::ptr::null(), 0, RawBuffer::EMPTY, false).is_none());
+        assert!(
+            Blob::from_raw(
+                std::ptr::null(),
+                1,
+                RawBuffer {
+                    ptr: std::ptr::null_mut(),
+                    len: 0,
+                },
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            Blob::from_raw(
+                std::ptr::null(),
+                0,
+                RawBuffer {
+                    ptr: buf.as_mut_ptr(),
+                    len: 2,
+                },
+                false,
+            )
+            .is_none()
+        );
+
+        let empty = Blob::from_raw(
+            &HOST,
+            42,
+            RawBuffer {
+                ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                len: 0,
+            },
+            true,
+        )
+        .expect("zero-len dangling non-null blob");
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert!(empty.as_slice().is_empty());
+        let dbg = format!("{empty:?}");
+        assert!(dbg.contains("published: true"));
+        assert!(!dbg.contains("42"));
+        empty.release();
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 42);
+    }
 }

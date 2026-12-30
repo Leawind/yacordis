@@ -92,9 +92,17 @@ pub(crate) fn free_buffer_with(env: *const HostVTable, buffer: RawBuffer) {
 #[must_use]
 pub(crate) fn buffer_from_slice_with(env: *const HostVTable, data: &[u8]) -> RawBuffer {
     let ptr = alloc_buffer_with(env, data.len());
-    // SAFETY: `ptr` is valid for `data.len()` bytes, which `data` initializes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+    if ptr.is_null() {
+        if data.is_empty() {
+            return RawBuffer::EMPTY;
+        }
+        panic!("yacordis: boundary buffer allocation failed");
+    }
+    if !data.is_empty() {
+        // SAFETY: `ptr` is non-null and valid for `data.len()` bytes, which `data` initializes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        }
     }
     RawBuffer {
         ptr,
@@ -162,5 +170,23 @@ mod tests {
         free_buffer(invalid);
 
         free_buffer(RawBuffer::EMPTY);
+        assert!(buffer_to_json(RawBuffer::EMPTY).is_none());
+        assert!(
+            buffer_to_json(RawBuffer {
+                ptr: std::ptr::null_mut(),
+                len: 16,
+            })
+            .is_none()
+        );
+        assert!(
+            buffer_into_vec(RawBuffer {
+                ptr: std::ptr::null_mut(),
+                len: 16,
+            })
+            .is_empty()
+        );
+        let bad_json = buffer_from_slice(b"{not-json");
+        assert!(buffer_to_json(bad_json).is_none());
+        free_buffer(bad_json);
     }
 }

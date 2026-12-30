@@ -134,17 +134,25 @@ macro_rules! register_component {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn yacordis_component_manifest() -> $crate::RawBuffer {
-            $crate::__manifest(__yacordis_component())
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                $crate::__manifest(__yacordis_component())
+            }))
+            .unwrap_or($crate::RawBuffer::EMPTY)
         }
 
         #[unsafe(no_mangle)]
         pub extern "C" fn yacordis_component_apply() -> $crate::Callback {
-            $crate::__apply_callback(__yacordis_component())
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                $crate::__apply_callback(__yacordis_component())
+            }))
+            .unwrap_or($crate::Callback::NULL)
         }
 
         #[unsafe(no_mangle)]
         pub extern "C" fn yacordis_component_free_buffer(buffer: $crate::RawBuffer) {
-            $crate::free_buffer(buffer);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                $crate::free_buffer(buffer);
+            }));
         }
     };
 }
@@ -170,7 +178,10 @@ macro_rules! register_async_component {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn yacordis_component_manifest() -> $crate::RawBuffer {
-            $crate::__manifest_async(__yacordis_async_component())
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                $crate::__manifest_async(__yacordis_async_component())
+            }))
+            .unwrap_or($crate::RawBuffer::EMPTY)
         }
 
         #[unsafe(no_mangle)]
@@ -180,12 +191,17 @@ macro_rules! register_async_component {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn yacordis_component_apply_async() -> $crate::AsyncCallback {
-            $crate::__apply_async_callback(__yacordis_async_component())
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                $crate::__apply_async_callback(__yacordis_async_component())
+            }))
+            .unwrap_or($crate::AsyncCallback::NULL)
         }
 
         #[unsafe(no_mangle)]
         pub extern "C" fn yacordis_component_free_buffer(buffer: $crate::RawBuffer) {
-            $crate::free_buffer(buffer);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                $crate::free_buffer(buffer);
+            }));
         }
     };
 }
@@ -241,11 +257,11 @@ pub fn __apply_async_callback(component: &'static dyn AsyncComponent) -> AsyncCa
 
 unsafe extern "C" fn drop_apply_async_static(user_data: *mut std::os::raw::c_void) {
     // SAFETY: `user_data` came from `__apply_async_callback`.
-    unsafe {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         drop(Box::from_raw(
             user_data.cast::<&'static dyn AsyncComponent>(),
         ));
-    }
+    }));
 }
 
 unsafe extern "C" fn apply_async_trampoline_static(
@@ -297,9 +313,9 @@ pub fn __apply_callback(component: &'static dyn Component) -> Callback {
 unsafe extern "C" fn drop_apply_static(user_data: *mut std::os::raw::c_void) {
     // SAFETY: `user_data` is the pointer from `__apply_callback`; the host
     // calls `drop_fn` exactly once for the callback record.
-    unsafe {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         drop(Box::from_raw(user_data.cast::<&'static dyn Component>()));
-    }
+    }));
 }
 
 extern "C" fn apply_trampoline_static(
@@ -322,19 +338,21 @@ extern "C" fn apply_trampoline_static(
     };
     let context = Context::from_raw(env, ctx);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        component.apply(&context, &config)
-    }));
-    match result {
-        Ok(Ok(())) => 0,
-        Ok(Err(err)) => {
-            // SAFETY: valid out-pointer from the host.
-            unsafe {
-                *out_json = buffer::buffer_from_slice_with(env, err.to_string().as_bytes());
+        match component.apply(&context, &config) {
+            Ok(()) => 0,
+            Err(err) => {
+                if !out_json.is_null() {
+                    let msg = err.to_string();
+                    // SAFETY: `out_json` was verified non-null above.
+                    unsafe {
+                        *out_json = buffer::buffer_from_slice_with(env, msg.as_bytes());
+                    }
+                }
+                3
             }
-            3
         }
-        Err(_) => CODE_PANIC,
-    }
+    }));
+    result.unwrap_or(CODE_PANIC)
 }
 
 #[cfg(test)]
@@ -403,5 +421,174 @@ mod tests {
 
         // SAFETY: the callback record is dropped exactly once here.
         unsafe { drop_fn(callback.user_data) };
+    }
+
+    #[test]
+    fn manifest_async_and_apply_async_callback_cover_all_paths() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::Waker;
+
+        struct AsyncDemo;
+        impl AsyncComponent for AsyncDemo {
+            fn name(&self) -> Option<&str> {
+                Some("async-demo")
+            }
+            fn inject(&self) -> Inject {
+                Inject::required(&["db"])
+            }
+            fn provides(&self) -> Vec<String> {
+                vec!["svc".into()]
+            }
+            fn apply(
+                &self,
+                _: Context,
+                config: Value,
+            ) -> Pin<Box<dyn Future<Output = ComponentResult> + Send>> {
+                if config["start_panic"].as_bool() == Some(true) {
+                    panic!("start panic");
+                }
+                let fail = config["fail"].as_bool() == Some(true);
+                let poll_panic = config["poll_panic"].as_bool() == Some(true);
+                Box::pin(async move {
+                    if poll_panic {
+                        panic!("poll panic");
+                    }
+                    if fail {
+                        Err(ComponentError::new("async fail"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+        static ASYNC_DEMO: AsyncDemo = AsyncDemo;
+
+        let raw = __manifest_async(&ASYNC_DEMO);
+        let doc = buffer_to_json(raw).expect("manifest json");
+        free_buffer(raw);
+        assert_eq!(doc["name"], "async-demo");
+        assert_eq!(doc["inject"]["required"], json!(["db"]));
+        assert_eq!(doc["provides"], json!(["svc"]));
+
+        let cb = __apply_async_callback(&ASYNC_DEMO);
+        let waker = Waker::noop();
+        let run = |cfg: &[u8]| {
+            let fut = unsafe {
+                (cb.start_fn.unwrap())(cb.user_data, std::ptr::null(), 0, RawSlice::from_bytes(cfg))
+            };
+            let mut out = RawBuffer::EMPTY;
+            let mut cbs = RawCallbacks::EMPTY;
+            let code = unsafe {
+                (fut.poll_fn.unwrap())(fut.data, raw_waker_from_std(waker), &mut out, &mut cbs)
+            };
+            unsafe { (fut.drop_fn.unwrap())(fut.data) };
+            (code, out)
+        };
+
+        let (code, _) = run(b"");
+        assert_eq!(code, POLL_READY_OK);
+        let (code, out) = run(br#"{"fail":true}"#);
+        assert_eq!(code, POLL_READY_ERR);
+        assert_eq!(buffer_to_string(out), "async fail");
+        free_buffer(out);
+        let (code, out) = run(br#"{"start_panic":true}"#);
+        assert_eq!(code, POLL_READY_ERR);
+        assert_eq!(buffer_to_string(out), "async component apply panicked");
+        free_buffer(out);
+        let (code, _) = run(br#"{"poll_panic":true}"#);
+        assert_eq!(code, POLL_PANIC);
+
+        unsafe { (cb.drop_fn.unwrap())(cb.user_data) };
+    }
+
+    #[test]
+    fn apply_trampoline_static_handles_errors_panics_and_null_out() {
+        #[derive(Debug)]
+        struct PanicDisplay;
+        impl std::fmt::Display for PanicDisplay {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                panic!("display boom");
+            }
+        }
+        impl std::error::Error for PanicDisplay {}
+
+        struct EdgeComponent;
+        impl Component for EdgeComponent {
+            fn apply(&self, _: &Context, config: &Value) -> ComponentResult {
+                if config["panic"].as_bool() == Some(true) {
+                    panic!("sync boom");
+                }
+                if config["panic_display"].as_bool() == Some(true) {
+                    return Err(ComponentError::new(PanicDisplay));
+                }
+                if config["err"].as_bool() == Some(true) {
+                    return Err(ComponentError::new("sync err"));
+                }
+                Ok(())
+            }
+        }
+        static EDGE: EdgeComponent = EdgeComponent;
+        let cb = __apply_callback(&EDGE);
+        let invoke = cb.invoke.unwrap();
+
+        let mut out = RawBuffer::EMPTY;
+        let mut cbs = RawCallbacks::EMPTY;
+        assert_eq!(
+            unsafe {
+                invoke(
+                    cb.user_data,
+                    std::ptr::null(),
+                    0,
+                    RawSlice::from_bytes(br#"{"err":true}"#),
+                    &mut out,
+                    &mut cbs,
+                )
+            },
+            3
+        );
+        assert_eq!(buffer_to_string(out), "sync err");
+        free_buffer(out);
+
+        assert_eq!(
+            unsafe {
+                invoke(
+                    cb.user_data,
+                    std::ptr::null(),
+                    0,
+                    RawSlice::from_bytes(br#"{"err":true}"#),
+                    std::ptr::null_mut(),
+                    &mut cbs,
+                )
+            },
+            3
+        );
+        assert_eq!(
+            unsafe {
+                invoke(
+                    cb.user_data,
+                    std::ptr::null(),
+                    0,
+                    RawSlice::from_bytes(br#"{"panic":true}"#),
+                    &mut out,
+                    &mut cbs,
+                )
+            },
+            CODE_PANIC
+        );
+        assert_eq!(
+            unsafe {
+                invoke(
+                    cb.user_data,
+                    std::ptr::null(),
+                    0,
+                    RawSlice::from_bytes(br#"{"panic_display":true}"#),
+                    &mut out,
+                    &mut cbs,
+                )
+            },
+            CODE_PANIC
+        );
+        unsafe { (cb.drop_fn.unwrap())(cb.user_data) };
     }
 }

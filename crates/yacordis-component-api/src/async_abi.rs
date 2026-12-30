@@ -155,7 +155,9 @@ unsafe extern "C" fn poll_erased_future(
     match poll {
         Ok(Poll::Pending) => POLL_PENDING,
         Ok(Poll::Ready(output)) => {
-            state.future = None;
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                state.future = None;
+            }));
             match output {
                 RawFutureOutput::Empty => POLL_READY_OK,
                 RawFutureOutput::Json(value) => {
@@ -170,13 +172,13 @@ unsafe extern "C" fn poll_erased_future(
                 }
                 RawFutureOutput::Disposers(disposables) => {
                     if !out_callbacks.is_null() && !disposables.is_empty() {
-                        let raw_cbs: Vec<crate::abi::Callback> =
-                            disposables.into_iter().map(Disposable::into_raw).collect();
-                        let len = raw_cbs.len();
+                        let len = disposables.len();
                         let byte_len = len * std::mem::size_of::<crate::abi::Callback>();
                         let ptr = buffer::alloc_buffer_with(state.env, byte_len)
                             .cast::<crate::abi::Callback>();
                         if !ptr.is_null() {
+                            let raw_cbs: Vec<crate::abi::Callback> =
+                                disposables.into_iter().map(Disposable::into_raw).collect();
                             // SAFETY: `ptr` has capacity for `len` `Callback` values.
                             unsafe {
                                 std::ptr::copy_nonoverlapping(raw_cbs.as_ptr(), ptr, len);
@@ -198,7 +200,9 @@ unsafe extern "C" fn poll_erased_future(
             }
         }
         Err(_) => {
-            state.future = None;
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                state.future = None;
+            }));
             POLL_PANIC
         }
     }
@@ -207,9 +211,9 @@ unsafe extern "C" fn poll_erased_future(
 unsafe extern "C" fn drop_erased_future(data: *mut c_void) {
     // SAFETY: `data` was created by `RawFuture::from_output_future` and is
     // dropped at most once.
-    unsafe {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         drop(Box::from_raw(data.cast::<ErasedFutureState>()));
-    }
+    }));
 }
 
 impl RawFuture {
@@ -294,7 +298,9 @@ impl AsyncCallback {
         }
         unsafe extern "C" fn drop_cb<F>(user_data: *mut c_void) {
             // SAFETY: `user_data` was boxed by `AsyncCallback::listener`.
-            unsafe { drop(Box::from_raw(user_data.cast::<F>())) };
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                drop(Box::from_raw(user_data.cast::<F>()));
+            }));
         }
         AsyncCallback {
             user_data: Box::into_raw(Box::new(f)).cast::<c_void>(),
@@ -347,7 +353,9 @@ impl AsyncCallback {
         }
         unsafe extern "C" fn drop_cb<F>(user_data: *mut c_void) {
             // SAFETY: `user_data` was boxed by `AsyncCallback::effect_setup`.
-            unsafe { drop(Box::from_raw(user_data.cast::<OneShot<F>>())) };
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                drop(Box::from_raw(user_data.cast::<OneShot<F>>()));
+            }));
         }
         AsyncCallback {
             user_data: Box::into_raw(Box::new(OneShot(std::sync::Mutex::new(Some(f)))))
@@ -550,5 +558,205 @@ mod tests {
             Poll::Ready(code) => assert_eq!(code, POLL_PANIC),
             Poll::Pending => panic!("expected POLL_PANIC"),
         }
+    }
+
+    #[test]
+    fn raw_future_variants_repoll_and_null_out_pointers() {
+        let waker = Waker::from(Arc::new(TestWake(AtomicUsize::new(0))));
+        let poll_raw = |raw: &RawFuture| {
+            let mut out = RawBuffer::EMPTY;
+            let mut cbs = RawCallbacks::EMPTY;
+            let code = unsafe {
+                (raw.poll_fn.unwrap())(raw.data, raw_waker_from_std(&waker), &mut out, &mut cbs)
+            };
+            (code, out, cbs)
+        };
+        let drop_raw = |raw: RawFuture| {
+            if let Some(d) = raw.drop_fn {
+                unsafe { d(raw.data) };
+            }
+        };
+
+        // Empty + re-poll after ready
+        let empty =
+            RawFuture::from_output_future(std::ptr::null(), async { RawFutureOutput::Empty });
+        assert_eq!(poll_raw(&empty).0, POLL_READY_OK);
+        assert_eq!(poll_raw(&empty).0, POLL_READY_OK);
+        drop_raw(empty);
+
+        // Disposers (0 and 2)
+        let disp0 = RawFuture::from_output_future(std::ptr::null(), async {
+            RawFutureOutput::Disposers(Vec::new())
+        });
+        let (code, _, cbs) = poll_raw(&disp0);
+        assert_eq!(code, POLL_READY_DISPOSERS);
+        assert!(cbs.ptr.is_null());
+        drop_raw(disp0);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let disp2 = RawFuture::from_output_future(std::ptr::null(), {
+            let hits = Arc::clone(&hits);
+            async move {
+                let h1 = Arc::clone(&hits);
+                let h2 = Arc::clone(&hits);
+                RawFutureOutput::Disposers(vec![
+                    Disposable::new(move || {
+                        h1.fetch_add(1, Ordering::SeqCst);
+                    }),
+                    Disposable::new(move || {
+                        h2.fetch_add(2, Ordering::SeqCst);
+                    }),
+                ])
+            }
+        });
+        let (code, _, cbs) = poll_raw(&disp2);
+        assert_eq!(code, POLL_READY_DISPOSERS);
+        assert_eq!(cbs.len, 2);
+        for cb in unsafe { std::slice::from_raw_parts(cbs.ptr, cbs.len) } {
+            let mut out = RawBuffer::EMPTY;
+            let mut inner = RawCallbacks::EMPTY;
+            assert_eq!(
+                unsafe {
+                    (cb.invoke.unwrap())(
+                        cb.user_data,
+                        std::ptr::null(),
+                        0,
+                        RawSlice::EMPTY,
+                        &mut out,
+                        &mut inner,
+                    )
+                },
+                0
+            );
+            unsafe { (cb.drop_fn.unwrap())(cb.user_data) };
+        }
+        buffer::free_buffer(RawBuffer {
+            ptr: cbs.ptr.cast::<u8>(),
+            len: cbs.len * std::mem::size_of::<crate::abi::Callback>(),
+        });
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        drop_raw(disp2);
+
+        // ready_err + null out pointers
+        let err = RawFuture::ready_err(std::ptr::null(), "boom");
+        let code = unsafe {
+            (err.poll_fn.unwrap())(
+                err.data,
+                raw_waker_from_std(&waker),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(code, POLL_READY_ERR);
+        drop_raw(err);
+
+        // RawFuture::EMPTY in HostFuture resolves immediately.
+        let mut empty_host = HostFuture::new(std::ptr::null(), RawFuture::EMPTY, |_, code, _| code);
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut empty_host).poll(&mut cx),
+            Poll::Ready(POLL_READY_OK)
+        ));
+    }
+
+    #[test]
+    fn async_callbacks_cover_success_error_reuse_and_panics() {
+        let waker = Waker::from(Arc::new(TestWake(AtomicUsize::new(0))));
+        let poll_and_drop = |raw: RawFuture| {
+            let mut out = RawBuffer::EMPTY;
+            let mut cbs = RawCallbacks::EMPTY;
+            let code = unsafe {
+                (raw.poll_fn.unwrap())(raw.data, raw_waker_from_std(&waker), &mut out, &mut cbs)
+            };
+            unsafe { (raw.drop_fn.unwrap())(raw.data) };
+            (code, out, cbs)
+        };
+
+        let l =
+            AsyncCallback::listener(|_, v| async move { if v.is_null() { None } else { Some(v) } });
+        let start = l.start_fn.unwrap();
+        let (code, _, _) =
+            poll_and_drop(unsafe { start(l.user_data, std::ptr::null(), 0, RawSlice::EMPTY) });
+        assert_eq!(code, POLL_READY_OK);
+        let (code, out, _) = poll_and_drop(unsafe {
+            start(l.user_data, std::ptr::null(), 0, RawSlice::from_bytes(b"7"))
+        });
+        assert_eq!(code, POLL_READY_OK);
+        assert_eq!(buffer::buffer_to_json(out), Some(serde_json::json!(7)));
+        buffer::free_buffer(out);
+        unsafe { (l.drop_fn.unwrap())(l.user_data) };
+
+        let l_panic = AsyncCallback::listener(|_, _| -> std::future::Ready<Option<Value>> {
+            panic!("start boom")
+        });
+        let (code, out, _) = poll_and_drop(unsafe {
+            (l_panic.start_fn.unwrap())(l_panic.user_data, std::ptr::null(), 0, RawSlice::EMPTY)
+        });
+        assert_eq!(code, POLL_READY_ERR);
+        assert_eq!(buffer::buffer_to_string(out), "async listener panicked");
+        buffer::free_buffer(out);
+        unsafe { (l_panic.drop_fn.unwrap())(l_panic.user_data) };
+
+        let eff = AsyncCallback::effect_setup(|_| async { Ok(vec![Disposable::new(|| {})]) });
+        let (code, _, cbs) = poll_and_drop(unsafe {
+            (eff.start_fn.unwrap())(eff.user_data, std::ptr::null(), 0, RawSlice::EMPTY)
+        });
+        assert_eq!(code, POLL_READY_DISPOSERS);
+        assert_eq!(cbs.len, 1);
+        let cb = unsafe { &*cbs.ptr };
+        unsafe { (cb.drop_fn.unwrap())(cb.user_data) };
+        buffer::free_buffer(RawBuffer {
+            ptr: cbs.ptr.cast::<u8>(),
+            len: std::mem::size_of::<crate::abi::Callback>(),
+        });
+        // Re-invoke returns error
+        let (code, out, _) = poll_and_drop(unsafe {
+            (eff.start_fn.unwrap())(eff.user_data, std::ptr::null(), 0, RawSlice::EMPTY)
+        });
+        assert_eq!(code, POLL_READY_ERR);
+        assert_eq!(
+            buffer::buffer_to_string(out),
+            "async effect setup already invoked"
+        );
+        buffer::free_buffer(out);
+        unsafe { (eff.drop_fn.unwrap())(eff.user_data) };
+
+        let eff_err = AsyncCallback::effect_setup(|_| async { Err("nope".into()) });
+        let (code, out, _) = poll_and_drop(unsafe {
+            (eff_err.start_fn.unwrap())(eff_err.user_data, std::ptr::null(), 0, RawSlice::EMPTY)
+        });
+        assert_eq!(code, POLL_READY_ERR);
+        assert_eq!(buffer::buffer_to_string(out), "nope");
+        buffer::free_buffer(out);
+        unsafe { (eff_err.drop_fn.unwrap())(eff_err.user_data) };
+
+        let eff_panic = AsyncCallback::effect_setup(
+            |_| -> std::future::Ready<
+                Result<Vec<Disposable>, Box<dyn std::error::Error + Send + Sync>>,
+            > { panic!("eff start boom") },
+        );
+        let (code, out, _) = poll_and_drop(unsafe {
+            (eff_panic.start_fn.unwrap())(eff_panic.user_data, std::ptr::null(), 0, RawSlice::EMPTY)
+        });
+        assert_eq!(code, POLL_READY_ERR);
+        assert_eq!(buffer::buffer_to_string(out), "async effect setup panicked");
+        buffer::free_buffer(out);
+        unsafe { (eff_panic.drop_fn.unwrap())(eff_panic.user_data) };
+    }
+
+    #[test]
+    fn raw_waker_ffi_multi_clone_out_of_order_drop() {
+        let counter = Arc::new(TestWake(AtomicUsize::new(0)));
+        let w0 =
+            unsafe { std_waker_from_raw(raw_waker_from_std(&Waker::from(Arc::clone(&counter)))) };
+        let w1 = w0.clone();
+        let w2 = w1.clone();
+        let w3 = w0.clone();
+        drop(w1);
+        w3.wake_by_ref();
+        drop(w0);
+        w2.wake();
+        drop(w3);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
     }
 }
