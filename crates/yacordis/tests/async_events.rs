@@ -96,6 +96,33 @@ fn emitter_views_preserve_the_caller_through_listeners_and_middleware() {
 }
 
 #[test]
+fn targeted_bail_skips_async_once_and_preserves_other_fibers_once_listeners() {
+    let root = Context::new();
+    root.once("dispatch", |_, _| Some(json!("root"))).unwrap();
+    let owner = root
+        .provide(&["definition"], |ctx| {
+            ctx.set("definition", Arc::new(json!({})))?;
+            ctx.once_async("dispatch", |_, _| async { Some(json!("async")) })?;
+            ctx.once_dual(
+                "dispatch",
+                |_, _| Some(json!("sync")),
+                |_, _| async { Some(json!("dual")) },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let service = root.bind_service("definition").unwrap();
+    assert_eq!(service.bail("dispatch", &Value::Null), Some(json!("sync")));
+    assert_eq!(root.bail_on(&owner, "dispatch", &Value::Null), None);
+    assert_eq!(root.bail("dispatch", &Value::Null), Some(json!("root")));
+    assert_eq!(
+        block_on(root.serial("dispatch", &Value::Null)),
+        Some(json!("async"))
+    );
+    owner.dispose();
+}
+
+#[test]
 fn rpc_binding_tracks_a_publication_even_when_the_same_handler_is_reused() {
     let root = Context::new();
     let (tx, rx) = std::sync::mpsc::channel();

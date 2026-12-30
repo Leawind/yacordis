@@ -879,6 +879,52 @@ pub(crate) fn bail(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) ->
     None
 }
 
+pub(crate) fn bail_on(
+    ctx: &Context,
+    target: &Weak<Fiber>,
+    event: &str,
+    args: &Value,
+    accepts: impl Fn(&IsolateMap) -> bool,
+) -> Option<Value> {
+    let owner = target.upgrade()?;
+    if !Arc::ptr_eq(&owner.core.get()?.upgrade()?, &ctx.core) || !ctx.current_fiber()?.is_live() {
+        return None;
+    }
+    // A FiberHandle survives restart. Its execution signal does not.
+    let signal = {
+        let inner = owner.inner.lock().unwrap();
+        if inner.effective_state() != crate::fiber::FiberState::Active
+            || inner.is_dispose_requested()
+        {
+            return None;
+        }
+        inner.signal.clone()?
+    };
+    let (bus, name) = route(&ctx.core, event);
+    let hooks = bus.snapshot(name)?;
+    let label = ctx.isolate_label(event);
+    let payload = EventPayload::from_json(args);
+    for hook in hooks.iter() {
+        // Filter before claim_hook so unrelated once listeners are not consumed.
+        if !hook.owner.ptr_eq(target)
+            || hook.isolate.label(event) != label
+            || matches!(hook.listener, HookFn::Async(_))
+        {
+            continue;
+        }
+        // Check after snapshotting and again between re-entrant callbacks.
+        if signal.is_cancelled() || !owner.is_ready() {
+            return None;
+        }
+        if accepts(&hook.isolate) {
+            if let Some(value) = call_hook(bus, name, hook, ctx, &payload) {
+                return Some(value.into_json());
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn emit_payload(
     core: &Arc<Core>,
     ctx: &Context,

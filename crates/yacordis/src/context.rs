@@ -1118,6 +1118,18 @@ impl Context {
         events::bail(&self.core, self, name, args)
     }
 
+    /// Ask only `target`'s active execution, passing this context as caller.
+    /// The listener's isolation label for `event` must match this caller's.
+    /// A different runtime, an inactive target or no answer returns `None`.
+    ///
+    /// Only synchronous and dual listeners participate. An async-only
+    /// listener (including a one-shot) is left untouched. The first `Some`
+    /// ends the dispatch. For a particular service publication use
+    /// [`ServiceBinding::bail`](crate::ServiceBinding::bail).
+    pub fn bail_on(&self, target: &FiberHandle, event: &str, args: &Value) -> Option<Value> {
+        events::bail_on(self, &target.fiber, event, args, |_| true)
+    }
+
     /// Asynchronously dispatch an event sequentially to all listeners (sync
     /// and async) in registration order, short-circuiting on the first `Some`
     /// result (Cordis v4 `serial`).

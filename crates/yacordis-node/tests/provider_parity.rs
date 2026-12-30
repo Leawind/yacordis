@@ -34,6 +34,46 @@ fn demo_library() -> ComponentLibrary {
 }
 
 #[test]
+fn a_bound_cdylib_definition_dispatches_only_to_the_publishing_guest() {
+    let root = Context::new();
+    root.once("greet", |_, _| Some(json!("unrelated"))).unwrap();
+    let db = root
+        .provide(&["database"], |ctx| {
+            ctx.set("database", Arc::new(json!({"uri":"local"})))?;
+            Ok(())
+        })
+        .unwrap();
+    let library = demo_library();
+    let other = library.install(&root, json!({"greeting":"other"})).unwrap();
+    let branch = root.isolate("greeter");
+    let owner = library
+        .install(&branch, json!({"greeting":"hello"}))
+        .unwrap();
+    let binding = branch.bind_service("greeter").unwrap();
+    let request = json!({"who":"Ada"});
+    assert_eq!(binding.get::<Value>().unwrap()["greeting"], "hello");
+    assert!(binding.rpc().is_none());
+    assert_eq!(
+        binding.bail("greet", &request).unwrap()["text"],
+        "hello, Ada (db: local)"
+    );
+    owner.update(json!({"greeting":"bye"})).unwrap();
+    assert!(!binding.is_current());
+    assert_eq!(binding.bail("greet", &request), None);
+    let current = branch.bind_service("greeter").unwrap();
+    assert_eq!(
+        current.bail("greet", &request).unwrap()["text"],
+        "bye, Ada (db: local)"
+    );
+    assert_eq!(root.bail("greet", &request), Some(json!("unrelated")));
+    owner.dispose();
+    other.dispose();
+    library.unload().unwrap();
+    assert_eq!(current.bail("greet", &request), None);
+    db.dispose();
+}
+
+#[test]
 fn cdylib_calls_a_rust_service_that_binds_a_node_rpc_in_the_callers_group() {
     static IMAGE: OnceLock<PathBuf> = OnceLock::new();
     let library = fixture("async-component", &IMAGE);

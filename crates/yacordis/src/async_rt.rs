@@ -251,8 +251,8 @@ impl Wake for ThreadParkWaker {
     }
 }
 
-/// Drive a future to completion on the current OS thread. Used only on
-/// non-executor threads when a synchronous API must finish an async teardown.
+/// Drive a future to completion on a non-executor host thread for
+/// synchronous teardown or a blocking RPC call.
 pub(crate) fn block_on_local<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let waker = Waker::from(Arc::new(ThreadParkWaker(thread::current())));

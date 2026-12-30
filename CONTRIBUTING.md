@@ -60,7 +60,13 @@ The registering fiber owns the subscription and receives listener errors. The co
 
 The cross-runtime tests in `crates/yacordis-node/tests/provider_parity.rs` exercise both forwarding choices with a separate database service in each isolation group.
 
-## RPC bindings
+## Service and RPC bindings
+
+Use `ctx.bind_service(name)` to capture one assigned publication. A host can clone this `ServiceBinding` under its registry lock, release the lock, then use `binding.get::<Value>()` to read a JSON definition and `binding.bail(event, &args)` to call its owner. Reads include the caller's intercepts. A new assignment invalidates the old binding, even if the provider republishes the same object.
+
+For an event-only component, `ctx.bail_on(&fiber, event, &args)` selects the active execution at the start of that call. Both targeted forms pass the original caller, check the listener's isolation label for the event name, and skip async-only listeners. A service binding also checks the service label and publication before each invocation. Within the selected fiber, regular listener order and one-shot behavior apply. A callback already entered can finish. A stale or unanswered request returns `None` without broadcasting.
+
+Use `binding.rpc()` for a real RPC endpoint on that same publication. On an ordinary host thread `client.call_blocking(method, args)` drives the same future as `client.call(method, args).await`. Use the async method on an executor thread.
 
 Use `ctx.call_rpc` for a fresh lookup on each call. For work that belongs to a particular publication, capture `ctx.bind_rpc(name)` once in the Rust host and keep that `RpcBinding` with the work. It supports native `set_rpc` and event-backed `set_rpc_event` (including Node `setRpc`). Raw JSON metadata alone cannot identify a handler.
 

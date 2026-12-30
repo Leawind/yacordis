@@ -1859,6 +1859,73 @@ export function apply(ctx, mode) {
 }
 
 #[test]
+fn synchronous_host_targets_node_event_and_rpc_without_broadcast() {
+    let dir = TempPluginDir::new("blocking-rpc");
+    let entry = dir.write(
+        "bound.mjs",
+        r#"
+export const provides = ['counter', 'definition']
+export function apply(ctx) {
+  const options = { event: 'shared' }
+  ctx.set('definition', { event: 'http' })
+  ctx.on('http', async (value, caller) => [value, await caller.get('tenant')])
+  ctx.setRpc('counter', {
+    async swap(value) {
+      const who = await this.caller.get('tenant')
+      await ctx.setRpc('counter', { read() { return 'new' } }, options)
+      return [who, value]
+    },
+  }, options)
+}
+"#,
+    );
+    let root = Context::new();
+    root.on("shared", |_, _| {
+        Some(json!({"ok":true, "value":"unrelated"}))
+    })
+    .unwrap();
+    root.on("http", |_, _| Some(json!("unrelated"))).unwrap();
+    let caller = root.isolate("tenant");
+    let tenant = caller
+        .provide(&["tenant"], |ctx| {
+            ctx.set("tenant", Arc::new(json!("local")))?;
+            Ok(())
+        })
+        .unwrap();
+    let host = NodeLoader::load_file(entry).unwrap();
+    let owner = host.install(&root, Value::Null).unwrap();
+    let service = caller.bind_service("definition").unwrap();
+    let name = service.get::<Value>().unwrap();
+    let event = name["event"].as_str().unwrap();
+    assert_eq!(
+        caller.bail_on(&owner, event, &json!(1)),
+        Some(json!([1, "local"]))
+    );
+    assert_eq!(service.bail(event, &json!(2)), Some(json!([2, "local"])));
+    let original = caller.bind_service("counter").unwrap();
+    let client = original.rpc().unwrap();
+    assert_eq!(
+        client.call_blocking("swap", json!(3)).unwrap(),
+        json!(["local", 3])
+    );
+    assert!(original.rpc().is_none());
+    assert!(
+        client
+            .call_blocking("read", Value::Null)
+            .unwrap_err()
+            .source()
+            .is::<yacordis::StaleRpcBinding>()
+    );
+    let current = caller.bind_rpc("counter").unwrap();
+    assert_eq!(current.call_blocking("read", Value::Null).unwrap(), "new");
+    owner.dispose();
+    assert_eq!(host.resource_counts(), (0, 0));
+    host.unload().unwrap();
+    assert!(!current.is_current() && !service.is_current());
+    tenant.dispose();
+}
+
+#[test]
 fn bound_rpc_does_not_switch_node_generations_when_the_event_is_reused() {
     let dir = TempPluginDir::new("bound-rpc");
     let entry = dir.write(

@@ -221,6 +221,17 @@ pub(crate) fn resolve_value(
     name: &str,
 ) -> Option<Arc<dyn Any + Send + Sync>> {
     let base = resolve(core, ctx, name)?.get_value()?;
+    view_value(ctx, name, base)
+}
+
+/// Apply the caller's view to an already selected value. Resolving the
+/// name again here could swap a bound read to a newer publication.
+pub(crate) fn view_value(
+    ctx: &Context,
+    name: &str,
+    base: Arc<dyn Any + Send + Sync>,
+) -> Option<Arc<dyn Any + Send + Sync>> {
+    let core = &ctx.core;
     if core.active_intercept_entries.load(Ordering::Acquire) == 0 || !base.is::<Value>() {
         return Some(base);
     }
