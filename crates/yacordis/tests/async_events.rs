@@ -239,6 +239,15 @@ fn bound_rpc_targets_only_its_own_hook_and_releases_it_during_replacement() {
         block_on(replacement.call("get", Value::Null)).unwrap(),
         "new"
     );
+    assert_eq!(
+        block_on(root.call_rpc("echo", "get", Value::Null)).unwrap(),
+        "new"
+    );
+    assert!(block_on(root.call_rpc("raw", "get", Value::Null)).is_err());
+    assert_eq!(
+        block_on(root.serial("shared", &Value::Null)).unwrap()["value"],
+        "other"
+    );
     first.dispose();
     owner.dispose();
 }

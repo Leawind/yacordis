@@ -1314,6 +1314,7 @@ export function apply(ctx) {
       async fail(msg) {
         throw new Error(`rpc-boom:${msg}`)
       },
+      collect(...args) { return args },
       async track(tag) {
         // Attach a resource directly to the remote caller's fiber!
         if (!this.caller) {
@@ -1323,7 +1324,7 @@ export function apply(ctx) {
         return { attached: true }
       },
     },
-    { metadata: { version: 1 } },
+    { event: 'shared-calc', metadata: { version: 1 } },
   )
 }
 "#,
@@ -1344,12 +1345,17 @@ export async function apply(ctx) {
     errMsg = err.message
   }
   const tracked = await calc.track('alice')
-  ctx.set('consumer/result', { sum, errMsg, tracked })
+  const shapes = [await calc.collect(), await calc.collect(null), await calc.collect([1, 2])]
+  ctx.set('consumer/result', { sum, errMsg, tracked, shapes })
 }
 "#,
     );
 
     let ctx = Context::new();
+    ctx.on("shared-calc", |_, _| {
+        Some(json!({"ok": true, "value": "unrelated"}))
+    })
+    .unwrap();
     let provider = NodeLoader::load_file(&provider_path).unwrap();
     let consumer = NodeLoader::load_file(&consumer_path).unwrap();
 
@@ -1363,6 +1369,7 @@ export async function apply(ctx) {
         json!({
             "sum": 42,
             "errMsg": "rpc-boom:bad-input",
+            "shapes": [[], [null], [[1, 2]]],
             "tracked": { "attached": true },
         })
     );

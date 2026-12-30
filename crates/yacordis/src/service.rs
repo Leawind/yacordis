@@ -445,31 +445,37 @@ impl RpcBinding {
         let (caller, publication) = self.service.current().ok_or_else(|| StaleRpcBinding {
             name: self.service.name.clone(),
         })?;
-        // Keep only the selected handler across user code. In particular an
-        // in-flight call must not keep an old subscription on the event bus.
-        if let Some(rpc) = publication.data.downcast_ref::<RpcService>() {
-            let handler = rpc.handler.clone();
-            drop(publication);
-            return handler(caller, method, args).await;
-        }
-        let hook = publication
-            .endpoint
-            .as_ref()
-            .expect("bound RPC endpoint")
-            .hook
-            .clone();
-        drop(publication);
-        let payload = serde_json::json!({ "method": method, "args": args });
-        let reply = crate::events::call_rpc_hook(&hook, &caller, payload).await;
-        rpc_result(&self.service.name, &method, reply)
+        call_publication(caller, &self.service.name, publication, method, args).await
     }
 }
 
-pub(crate) fn rpc_result(
+/// The selected handler survives replacement for the duration of this call.
+/// Drop the publication first so its event subscription can retire immediately.
+pub(crate) async fn call_publication(
+    caller: Context,
     service: &str,
-    method: &str,
-    reply: Option<Value>,
+    publication: Arc<Publication>,
+    method: String,
+    args: Value,
 ) -> Result<Value, ComponentError> {
+    if let Some(rpc) = publication.data.downcast_ref::<RpcService>() {
+        let handler = rpc.handler.clone();
+        drop(publication);
+        return handler(caller, method, args).await;
+    }
+    let Some(endpoint) = publication.endpoint.as_ref() else {
+        return Err(ComponentError::new(format!(
+            "service `{service}` has no RPC endpoint"
+        )));
+    };
+    let hook = endpoint.hook.clone();
+    drop(publication);
+    let payload = serde_json::json!({ "method": method, "args": args });
+    let reply = crate::events::call_rpc_hook(&hook, &caller, payload).await;
+    rpc_result(service, &method, reply)
+}
+
+fn rpc_result(service: &str, method: &str, reply: Option<Value>) -> Result<Value, ComponentError> {
     let mut reply = reply.ok_or_else(|| {
         ComponentError::new(format!(
             "rpc service `{service}` did not respond to `{method}`"

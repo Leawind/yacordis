@@ -31,6 +31,7 @@ class MockRuntime implements RuntimeBridge {
   disposedHandles: number[] = []
   disposedFibers: number[] = []
   handlers = new Map<string, (args: unknown, caller?: Context) => unknown>()
+  endpoints = new Map<string, (args: unknown) => unknown>()
   services = new Map<string, unknown>()
   #nextHandle = 1
   #nextRpc = 1
@@ -88,9 +89,10 @@ class MockRuntime implements RuntimeBridge {
     this.calls.push({ op, params, ctxId, binary })
     if (op === 'set') {
       if (typeof params.rpc_callback_id === 'number') {
-        const { $rpc } = params.value as { $rpc: { event: string } }
         const listener = this.callbacks.get(params.rpc_callback_id) as (args: unknown, caller?: Context) => unknown
-        this.handlers.set($rpc.event, listener)
+        this.endpoints.set(String(params.name), listener)
+      } else {
+        this.endpoints.delete(String(params.name))
       }
       this.services.set(String(params.name), params.value)
       return undefined
@@ -116,6 +118,12 @@ class MockRuntime implements RuntimeBridge {
       return undefined
     }
     if (op === 'call_rpc') {
+      const endpoint = this.endpoints.get(String(params.service))
+      if (endpoint) {
+        const reply = await endpoint(params) as { ok: boolean; value?: unknown; error?: string }
+        if (!reply.ok) throw new Error(reply.error)
+        return reply.value
+      }
       return {
         service: params.service,
         method: params.method,
@@ -352,10 +360,8 @@ test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and bl
   assert.equal((math as unknown as Record<string, unknown>).then, undefined)
   assert.equal((math as unknown as Record<string, unknown>).toJSON, undefined)
   assert.equal(await math.add(20, 22), 42)
-  assert.ok(
-    runtime.calls.some((c) => c.op === 'serial'),
-    'service() RPC proxy must dispatch through serial',
-  )
+  assert.equal(runtime.calls.at(-1)?.op, 'call_rpc')
+  assert.ok(!runtime.calls.some((c) => c.op === 'serial'))
   await assert.rejects(() => math.fail(), /boom/)
   await assert.rejects(() => math.missing(), /unknown method "missing"/)
 

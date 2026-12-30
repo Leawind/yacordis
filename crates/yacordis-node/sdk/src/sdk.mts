@@ -861,19 +861,6 @@ function makeFiberHandle(ackPromise: Promise<unknown>, ops: FiberHandleOps): Fib
   return handle
 }
 
-interface RpcMeta {
-  $rpc?: {
-    event?: unknown
-    methods?: unknown
-  }
-}
-
-interface RpcReply {
-  ok?: boolean
-  error?: string
-  value?: unknown
-}
-
 interface GetResult {
   found?: boolean
   value?: unknown
@@ -975,8 +962,8 @@ export class Context {
   }
 
   /**
-   * Publish a service declared in `provides` as RPC methods backed by `serial`
-   * events. The host installs the methods and metadata in one write and
+   * Publish RPC methods for a service declared in `provides`.
+   * The host installs the methods and metadata in one write and
    * releases the previous handler when the service is replaced. Callers invoke
    * methods through {@link service}. Each method receives the caller's scoped
    * {@link Context} as `this.caller`.
@@ -1028,8 +1015,8 @@ export class Context {
   }
 
   /**
-   * Create a typed async RPC client proxy for a service published via
-   * {@link setRpc}. Dispatches calls asynchronously over `serial`.
+   * Create a typed client for a native or {@link setRpc} service. The host
+   * selects the current endpoint by service name for each call.
    */
   service<K extends keyof Services & string>(name: K): RpcProxy<Services[K]>
   service<T = Record<string, (...args: any[]) => Promise<any>>>(name: string & {}): RpcProxy<T>
@@ -1047,22 +1034,15 @@ export class Context {
           return undefined
         }
         return async (...args: unknown[]) => {
-          const meta = await this.get<RpcMeta>(serviceName)
-          if (meta && meta.$rpc && typeof meta.$rpc.event === 'string') {
-            const reply = await this.serial<RpcReply>(meta.$rpc.event, { method: prop, args })
-            if (!reply || typeof reply !== 'object') {
-              throw new Error(`service "${serviceName}" did not respond to "${prop}"`)
-            }
-            if (!reply.ok) {
-              throw new Error(reply.error || `RPC call "${serviceName}.${prop}" failed`)
-            }
-            return reply.value
+          // A native method takes one JSON payload. A setRpc method treats
+          // null as no arguments and an array as the positional argument list.
+          // Only these two single-argument shapes need disambiguation.
+          if (args.length === 1 && (args[0] == null || Array.isArray(args[0]))) {
+            const metadata = await this.get(serviceName)
+            if (metadata !== undefined) return this.callRpc(serviceName, prop, args)
           }
-          if (await this.has(serviceName)) {
-            const payload = args.length === 0 ? null : args.length === 1 ? args[0] : args
-            return this.callRpc(serviceName, prop, payload)
-          }
-          throw new Error(`service "${serviceName}" is not available or does not expose RPC`)
+          const payload = args.length === 0 ? null : args.length === 1 ? args[0] : args
+          return this.callRpc(serviceName, prop, payload)
         }
       },
     })

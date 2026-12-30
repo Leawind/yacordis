@@ -821,8 +821,9 @@ impl Context {
     /// Invoke a method on a dynamic async RPC service, passing this context as
     /// the `caller`.
     ///
-    /// Resolves both native [`Context::set_rpc`] services and `$rpc`-backed
-    /// cross-language services (such as `@yacordis/sdk`'s `setRpc`).
+    /// Resolves the current [`Context::set_rpc`] or [`Context::set_rpc_event`]
+    /// endpoint once per call, including Node `setRpc`. Ordinary listeners
+    /// and JSON metadata alone cannot answer a service call.
     /// Use [`Self::bind_rpc`] to reject calls after a service is replaced.
     pub async fn call_rpc(
         &self,
@@ -831,26 +832,10 @@ impl Context {
         args: Value,
     ) -> Result<Value, ComponentError> {
         let method = method.into();
-        if let Some(rpc) = self.get::<RpcService>(service) {
-            return rpc.call(self.clone(), method, args).await;
-        }
-        if let Some(meta) = self.get::<Value>(service) {
-            if let Some(event) = meta
-                .get("$rpc")
-                .and_then(|r| r.get("event"))
-                .and_then(Value::as_str)
-            {
-                let payload = serde_json::json!({ "method": method, "args": args });
-                return crate::service::rpc_result(
-                    service,
-                    &method,
-                    self.serial(event, &payload).await,
-                );
-            }
-        }
-        Err(ComponentError::new(format!(
-            "rpc service `{service}` not available"
-        )))
+        let publication = crate::reflect::resolve(&self.core, self, service)
+            .and_then(|slot| slot.value.load_full())
+            .ok_or_else(|| ComponentError::new(format!("rpc service `{service}` not available")))?;
+        crate::service::call_publication(self.clone(), service, publication, method, args).await
     }
 
     /// Whether a value is currently available. A provider may satisfy a

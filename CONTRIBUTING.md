@@ -70,7 +70,7 @@ For an event-only component, `ctx.bail_on(&fiber, event, &args)` selects the act
 
 Use `binding.rpc()` for a real RPC endpoint on that same publication. On an ordinary host thread `client.call_blocking(method, args)` drives the same future as `client.call(method, args).await`. Use the async method on an executor thread.
 
-Use `ctx.call_rpc` for a fresh lookup on each call. For work that belongs to a particular publication, capture `ctx.bind_rpc(name)` once in the Rust host and keep that `RpcBinding` with the work. It supports native `set_rpc` and event-backed `set_rpc_event` (including Node `setRpc`). Raw JSON metadata alone cannot identify a handler.
+Use `ctx.call_rpc` for a fresh lookup on each call. For work that belongs to a particular publication, capture `ctx.bind_rpc(name)` once in the Rust host and keep that `RpcBinding` with the work. Both forms and Node's `ctx.service(name)` select the endpoint published by `set_rpc` or `set_rpc_event` (including Node `setRpc`). Raw JSON metadata alone cannot identify a handler. Event dispatch through `serial` still visits ordinary listeners in order.
 
 Every new assignment creates a different publication, even when the provider, event name and metadata stay the same. `binding.call(method, args).await` checks identity on first poll. Handle `error.source().is::<StaleRpcBinding>()` separately from a method error. Rebind explicitly only when the work can target a new provider. An in-flight call keeps its original handler, and an idle binding holds no guest or runtime resources alive.
 
