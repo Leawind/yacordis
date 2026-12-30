@@ -254,18 +254,23 @@ class GuestRuntime {
     const reqId = this.#nextReqId++
     return new Promise((resolve, reject) => {
       this.#pendingReplies.set(reqId, { resolve, reject })
-      writeFrame(
-        this.#socket,
-        {
-          type: 'host_call',
-          req_id: reqId,
-          frame_id: frameId,
-          ctx_id: ctxId,
-          op,
-          params,
-        },
-        binary,
-      )
+      try {
+        writeFrame(
+          this.#socket,
+          {
+            type: 'host_call',
+            req_id: reqId,
+            frame_id: frameId,
+            ctx_id: ctxId,
+            op,
+            params,
+          },
+          binary,
+        )
+      } catch (err) {
+        this.#pendingReplies.delete(reqId)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
     })
   }
 

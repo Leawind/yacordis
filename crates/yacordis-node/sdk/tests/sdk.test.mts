@@ -196,6 +196,14 @@ test('normalizeInject handles all accepted shapes and rejects invalid input', ()
     required: ['db', 'logger'],
     optional: ['cache'],
   })
+  assert.deepEqual(
+    normalizeInject({ a: null, b: undefined, c: { required: false }, d: { required: true } }),
+    {
+      required: ['d'],
+      optional: ['a', 'b', 'c'],
+    },
+  )
+  assert.throws(() => normalizeInject({ bad: { required: 'foo' } }), TypeError)
   assert.throws(() => normalizeInject('db' as unknown as InjectDeclaration), TypeError)
 })
 
@@ -375,6 +383,9 @@ test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and bl
   assert.ok(runtime.calls.some((c) => c.op === 'set' && c.params.name === 'math'))
   assert.equal((math as unknown as Record<string, unknown>).then, undefined)
   assert.equal((math as unknown as Record<string, unknown>).toJSON, undefined)
+  assert.equal((math as unknown as Record<string, unknown>).toString, undefined)
+  assert.equal((math as unknown as Record<string, unknown>).valueOf, undefined)
+  assert.equal((math as unknown as Record<string, unknown>).constructor, undefined)
   assert.equal(await math.add(20, 22), 42)
   assert.equal(runtime.calls.at(-1)?.op, 'call_rpc_positional')
   assert.ok(!runtime.calls.some((c) => c.op === 'serial'))
@@ -449,4 +460,110 @@ test('emitted dist/sdk.d.mts strips internal symbols and Node Buffer references'
   assert.ok(!codeOnly.includes('protocol.mjs'), 'public sdk.d.mts must not import protocol.mjs')
   assert.ok(!codeOnly.includes('normalizeComponent'), 'internal normalizeComponent must be stripped')
   assert.ok(!codeOnly.includes('_create'), 'internal Context._create must be stripped')
+})
+
+test('BlobWriter and BlobReader support chunking, slicing, early abort/close, and asyncDispose', async () => {
+  const chunksWritten: Uint8Array[] = []
+  const calls: string[] = []
+  let readCursor = 0
+  const remoteBytes = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+
+  const streamingRuntime = {
+    nextHandleId: () => 1,
+    nextRpcId: () => '1',
+    nextContextId: () => 2,
+    currentCaller: () => undefined,
+    registerCallback: () => 1,
+    maxFrameBytes: () => 2048,
+    async callRaw(op: string, params: Record<string, unknown>) {
+      calls.push(op)
+      if (op === 'blob_read') {
+        const ref = params.reference as { $blob: number }
+        if (ref.$blob === 1) {
+          return {
+            header: { value: { found: true, len: remoteBytes.byteLength, complete: false, read_id: 77 } },
+            binary: remoteBytes.subarray(0, 6),
+          }
+        }
+        return { header: { value: { found: false } }, binary: new Uint8Array(0) }
+      }
+      if (op === 'blob_read_chunk') {
+        const offset = Number(params.offset)
+        const maxLen = Number(params.max_len)
+        const slice = remoteBytes.subarray(offset, offset + maxLen)
+        readCursor = offset + slice.byteLength
+        return {
+          header: { value: { complete: readCursor >= remoteBytes.byteLength } },
+          binary: slice,
+        }
+      }
+      return { header: { value: undefined }, binary: new Uint8Array(0) }
+    },
+    async call(op: string, _params: Record<string, unknown>, _ctxId: number, binary?: Uint8Array) {
+      calls.push(op)
+      if (op === 'blob_write_begin') return { upload_id: 55 }
+      if (op === 'blob_write_chunk') {
+        if (binary) chunksWritten.push(binary.slice())
+        return undefined
+      }
+      if (op === 'blob_write_finish') return { $blob: 1, len: 3000 }
+      return undefined
+    },
+    async callOptimistic() {
+      return undefined
+    },
+    async disposeHandle() {
+      return true
+    },
+    async disposeFiber() {
+      return true
+    },
+    async updateFiber() {},
+    async setFiberInject() {},
+    async fiberState() {
+      return 'active'
+    },
+  }
+
+  const ctx = makeTestContext(streamingRuntime as unknown as MockRuntime)
+  const writer = await ctx.openBlobWriter({ totalLen: 3000 })
+  await writer.write(new Uint8Array(0))
+  await writer.write(new Uint8Array(2500).fill(7))
+  await writer.write(new Uint8Array(500).fill(8))
+  assert.equal(writer.bytesWritten, 3000)
+  assert.equal(chunksWritten.length, 4)
+  const ref = await writer.finish()
+  assert.deepEqual(ref, { $blob: 1, len: 3000 })
+  await assert.rejects(() => writer.write(new Uint8Array([1])), /already finished/)
+  await assert.rejects(() => writer.finish(), /already finished/)
+
+  const abortedWriter = await ctx.openBlobWriter()
+  await abortedWriter.abort()
+  await assert.rejects(() => abortedWriter.write(new Uint8Array([1])), /aborted/)
+
+  const asyncDisposeSym = (Symbol as { readonly asyncDispose?: symbol }).asyncDispose
+  if (typeof asyncDisposeSym === 'symbol') {
+    const disposableWriter = await ctx.openBlobWriter()
+    const dispose = (disposableWriter as unknown as Record<symbol, () => Promise<void>>)[asyncDisposeSym]
+    assert.ok(dispose)
+    await dispose.call(disposableWriter)
+    await assert.rejects(() => disposableWriter.write(new Uint8Array([1])), /aborted/)
+  }
+
+  // BlobReader.read(maxLen) slices initialChunk instead of ignoring maxLen.
+  const reader = await ctx.openBlobReader({ $blob: 1, len: remoteBytes.byteLength })
+  assert.ok(reader)
+  assert.deepEqual(await reader.read(2), new Uint8Array([0, 1]))
+  assert.deepEqual(await reader.read(3), new Uint8Array([2, 3, 4]))
+  assert.deepEqual(await reader.read(10), new Uint8Array([5]))
+  assert.deepEqual(await reader.read(2), new Uint8Array([6, 7]))
+  assert.deepEqual(await reader.read(10), new Uint8Array([8, 9]))
+  assert.equal(await reader.read(), undefined)
+  assert.equal(reader.bytesRead, 10)
+
+  const earlyReader = await ctx.openBlobReader({ $blob: 1, len: remoteBytes.byteLength })
+  assert.ok(earlyReader)
+  await earlyReader.close()
+  assert.ok(calls.includes('blob_read_abort'))
+  assert.equal(await earlyReader.read(), undefined)
 })

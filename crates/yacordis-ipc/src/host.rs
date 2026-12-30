@@ -178,7 +178,7 @@ impl IpcComponentHost {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stderr_tail = Arc::new(Mutex::new(String::new()));
-        let stderr_thread = stderr.and_then(|err| {
+        let mut stderr_thread = stderr.and_then(|err| {
             IpcSession::spawn_stderr_drainer(
                 err,
                 Arc::clone(&stderr_tail),
@@ -186,10 +186,31 @@ impl IpcComponentHost {
             )
         });
 
+        let deadline = std::time::Instant::now() + options.startup_timeout;
         let mut stream =
-            listener.accept_for_child(&mut child, options.startup_timeout, &stderr_tail)?;
+            listener.accept_for_child(&mut child, deadline, &stderr_tail, &mut stderr_thread)?;
 
-        // Perform hello/welcome handshake.
+        let cleanup_fail =
+            |mut child: std::process::Child, stderr_thread: Option<std::thread::JoinHandle<()>>| {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(t) = stderr_thread {
+                    let _ = t.join();
+                }
+            };
+
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            cleanup_fail(child, stderr_thread);
+            let stderr = stderr_tail.lock().unwrap().clone();
+            return Err(IpcError::StartupTimeout { stderr });
+        }
+        if let Err(err) = stream.set_read_timeout(Some(remaining)) {
+            cleanup_fail(child, stderr_thread);
+            return Err(IpcError::Transport(err));
+        }
+
+        // Perform hello/welcome handshake bounded by `startup_timeout`.
         let hello = match read_frame(&mut stream.reader, options.max_frame_bytes) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
@@ -201,24 +222,25 @@ impl IpcComponentHost {
                 let stderr = stderr_tail.lock().unwrap().clone();
                 return Err(IpcError::ProcessExited { status, stderr });
             }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                cleanup_fail(child, stderr_thread);
+                let stderr = stderr_tail.lock().unwrap().clone();
+                return Err(IpcError::StartupTimeout { stderr });
+            }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(t) = stderr_thread {
-                    let _ = t.join();
-                }
+                cleanup_fail(child, stderr_thread);
                 return Err(IpcError::Transport(err));
             }
         };
-
-        let cleanup_fail =
-            |mut child: std::process::Child, stderr_thread: Option<std::thread::JoinHandle<()>>| {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(t) = stderr_thread {
-                    let _ = t.join();
-                }
-            };
+        if let Err(err) = stream.set_read_timeout(None) {
+            cleanup_fail(child, stderr_thread);
+            return Err(IpcError::Transport(err));
+        }
 
         if hello.header["type"].as_str() != Some("hello") {
             cleanup_fail(child, stderr_thread);
@@ -227,7 +249,10 @@ impl IpcComponentHost {
             ));
         }
 
-        let found_proto = hello.header["protocol"].as_u64().unwrap_or(0) as u32;
+        let found_proto = hello.header["protocol"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
         if found_proto != PROTOCOL_VERSION {
             cleanup_fail(child, stderr_thread);
             return Err(IpcError::ProtocolMismatch {
@@ -271,7 +296,7 @@ impl IpcComponentHost {
         let lease = SessionLease::new();
         let session = IpcSession::start(
             Arc::clone(&lease),
-            stream.reader,
+            Box::new(stream.reader),
             stream.writer,
             stream.closer,
             child,
@@ -411,7 +436,9 @@ impl IpcComponentHost {
                 fiber: replacement.manifest.name.clone(),
             });
         }
-        let handles = ctx.replace_component(self.component(), replacement.component())?;
+        let handles = ctx
+            .replace_component_async(self.component(), replacement.component())
+            .await?;
         if !Arc::ptr_eq(&self.lease, &replacement.lease) {
             replacement
                 .lease
@@ -622,7 +649,9 @@ impl IpcModuleComponent {
                 fiber: self.manifest.name.clone(),
             });
         }
-        let handles = ctx.replace_component(self.component(), replacement.component())?;
+        let handles = ctx
+            .replace_component_async(self.component(), replacement.component())
+            .await?;
         if !Arc::ptr_eq(&self.lease, &replacement.lease) {
             replacement
                 .lease

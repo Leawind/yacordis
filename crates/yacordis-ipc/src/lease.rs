@@ -180,3 +180,89 @@ fn format_in_flight(map: &HashMap<&'static str, usize>) -> Vec<String> {
         .map(|(k, v)| format!("{k} × {v}"))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::PROTOCOL_VERSION;
+    use yacordis::{Context, Inject};
+
+    #[test]
+    fn session_lease_blocks_in_flight_caller_regs_and_closes_idempotently() {
+        let lease = SessionLease::new();
+        let g = lease.enter("listener").expect("open");
+        assert!(matches!(
+            lease.check_in_flight(),
+            Err(UnloadError::InFlight { calls }) if calls == vec!["listener × 1"]
+        ));
+        let owned = lease.enter_owned("async").expect("owned");
+        drop(g);
+        assert!(matches!(
+            lease.check_in_flight(),
+            Err(UnloadError::InFlight { calls }) if calls == vec!["async × 1"]
+        ));
+        drop(owned);
+        assert!(lease.check_in_flight().is_ok());
+
+        // Dummy root adapter for try_close check.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let closer = server.try_clone().unwrap();
+        let child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .spawn()
+                .unwrap()
+        } else {
+            std::process::Command::new("true").spawn().unwrap()
+        };
+        let session = crate::session::IpcSession::start(
+            Arc::clone(&lease),
+            Box::new(std::io::BufReader::new(server.try_clone().unwrap())),
+            Box::new(server),
+            Arc::new(move || {
+                let _ = closer.shutdown(std::net::Shutdown::Both);
+            }),
+            child,
+            None,
+            None,
+            Arc::new(Mutex::new(String::new())),
+            1024,
+            None,
+            std::time::Duration::from_secs(1),
+            None,
+            None,
+        );
+        let root = IpcComponent::create_root(
+            Some("root".into()),
+            Inject::none(),
+            Vec::new(),
+            Arc::clone(&session),
+            &lease,
+        );
+
+        let reg = lease.retain_caller_registration();
+        assert!(matches!(
+            lease.try_close(&root),
+            Err(UnloadError::CallerRegistrationsAlive { count: 1 })
+        ));
+        drop(reg);
+
+        let ctx = Context::new();
+        let fiber = ctx.provide(&["s"], |_| Ok(())).unwrap();
+        lease.fibers.register(fiber.clone(), Some("s".into()));
+        assert!(matches!(
+            lease.try_close(&root),
+            Err(UnloadError::FibersAlive { .. })
+        ));
+        fiber.dispose();
+
+        assert!(lease.try_close(&root).unwrap());
+        assert!(!lease.try_close(&root).unwrap());
+        assert!(lease.enter("after").is_none());
+        let _ = (client, PROTOCOL_VERSION);
+        session.shutdown(std::time::Duration::from_millis(100));
+    }
+}

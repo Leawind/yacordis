@@ -265,10 +265,22 @@ export class BlobReader implements AsyncIterable<Uint8Array> {
       return undefined
     }
     if (this.#initialChunk !== undefined) {
-      const chunk = this.#initialChunk
-      this.#initialChunk = undefined
+      const limit = maxLen !== undefined && Number.isInteger(maxLen) && maxLen > 0
+        ? Math.min(maxLen, this.#chunkLimit)
+        : this.#initialChunk.byteLength
+      let chunk: Uint8Array
+      if (limit < this.#initialChunk.byteLength) {
+        chunk = this.#initialChunk.subarray(0, limit)
+        this.#initialChunk = this.#initialChunk.subarray(limit)
+      } else {
+        chunk = this.#initialChunk
+        this.#initialChunk = undefined
+      }
       this.#offset += chunk.byteLength
-      if (this.#readId === undefined || this.#offset >= this.#totalLen) {
+      if (
+        this.#initialChunk === undefined
+        && (this.#readId === undefined || this.#offset >= this.#totalLen)
+      ) {
         this.#done = true
       }
       return chunk
@@ -695,8 +707,18 @@ export function normalizeInject(inject?: InjectDeclaration | null): NormalizedIn
     const required: string[] = []
     const optional: string[] = []
     for (const [key, value] of Object.entries(spec)) {
-      if (value === false) {
+      if (value === false || value === null || value === undefined) {
         optional.push(key)
+      } else if (typeof value === 'object' && 'required' in value) {
+        const req = (value as { required: unknown }).required
+        if (typeof req !== 'boolean') {
+          throw new TypeError(`inject entry \`${key}\` has non-boolean \`required\` flag`)
+        }
+        if (req) {
+          required.push(key)
+        } else {
+          optional.push(key)
+        }
       } else {
         required.push(key)
       }
@@ -1030,6 +1052,9 @@ export class Context {
           || prop === 'catch'
           || prop === 'finally'
           || prop === 'toJSON'
+          || prop === 'toString'
+          || prop === 'valueOf'
+          || prop === 'constructor'
         ) {
           return undefined
         }

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;

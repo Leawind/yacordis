@@ -160,3 +160,65 @@ fn optional_f64(value: Option<&Value>, field: &str) -> Result<Option<f64>, IpcEr
             .ok_or_else(|| IpcError::Protocol(format!("schema `{field}` must be a number"))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_schema_supports_all_types_and_rejects_invalid_definitions() {
+        assert!(parse_schema(&json!({ "type": "any" })).is_ok());
+        assert!(parse_schema(&json!({ "type": "boolean" })).is_ok());
+        let s = parse_schema(&json!({ "type": "string", "minLength": 2, "maxLength": 5 })).unwrap();
+        assert!(s.validate(&json!("abc")).is_empty());
+        assert!(!s.validate(&json!("a")).is_empty());
+
+        let n = parse_schema(&json!({ "type": "number", "minimum": 1.0, "maximum": 3.5 })).unwrap();
+        assert!(n.validate(&json!(2.5)).is_empty());
+        assert!(!n.validate(&json!(4.0)).is_empty());
+
+        let i = parse_schema(&json!({ "type": "integer", "minimum": 1, "maximum": 10 })).unwrap();
+        assert!(i.validate(&json!(5)).is_empty());
+        assert!(!i.validate(&json!(5.5)).is_empty());
+
+        let a = parse_schema(&json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "minItems": 1,
+            "maxItems": 2
+        }))
+        .unwrap();
+        assert!(a.validate(&json!(["ok"])).is_empty());
+        assert!(!a.validate(&json!([])).is_empty());
+
+        let e = parse_schema(&json!({ "enum": ["a", "b"] })).unwrap();
+        assert!(e.validate(&json!("a")).is_empty());
+        assert!(!e.validate(&json!("c")).is_empty());
+
+        let o = parse_schema(&json!({
+            "type": "object",
+            "properties": {
+                "host": { "type": "string" },
+                "port": { "type": "integer", "default": 8080 }
+            },
+            "required": ["host", "extra"],
+            "additionalProperties": true
+        }))
+        .unwrap();
+        assert!(
+            o.validate(&json!({ "host": "x", "extra": 1, "unknown": true }))
+                .is_empty()
+        );
+        assert!(!o.validate(&json!({ "host": "x" })).is_empty());
+
+        assert!(parse_schema(&json!("not-obj")).is_err());
+        assert!(parse_schema(&json!({ "type": "bogus" })).is_err());
+        assert!(parse_schema(&json!({ "enum": "bad" })).is_err());
+        assert!(parse_schema(&json!({ "type": 123 })).is_err());
+        assert!(parse_schema(&json!({ "type": "string", "minLength": -1 })).is_err());
+        assert!(parse_schema(&json!({ "type": "number", "minimum": "x" })).is_err());
+        assert!(parse_schema(&json!({ "type": "object", "required": [1] })).is_err());
+        assert!(parse_schema(&json!({ "type": "object", "properties": [] })).is_err());
+    }
+}

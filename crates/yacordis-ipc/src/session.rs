@@ -866,6 +866,12 @@ impl IpcSession {
         let req_id = self.next_control_req_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.pending_load_modules.lock().unwrap().insert(req_id, tx);
+        if self.dead.load(Ordering::Acquire) {
+            self.pending_load_modules.lock().unwrap().remove(&req_id);
+            return Err(IpcError::Protocol(
+                "component process disconnected".to_owned(),
+            ));
+        }
 
         let req = json!({
             "type": "load_module",
@@ -935,6 +941,9 @@ impl IpcSession {
             active_frames: Arc::clone(&self.active_frames),
             frame_id,
         };
+        if self.dead.load(Ordering::Acquire) {
+            return Invocation::Failed("component process disconnected".to_owned());
+        }
 
         let mut blob_frame = BlobFrame::enter();
         let mut request = json!({
@@ -990,13 +999,19 @@ impl IpcSession {
                                 let cb = GuestCallback::registered(self, disposer_id, ctx_id);
                                 let session = Arc::clone(self);
                                 Box::new(move || {
-                                    let _ = session.invoke(
+                                    if let Invocation::Failed(err) = session.invoke(
                                         "disposer",
                                         cb.id(),
                                         ctx_id,
                                         None,
                                         &Value::Null,
-                                    );
+                                    ) {
+                                        session.emit_log(
+                                            log_level::WARN,
+                                            "yacordis/ipc",
+                                            &format!("disposer failed: {err}"),
+                                        );
+                                    }
                                 }) as Disposer
                             })
                             .collect();
@@ -1064,6 +1079,11 @@ impl IpcSession {
                 channel: Arc::clone(&ch),
                 finished: false,
             };
+            if session.dead.load(Ordering::Acquire) {
+                guard.disarm();
+                return AsyncInvocation::Failed("component process disconnected".to_owned());
+            }
+            let mut blob_tracker = AsyncBlobTracker::default();
 
             let mut request = json!({
                 "type": "invoke",
@@ -1093,18 +1113,24 @@ impl IpcSession {
                 match ch.recv().await {
                     Some(FrameEvent::HostCall(call)) => {
                         session
-                            .handle_host_call_async(call, ctx_override.clone())
+                            .handle_host_call_async(
+                                call,
+                                ctx_override.clone(),
+                                Some(&mut blob_tracker),
+                            )
                             .await;
                     }
                     Some(FrameEvent::InvokeResult(result)) => {
                         guard.disarm();
                         if !result.ok {
+                            blob_tracker.settle(None);
                             let message = result
                                 .error
                                 .unwrap_or_else(|| format!("guest {kind} callback failed"));
                             return AsyncInvocation::Failed(message);
                         }
                         if !result.disposers.is_empty() {
+                            blob_tracker.settle(None);
                             let disposers = result
                                 .disposers
                                 .into_iter()
@@ -1119,7 +1145,7 @@ impl IpcSession {
                                         let cb = Arc::clone(&cb);
                                         let disp_session = Arc::clone(&disp_session);
                                         Box::pin(async move {
-                                            let _ = disp_session
+                                            if let AsyncInvocation::Failed(err) = disp_session
                                                 .invoke_async(
                                                     "disposer",
                                                     cb.id(),
@@ -1128,13 +1154,25 @@ impl IpcSession {
                                                     Value::Null,
                                                     None,
                                                 )
-                                                .await;
+                                                .await
+                                            {
+                                                disp_session.emit_log(
+                                                    log_level::WARN,
+                                                    "yacordis/ipc",
+                                                    &format!("async disposer failed: {err}"),
+                                                );
+                                            }
                                         })
                                             as BoxFuture<'static, ()>
                                     }) as AsyncDisposer
                                 })
                                 .collect();
                             return AsyncInvocation::Disposers(disposers);
+                        }
+                        if result.bailed {
+                            blob_tracker.settle(result.value.as_ref());
+                        } else {
+                            blob_tracker.settle(None);
                         }
                         return AsyncInvocation::Ok {
                             bailed: result.bailed,
@@ -1197,6 +1235,13 @@ impl IpcSession {
                 channel: Arc::clone(&ch),
                 finished: false,
             };
+            if session.dead.load(Ordering::Acquire) {
+                guard.disarm();
+                return Err(CordisError::ComponentError(ComponentError::new(
+                    "component process disconnected",
+                )));
+            }
+            let mut blob_tracker = AsyncBlobTracker::default();
 
             let request = json!({
                 "type": "invoke",
@@ -1245,13 +1290,17 @@ impl IpcSession {
                         }
                     }
                     Some(FrameEvent::HostCall(call)) => {
-                        session.handle_host_call_async(call, None).await;
+                        session
+                            .handle_host_call_async(call, None, Some(&mut blob_tracker))
+                            .await;
                     }
                     Some(FrameEvent::InvokeResult(result)) => {
                         guard.disarm();
                         if result.ok {
+                            blob_tracker.settle(result.value.as_ref());
                             return Ok(result.value.unwrap_or(Value::Null));
                         }
+                        blob_tracker.settle(None);
                         let message = result
                             .error
                             .unwrap_or_else(|| "guest middleware callback failed".to_owned());
@@ -1314,6 +1363,11 @@ impl IpcSession {
             active_frames: Arc::clone(&self.active_frames),
             frame_id,
         };
+        if self.dead.load(Ordering::Acquire) {
+            return Err(CordisError::ComponentError(ComponentError::new(
+                "component process disconnected",
+            )));
+        }
 
         let mut blob_frame = BlobFrame::enter();
         let request = json!({
@@ -1405,19 +1459,27 @@ impl IpcSession {
         }
     }
 
-    fn handle_host_call_async(
+    async fn handle_host_call_async(
         self: &Arc<Self>,
         call: HostCall,
         ctx_override: Option<(u64, Context)>,
-    ) -> BoxFuture<'static, ()> {
-        let session = Arc::clone(self);
-        Box::pin(async move {
-            let req_id = call.req_id;
-            match session.execute_host_call_async(call, ctx_override).await {
-                Ok((value, binary)) => session.send_reply(req_id, true, Some(value), None, &binary),
-                Err(error) => session.send_reply(req_id, false, None, Some(error), &[]),
+        blob_tracker: Option<&mut AsyncBlobTracker>,
+    ) {
+        let req_id = call.req_id;
+        let is_blob_mint = matches!(call.op.as_str(), "blob_write" | "blob_write_finish");
+        match self.execute_host_call_async(call, ctx_override).await {
+            Ok((value, binary)) => {
+                if is_blob_mint {
+                    if let (Some(tracker), Some(id)) =
+                        (blob_tracker, value.get("$blob").and_then(Value::as_u64))
+                    {
+                        tracker.record(id);
+                    }
+                }
+                self.send_reply(req_id, true, Some(value), None, &binary);
             }
-        })
+            Err(error) => self.send_reply(req_id, false, None, Some(error), &[]),
+        }
     }
 
     async fn execute_host_call_async(
@@ -1613,12 +1675,12 @@ impl IpcSession {
                 let handle = ctx
                     .component_dyn(child, config)
                     .map_err(|err| err.to_string())?;
-                let snapshot = handle.settled().await;
-                let fiber_id = handle.id();
-                let state = snapshot.state.as_str();
                 self.lease
                     .fibers
                     .register(handle.clone(), handle.name().or(manifest.name));
+                let snapshot = handle.settled().await;
+                let fiber_id = handle.id();
+                let state = snapshot.state.as_str();
                 self.resources.lock().unwrap().insert_handle(
                     call.ctx_id,
                     handle_id,
@@ -2329,7 +2391,7 @@ impl IpcSession {
             let live_fibers = self.lease.fibers.snapshot();
             let cb = self.on_disconnect.clone();
             if !live_fibers.is_empty() || cb.is_some() {
-                let _ = std::thread::Builder::new()
+                if let Ok(handle) = std::thread::Builder::new()
                     .name("yacordis-ipc-crash-cleanup".to_owned())
                     .spawn(move || {
                         for fiber in live_fibers {
@@ -2338,7 +2400,10 @@ impl IpcSession {
                         if let Some(cb) = cb {
                             cb(&reason);
                         }
-                    });
+                    })
+                {
+                    self.threads.lock().unwrap().push(handle);
+                }
             }
         }
     }
@@ -2451,6 +2516,36 @@ fn required_str(params: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing string parameter `{key}`"))
 }
 
+#[derive(Default)]
+struct AsyncBlobTracker {
+    minted: Vec<u64>,
+    settled: bool,
+}
+
+impl AsyncBlobTracker {
+    fn record(&mut self, id: u64) {
+        self.minted.push(id);
+    }
+
+    fn settle(&mut self, returned: Option<&Value>) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let minted = std::mem::take(&mut self.minted);
+        blobs::settle_minted(&minted, returned);
+    }
+}
+
+impl Drop for AsyncBlobTracker {
+    fn drop(&mut self) {
+        if !self.settled && !self.minted.is_empty() {
+            let minted = std::mem::take(&mut self.minted);
+            blobs::settle_minted(&minted, None);
+        }
+    }
+}
+
 struct BackgroundHostCall {
     call: HostCall,
     ctx_override: Option<(u64, Context)>,
@@ -2462,6 +2557,7 @@ struct BackgroundHostCall {
 fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<BackgroundHostCall>) {
     while let Ok(bg) = rx.recv() {
         let req_id = bg.call.req_id;
+        let is_blob_mint = matches!(bg.call.op.as_str(), "blob_write" | "blob_write_finish");
         // Drop the lease gate, caller guard, and blob frame before writing
         // `host_reply` so any guest awaiting this call in a disposer observes
         // a retired host-side call before `unload` runs.
@@ -2477,13 +2573,18 @@ fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<BackgroundHostCall>) {
                 );
                 continue;
             };
-            let _blob_frame = BlobFrame::enter();
+            let mut blob_frame = BlobFrame::enter();
             let BackgroundHostCall {
                 call,
                 ctx_override,
                 _caller,
             } = bg;
             let outcome = session.execute_host_call_with_ctx(call, ctx_override.as_ref());
+            if is_blob_mint {
+                if let Ok((ref value, _)) = outcome {
+                    blob_frame.keep_returned(Some(value));
+                }
+            }
             drop(_caller);
             drop(ctx_override);
             outcome
@@ -2542,21 +2643,22 @@ fn dispatch_frame(
                     .unwrap()
                     .get(&call.frame_id)
                     .cloned();
+                let req_id = call.req_id;
                 if let Some(tx) = maybe_tx {
-                    let req_id = call.req_id;
                     if tx.send(FrameEvent::HostCall(call)) {
                         return None;
                     }
-                    // Frame exited just as the message arrived: reply with an error.
-                    session.send_reply(
-                        req_id,
-                        false,
-                        None,
-                        Some("invocation frame already ended".to_owned()),
-                        &[],
-                    );
-                    return None;
                 }
+                // Frame already ended, timed out, or was cancelled: never fall
+                // through to the background worker for a scoped host call.
+                session.send_reply(
+                    req_id,
+                    false,
+                    None,
+                    Some("invocation frame already ended".to_owned()),
+                    &[],
+                );
+                return None;
             }
             // Snapshot the context in wire arrival order before any subsequent
             // `invoke_result` frame unblocks teardown and removes `ctx_id`.
@@ -2613,6 +2715,12 @@ fn dispatch_frame(
             if let Some(tx) = maybe_tx {
                 if frame.header["ok"].as_bool().unwrap_or(false) {
                     let callback_id = frame.header["callback_id"].as_u64().unwrap_or(0);
+                    if callback_id == 0 {
+                        let _ = tx.send(Err(
+                            "guest load_module returned invalid callback_id 0".to_owned()
+                        ));
+                        return None;
+                    }
                     let manifest_val = frame
                         .header
                         .get("manifest")
@@ -2653,11 +2761,18 @@ fn drain_output_stream<R: Read>(
     sink: Option<LogSink>,
     tail: Option<Arc<Mutex<String>>>,
 ) {
-    let reader = BufReader::new(stream);
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            break;
-        };
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        let line = String::from_utf8_lossy(&buf);
         if let Some(ref buf) = tail {
             let mut s = buf.lock().unwrap();
             if !s.is_empty() {
@@ -2827,5 +2942,214 @@ mod tests {
         assert!(resources.contexts.is_empty());
         assert!(resources.handles.is_empty());
         assert!(resources.executions.is_empty());
+    }
+
+    #[test]
+    fn drain_output_stream_handles_non_utf8_without_stopping() {
+        let data: &[u8] = b"first line\n\xff\xfe bad utf8\r\nlast line\n";
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lines_c = Arc::clone(&lines);
+        let tail = Arc::new(Mutex::new(String::new()));
+        drain_output_stream(
+            data,
+            log_level::INFO,
+            "stdout",
+            Some(Arc::new(move |_, _, line| {
+                lines_c.lock().unwrap().push(line.to_owned());
+            })),
+            Some(Arc::clone(&tail)),
+        );
+        let captured = lines.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(captured[0], "first line");
+        assert!(captured[1].contains('\u{FFFD}'));
+        assert_eq!(captured[2], "last line");
+    }
+
+    #[test]
+    fn mock_tcp_session_covers_ended_frame_zero_cb_and_async_blob_settlement() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut guest = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        guest.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+        let reader_stream = server.try_clone().unwrap();
+        let closer_stream = server.try_clone().unwrap();
+        let dummy_child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .spawn()
+                .unwrap()
+        } else {
+            std::process::Command::new("true").spawn().unwrap()
+        };
+
+        let lease = SessionLease::new();
+        let session = IpcSession::start(
+            lease,
+            Box::new(BufReader::new(reader_stream)),
+            Box::new(server),
+            Arc::new(move || {
+                let _ = closer_stream.shutdown(std::net::Shutdown::Both);
+            }),
+            dummy_child,
+            None,
+            None,
+            Arc::new(Mutex::new(String::new())),
+            1024 * 1024,
+            Some(Duration::from_secs(2)),
+            Duration::from_secs(2),
+            None,
+            None,
+        );
+
+        let mut guest_reader = BufReader::new(guest.try_clone().unwrap());
+
+        // 1. Ended frame_id != 0 replies with an error instead of hitting bg_worker.
+        write_frame(
+            &mut guest,
+            &json!({
+                "type": "host_call",
+                "req_id": 10,
+                "frame_id": 9999,
+                "ctx_id": 1,
+                "op": "has",
+                "params": { "name": "x" },
+            }),
+            &[],
+        )
+        .unwrap();
+        let reply = read_frame(&mut guest_reader, 1024 * 1024)
+            .unwrap()
+            .expect("host_reply");
+        assert_eq!(reply.header["type"], "host_reply");
+        assert_eq!(reply.header["req_id"], 10);
+        assert_eq!(reply.header["ok"], false);
+        assert!(
+            reply.header["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("already ended")
+        );
+
+        // 2. load_module_reply rejects callback_id == 0.
+        let (tx, rx) = mpsc::channel();
+        session.pending_load_modules.lock().unwrap().insert(5, tx);
+        write_frame(
+            &mut guest,
+            &json!({
+                "type": "load_module_reply",
+                "req_id": 5,
+                "ok": true,
+                "callback_id": 0,
+                "manifest": { "name": "bad", "provides": [] },
+            }),
+            &[],
+        )
+        .unwrap();
+        let err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("callback_id 0"), "{err}");
+
+        // 3. Background blob_write keeps its returned reference alive for adoption.
+        let root = Context::new();
+        let ctx_id = session.register_execution_context(root.clone());
+        let base_blobs = yacordis_loader::live_blobs();
+        write_frame(
+            &mut guest,
+            &json!({
+                "type": "host_call",
+                "req_id": 20,
+                "frame_id": 0,
+                "ctx_id": ctx_id,
+                "op": "blob_write",
+                "params": {},
+            }),
+            b"bg-bytes",
+        )
+        .unwrap();
+        let bg_reply = read_frame(&mut guest_reader, 1024 * 1024)
+            .unwrap()
+            .expect("bg blob_write reply");
+        assert_eq!(bg_reply.header["ok"], true);
+        let bg_ref = bg_reply.header["value"].clone();
+        assert_eq!(yacordis_loader::live_blobs(), base_blobs + 1);
+        let data = blobs::take(&bg_ref).expect("adopt bg blob");
+        assert_eq!(data.as_slice(), b"bg-bytes");
+
+        // 4. invoke_async settles minted blobs (keeps returned, drops unreturned).
+        let session_for_guest = Arc::clone(&session);
+        let guest_thread = std::thread::spawn(move || {
+            let invoke = read_frame(&mut guest_reader, 1024 * 1024)
+                .unwrap()
+                .expect("invoke");
+            let frame_id = invoke.header["frame_id"].as_u64().unwrap();
+            // Mint one blob to keep and one to discard.
+            write_frame(
+                &mut guest,
+                &json!({
+                    "type": "host_call",
+                    "req_id": 31,
+                    "frame_id": frame_id,
+                    "ctx_id": ctx_id,
+                    "op": "blob_write",
+                    "params": {},
+                }),
+                b"keep-me",
+            )
+            .unwrap();
+            let keep_reply = read_frame(&mut guest_reader, 1024 * 1024)
+                .unwrap()
+                .expect("keep reply");
+            let keep_ref = keep_reply.header["value"].clone();
+
+            write_frame(
+                &mut guest,
+                &json!({
+                    "type": "host_call",
+                    "req_id": 32,
+                    "frame_id": frame_id,
+                    "ctx_id": ctx_id,
+                    "op": "blob_write",
+                    "params": {},
+                }),
+                b"drop-me",
+            )
+            .unwrap();
+            let _ = read_frame(&mut guest_reader, 1024 * 1024)
+                .unwrap()
+                .expect("drop reply");
+
+            write_frame(
+                &mut guest,
+                &json!({
+                    "type": "invoke_result",
+                    "frame_id": frame_id,
+                    "ok": true,
+                    "bailed": true,
+                    "value": { "blob": keep_ref },
+                }),
+                &[],
+            )
+            .unwrap();
+            drop(session_for_guest);
+            keep_ref
+        });
+
+        let inv =
+            block_on_sync(session.invoke_async("listener", 1, ctx_id, None, Value::Null, None));
+        let keep_ref = guest_thread.join().unwrap();
+        assert!(matches!(inv, AsyncInvocation::Ok { bailed: true, .. }));
+        assert_eq!(yacordis_loader::live_blobs(), base_blobs + 1);
+        let kept = blobs::take(&keep_ref).expect("returned async blob kept");
+        assert_eq!(kept.as_slice(), b"keep-me");
+        assert_eq!(yacordis_loader::live_blobs(), base_blobs);
+
+        session.shutdown(Duration::from_millis(200));
     }
 }

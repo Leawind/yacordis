@@ -97,3 +97,72 @@ impl std::error::Error for IpcError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn ipc_error_display_and_source_cover_all_variants() {
+        let io = std::io::Error::other("io");
+        let spawn = IpcError::Spawn(io);
+        assert!(spawn.to_string().contains("spawn"));
+        assert!(spawn.source().is_some());
+
+        let transport = IpcError::Transport(std::io::Error::other("tr"));
+        assert!(transport.to_string().contains("transport"));
+        assert!(transport.source().is_some());
+
+        assert!(
+            IpcError::StartupTimeout {
+                stderr: String::new()
+            }
+            .to_string()
+            .contains("timed out")
+        );
+        assert!(
+            IpcError::StartupTimeout {
+                stderr: "boom".into()
+            }
+            .to_string()
+            .contains("boom")
+        );
+        assert!(
+            IpcError::ProcessExited {
+                status: Some(2),
+                stderr: "bad".into()
+            }
+            .to_string()
+            .contains("exit code 2")
+        );
+        assert!(
+            IpcError::ProcessExited {
+                status: None,
+                stderr: String::new()
+            }
+            .to_string()
+            .contains("signal")
+        );
+        assert!(
+            IpcError::ProtocolMismatch {
+                found: 1,
+                expected: 2
+            }
+            .to_string()
+            .contains("1")
+        );
+        assert!(IpcError::AuthFailed.to_string().contains("auth"));
+        assert!(IpcError::Manifest("m".into()).to_string().contains('m'));
+        assert!(IpcError::Protocol("p".into()).to_string().contains('p'));
+        assert!(
+            IpcError::RuntimeNotFound {
+                program: "node".into(),
+                message: "missing".into()
+            }
+            .to_string()
+            .contains("node")
+        );
+        assert!(IpcError::AuthFailed.source().is_none());
+    }
+}

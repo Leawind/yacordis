@@ -83,11 +83,22 @@ test('rejects oversized and inconsistent frame lengths', () => {
   badPrefix.writeUInt32BE(8, 4)
   const reader = new FrameReader(MAX_FRAME_BYTES)
   assert.throws(() => reader.push(badPrefix), /exceeds total length/)
+
+  for (const rawHeader of ['"hello"', '123', '[]', 'null']) {
+    const jsonBuf = Buffer.from(rawHeader, 'utf8')
+    const frame = Buffer.allocUnsafe(8 + jsonBuf.byteLength)
+    frame.writeUInt32BE(jsonBuf.byteLength, 0)
+    frame.writeUInt32BE(jsonBuf.byteLength, 4)
+    jsonBuf.copy(frame, 8)
+    assert.throws(() => new FrameReader().push(frame), /must be a JSON object/)
+  }
 })
 
 test('connectEndpoint validates endpoints and connects over loopback TCP', async () => {
   await assert.rejects(() => connectEndpoint('http://127.0.0.1:80'), /unsupported IPC endpoint/)
   await assert.rejects(() => connectEndpoint('tcp://127.0.0.1'), /invalid TCP IPC endpoint/)
+  await assert.rejects(() => connectEndpoint('tcp://:8080'), /invalid TCP IPC host/)
+  await assert.rejects(() => connectEndpoint('unix://'), /invalid Unix IPC endpoint/)
   await assert.rejects(() => connectEndpoint('tcp://127.0.0.1:0'), /invalid TCP IPC port/)
   await assert.rejects(() => connectEndpoint('tcp://127.0.0.1:70000'), /invalid TCP IPC port/)
 

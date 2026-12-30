@@ -146,7 +146,7 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     for (x, y) in ab.iter().zip(bb.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -264,4 +264,17 @@ pub fn inject_of(manifest: &ComponentManifest) -> Inject {
         inject = inject.opt(name.clone());
     }
     inject
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately() {
+        assert!(constant_time_eq("", ""));
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!constant_time_eq("abc", "abcd"));
+    }
 }

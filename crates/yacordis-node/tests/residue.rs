@@ -4,41 +4,14 @@
 //! process-global, so parallel sibling tests in the same binary would race
 //! the baseline.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
+
 use std::sync::{Arc, Mutex};
 
+use common::TempPluginDir;
 use serde_json::{Value, json};
 use yacordis::{Context, FiberState};
 use yacordis_node::NodeLoader;
-
-struct TempPluginDir {
-    path: PathBuf,
-}
-
-impl TempPluginDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("yacordis-node-residue-{label}-{pid}-{id}"));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp plugin dir");
-        Self { path }
-    }
-
-    fn write(&self, name: &str, contents: &str) -> PathBuf {
-        let file = self.path.join(name);
-        std::fs::write(&file, contents).expect("write fixture");
-        file
-    }
-}
-
-impl Drop for TempPluginDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 #[test]
 fn node_ipc_lifecycle_leaves_no_core_or_fiber_residue() {

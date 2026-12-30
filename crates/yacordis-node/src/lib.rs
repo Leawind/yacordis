@@ -155,13 +155,18 @@ impl NodeLoader {
             Some(path) => path.to_path_buf(),
             None => PathBuf::from("node"),
         };
-        let output = Command::new(&program)
-            .arg("--version")
-            .output()
-            .map_err(|err| IpcError::RuntimeNotFound {
-                program: program.display().to_string(),
-                message: err.to_string(),
-            })?;
+        let mut command = Command::new(&program);
+        command.arg("--version");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.output().map_err(|err| IpcError::RuntimeNotFound {
+            program: program.display().to_string(),
+            message: err.to_string(),
+        })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             return Err(IpcError::RuntimeNotFound {
@@ -351,8 +356,13 @@ fn ensure_node_version(binary: Option<&Path>, min_major: u32) -> Result<NodeInfo
 fn materialize_runtime() -> Result<PathBuf, IpcError> {
     static MATERIALIZED: OnceLock<PathBuf> = OnceLock::new();
     if let Some(runner) = MATERIALIZED.get() {
-        if runner.is_file() {
-            return Ok(runner.clone());
+        if let Some(dir) = runner.parent() {
+            if ["protocol.mjs", "sdk.mjs", "runner.mjs"]
+                .iter()
+                .all(|name| dir.join(name).is_file())
+            {
+                return Ok(runner.clone());
+            }
         }
     }
 
@@ -382,15 +392,19 @@ fn materialize_runtime() -> Result<PathBuf, IpcError> {
 }
 
 fn write_if_missing_atomic(target: &Path, bytes: &[u8]) -> Result<(), IpcError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     if target.is_file() {
         return Ok(());
     }
+    static SEQ: AtomicU64 = AtomicU64::new(1);
     let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("runtime.mjs");
-    let tmp = target.with_file_name(format!(".{name}.{pid}.tmp"));
+    let tmp = target.with_file_name(format!(".{name}.{pid}.{seq}.tmp"));
     std::fs::write(&tmp, bytes).map_err(IpcError::Transport)?;
     if let Err(err) = std::fs::rename(&tmp, target) {
         let _ = std::fs::remove_file(&tmp);
@@ -399,4 +413,64 @@ fn write_if_missing_atomic(target: &Path, bytes: &[u8]) -> Result<(), IpcError> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_node_major_and_options_builders() {
+        assert_eq!(parse_node_major("v24.21.0\n"), Some(24));
+        assert_eq!(parse_node_major("22.1.0"), Some(22));
+        assert_eq!(parse_node_major("unknown"), None);
+
+        let opts = NodeOptions::default()
+            .with_node_binary("/bin/node")
+            .with_min_node_major(None)
+            .with_isolated_env()
+            .with_call_timeout(Duration::from_secs(3))
+            .with_disposer_timeout(Duration::from_secs(4))
+            .with_cwd("/tmp")
+            .with_env("K", "V")
+            .with_node_arg("--expose-gc");
+        assert_eq!(opts.node_binary, Some(PathBuf::from("/bin/node")));
+        assert_eq!(opts.min_node_major, None);
+        assert!(opts.ipc.env_clear);
+        assert_eq!(opts.ipc.call_timeout, Some(Duration::from_secs(3)));
+        assert_eq!(opts.ipc.disposer_timeout, Duration::from_secs(4));
+        assert_eq!(opts.cwd, Some(PathBuf::from("/tmp")));
+        assert_eq!(opts.env, vec![("K".to_owned(), "V".to_owned())]);
+        assert_eq!(opts.node_args, vec!["--expose-gc".to_owned()]);
+    }
+
+    #[test]
+    fn write_if_missing_atomic_handles_concurrent_threads_without_collision() {
+        let dir = std::env::temp_dir().join(format!("yacordis-node-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("sdk.mjs");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let target = target.clone();
+                scope.spawn(move || {
+                    write_if_missing_atomic(&target, b"export const ok = true\n").unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "export const ok = true\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_runtime_writes_all_three_scripts() {
+        let runner = materialize_runtime().expect("materialize runtime");
+        let dir = runner.parent().expect("parent dir");
+        for name in ["protocol.mjs", "sdk.mjs", "runner.mjs"] {
+            assert!(dir.join(name).is_file(), "missing {name}");
+        }
+    }
 }

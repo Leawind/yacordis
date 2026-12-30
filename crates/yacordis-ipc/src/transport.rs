@@ -5,6 +5,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -27,10 +28,26 @@ pub enum TransportKind {
     Unix,
 }
 
+pub(crate) enum DuplexReader {
+    Tcp(BufReader<TcpStream>),
+    #[cfg(unix)]
+    Unix(BufReader<UnixStream>),
+}
+
+impl Read for DuplexReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            DuplexReader::Tcp(r) => r.read(buf),
+            #[cfg(unix)]
+            DuplexReader::Unix(r) => r.read(buf),
+        }
+    }
+}
+
 /// A full-duplex connected stream split into reader, writer, and a wake/close
 /// trigger for interrupting blocked reads during shutdown.
 pub(crate) struct DuplexStream {
-    pub(crate) reader: Box<dyn Read + Send>,
+    pub(crate) reader: DuplexReader,
     pub(crate) writer: Box<dyn Write + Send>,
     pub(crate) closer: Arc<dyn Fn() + Send + Sync>,
 }
@@ -41,7 +58,7 @@ impl DuplexStream {
         let reader_stream = stream.try_clone()?;
         let closer_stream = stream.try_clone()?;
         Ok(Self {
-            reader: Box::new(BufReader::with_capacity(16 * 1024, reader_stream)),
+            reader: DuplexReader::Tcp(BufReader::with_capacity(16 * 1024, reader_stream)),
             writer: Box::new(stream),
             closer: Arc::new(move || {
                 let _ = closer_stream.shutdown(Shutdown::Both);
@@ -54,12 +71,20 @@ impl DuplexStream {
         let reader_stream = stream.try_clone()?;
         let closer_stream = stream.try_clone()?;
         Ok(Self {
-            reader: Box::new(BufReader::with_capacity(16 * 1024, reader_stream)),
+            reader: DuplexReader::Unix(BufReader::with_capacity(16 * 1024, reader_stream)),
             writer: Box::new(stream),
             closer: Arc::new(move || {
                 let _ = closer_stream.shutdown(Shutdown::Both);
             }),
         })
+    }
+
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match &self.reader {
+            DuplexReader::Tcp(r) => r.get_ref().set_read_timeout(timeout),
+            #[cfg(unix)]
+            DuplexReader::Unix(r) => r.get_ref().set_read_timeout(timeout),
+        }
     }
 }
 
@@ -142,30 +167,55 @@ impl Listener {
     }
 
     /// Wait for the child to connect, failing fast if the child exits early.
+    /// Reaps the child and joins `stderr_thread` on every error path.
     pub(crate) fn accept_for_child(
         &self,
         child: &mut Child,
-        timeout: Duration,
+        deadline: Instant,
         stderr_buf: &Arc<Mutex<String>>,
+        stderr_thread: &mut Option<JoinHandle<()>>,
     ) -> Result<DuplexStream, IpcError> {
-        let deadline = Instant::now() + timeout;
         loop {
             match self.try_accept() {
                 Ok(Some(stream)) => return Ok(stream),
                 Ok(None) => {}
-                Err(err) => return Err(IpcError::Transport(err)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(t) = stderr_thread.take() {
+                        let _ = t.join();
+                    }
+                    return Err(IpcError::Transport(err));
+                }
             }
-            if let Some(status) = child.try_wait().map_err(IpcError::Transport)? {
-                let stderr = capture_stderr(stderr_buf);
-                return Err(IpcError::ProcessExited {
-                    status: status.code(),
-                    stderr,
-                });
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if let Some(t) = stderr_thread.take() {
+                        let _ = t.join();
+                    }
+                    let stderr = stderr_buf.lock().unwrap().clone();
+                    return Err(IpcError::ProcessExited {
+                        status: status.code(),
+                        stderr,
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(t) = stderr_thread.take() {
+                        let _ = t.join();
+                    }
+                    return Err(IpcError::Transport(err));
+                }
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                let stderr = capture_stderr(stderr_buf);
+                if let Some(t) = stderr_thread.take() {
+                    let _ = t.join();
+                }
+                let stderr = stderr_buf.lock().unwrap().clone();
                 return Err(IpcError::StartupTimeout { stderr });
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -210,8 +260,32 @@ impl Drop for Listener {
     }
 }
 
-fn capture_stderr(stderr_buf: &Arc<Mutex<String>>) -> String {
-    // Allow a brief grace moment for the stderr reader thread to drain final lines.
-    std::thread::sleep(Duration::from_millis(15));
-    stderr_buf.lock().unwrap().clone()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn tcp_listener_accepts_stream_with_read_timeout_and_closer() {
+        let listener = Listener::bind(TransportKind::Tcp).expect("bind tcp");
+        let endpoint = listener.endpoint().to_owned();
+        let addr = endpoint.strip_prefix("tcp://").expect("tcp scheme");
+        let client = TcpStream::connect(addr).expect("connect tcp");
+        let mut server = listener.try_accept().expect("accept").expect("stream");
+        server
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set timeout");
+        let mut buf = [0u8; 4];
+        let err = server.reader.read(&mut buf).expect_err("should timeout");
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        server.set_read_timeout(None).expect("clear timeout");
+        server.writer.write_all(b"ping").expect("write");
+        let mut client = client;
+        client.read_exact(&mut buf).expect("read ping");
+        assert_eq!(&buf, b"ping");
+        (server.closer)();
+    }
 }

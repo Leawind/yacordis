@@ -30,6 +30,10 @@ export function connectEndpoint(endpoint: string): Promise<net.Socket> {
       }
       const host = rest.slice(0, colon)
       const port = Number(rest.slice(colon + 1))
+      if (!host) {
+        reject(new Error(`invalid TCP IPC host in endpoint: ${endpoint}`))
+        return
+      }
       if (!Number.isInteger(port) || port <= 0 || port > 65535) {
         reject(new Error(`invalid TCP IPC port in endpoint: ${endpoint}`))
         return
@@ -38,6 +42,10 @@ export function connectEndpoint(endpoint: string): Promise<net.Socket> {
       socket.setNoDelay(true)
     } else if (endpoint.startsWith('unix://')) {
       const socketPath = endpoint.slice('unix://'.length)
+      if (!socketPath) {
+        reject(new Error(`invalid Unix IPC endpoint: ${endpoint}`))
+        return
+      }
       socket = net.createConnection({ path: socketPath })
     } else {
       reject(new Error(`unsupported IPC endpoint scheme: ${endpoint}`))
@@ -102,8 +110,11 @@ export class FrameReader {
       const jsonBuf = this.#consume(jsonLen)
       const binLen = totalLen - jsonLen
       const binary = binLen > 0 ? this.#consume(binLen) : EMPTY_BUFFER
-      const header = JSON.parse(jsonBuf.toString('utf8')) as WireHeader
-      frames.push({ header, binary })
+      const header = JSON.parse(jsonBuf.toString('utf8')) as unknown
+      if (typeof header !== 'object' || header === null || Array.isArray(header)) {
+        throw new Error('IPC frame header must be a JSON object')
+      }
+      frames.push({ header: header as WireHeader, binary })
     }
     return frames
   }

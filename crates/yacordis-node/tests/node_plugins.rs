@@ -758,6 +758,16 @@ export function apply(ctx) {
     );
 
     // console.log must not break IPC and should arrive in log_sink.
+    let log_deadline = Instant::now() + Duration::from_secs(2);
+    while !logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("tick from console.log"))
+        && Instant::now() < log_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
         logs.lock()
             .unwrap()
@@ -2527,4 +2537,58 @@ export async function apply(ctx) {
         worker.unload_async().await.expect("unload shared worker");
         assert!(worker.is_unloaded());
     });
+}
+
+#[test]
+fn async_listener_blob_and_background_write_blob_survive_frame_exit() {
+    let dir = TempPluginDir::new("async-blobs");
+    let entry = dir.write(
+        "blob_async.mjs",
+        r#"
+export const name = 'async-blob-demo'
+export function apply(ctx) {
+  ctx.on('blob/async-make', async (args) => {
+    const keep = await ctx.writeBlob(new Uint8Array([1, 2, 3, 4]))
+    // Unreturned blob should be reclaimed when the async invocation finishes.
+    await ctx.writeBlob(new Uint8Array([9, 9, 9]))
+    return { keep, tag: args.tag }
+  })
+  const timer = setTimeout(async () => {
+    const bg = await ctx.writeBlob(new Uint8Array([5, 6, 7]))
+    await ctx.emit('blob/bg-ready', { bg })
+  }, 10)
+  return () => clearTimeout(timer)
+}
+"#,
+    );
+
+    let ctx = Context::new();
+    let bg_ref = Arc::new(Mutex::new(None::<Value>));
+    let bg_ref_c = Arc::clone(&bg_ref);
+    ctx.on("blob/bg-ready", move |_, args| {
+        *bg_ref_c.lock().unwrap() = Some(args["bg"].clone());
+        None
+    })
+    .unwrap();
+
+    let host = NodeLoader::load_file(&entry).expect("load blob_async");
+    let fiber = host.install(&ctx, json!({})).expect("install blob_async");
+    let base = yacordis_loader::live_blobs();
+
+    let reply = block_on(ctx.serial("blob/async-make", &json!({ "tag": "ok" }))).expect("reply");
+    assert_eq!(reply["tag"], "ok");
+    let adopted = blobs::take(&reply["keep"]).expect("returned async blob must survive");
+    assert_eq!(adopted.as_slice(), &[1, 2, 3, 4]);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while bg_ref.lock().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let bg = bg_ref.lock().unwrap().take().expect("bg blob event");
+    let bg_bytes = blobs::take(&bg).expect("background writeBlob must survive");
+    assert_eq!(bg_bytes.as_slice(), &[5, 6, 7]);
+    assert_eq!(yacordis_loader::live_blobs(), base);
+
+    fiber.dispose();
+    host.unload().expect("unload blob_async");
 }
