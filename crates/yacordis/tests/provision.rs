@@ -149,6 +149,45 @@ fn child_providers_are_owned_by_the_installing_effect() {
 }
 
 #[test]
+fn pending_snapshot_tracks_missing_dependencies_and_conflicts_independently() {
+    let root = Context::new();
+    let available = root.provide(&["ready"], |_| Ok(())).unwrap();
+    let owner = root.provide(&["output"], |_| Ok(())).unwrap();
+    let waiter = root
+        .inject_provide(
+            Inject::required(&["ready", "input"]).opt("optional"),
+            &["output", "free"],
+            |_| Ok(()),
+        )
+        .unwrap();
+    let both = waiter.snapshot();
+    assert_eq!(both.state, FiberState::Pending);
+    assert_eq!(both.missing, ["input"]);
+    assert_eq!(both.conflicts, ["output"]);
+
+    let input = root.provide(&["input"], |_| Ok(())).unwrap();
+    let conflict = waiter.snapshot();
+    assert_eq!(conflict.state, FiberState::Pending);
+    assert!(conflict.missing.is_empty());
+    assert_eq!(conflict.conflicts, ["output"]);
+
+    input.dispose();
+    owner.dispose();
+    let missing = waiter.snapshot();
+    assert_eq!(missing.state, FiberState::Pending);
+    assert_eq!(missing.missing, ["input"]);
+    assert!(missing.conflicts.is_empty());
+
+    let input = root.provide(&["input"], |_| Ok(())).unwrap();
+    let ready = waiter.snapshot();
+    assert_eq!(ready.state, FiberState::Active);
+    assert!(ready.missing.is_empty() && ready.conflicts.is_empty());
+    waiter.dispose();
+    input.dispose();
+    available.dispose();
+}
+
+#[test]
 fn requests_are_atomic_and_snapshots_report_live_conflicts_in_declaration_order() {
     let ctx = Context::new();
     let a = ctx.component_dyn(provider(&["a"]), json!("first")).unwrap();

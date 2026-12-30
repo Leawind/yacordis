@@ -1592,9 +1592,11 @@ impl FiberHandle {
         self.state() == FiberState::Active
     }
 
-    /// Snapshot of the fiber's lifecycle, including missing required
-    /// services while pending, the failure reason while failed, and any
-    /// load or teardown phase in flight.
+    /// Read the fiber's state and blockers together. A pending fiber can
+    /// have both [`FiberSnapshot::missing`] dependencies and
+    /// [`FiberSnapshot::conflicts`] over declared service names. Inspect
+    /// both lists even when one is nonempty. For an observation after
+    /// in-flight lifecycle work finishes, use [`Self::settled`].
     pub fn snapshot(&self) -> FiberSnapshot {
         match self.upgrade() {
             Some(fiber) => fiber.snapshot(),
