@@ -585,6 +585,41 @@ fn bench_dependency_scaling(c: &mut Criterion) {
         assert!(provider.is_active() && handles.iter().all(FiberHandle::is_active));
     }
 
+    // Replacing a plain value invalidates observers without visiting every
+    // injector. Measure the empty and observed paths on the same graph.
+    for consumers in [1usize, 128] {
+        let ctx = Context::new().isolate("svc");
+        let (tx, rx) = mpsc::channel();
+        let owner = ctx
+            .provide(&["svc"], move |writer| {
+                writer.set("svc", Arc::new(json!({"n": 1})))?;
+                tx.send(writer.clone()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let writer = rx.try_recv().unwrap();
+        let handles: Vec<_> = (0..consumers)
+            .map(|_| ctx.component(ConsumerComponent, Value::Null).unwrap())
+            .collect();
+        let signal = handles[0].signal();
+        let value = Arc::new(json!({"n": 2}));
+        let rewrite = || writer.set("svc", value.clone()).unwrap();
+        group.bench_function(BenchmarkId::new("rewrite", consumers), |b| b.iter(rewrite));
+        let observer = ctx
+            .service_events()
+            .on("publication", |ctx, args| {
+                black_box(ctx.bind_service(args[0].as_str().unwrap()).unwrap());
+                None
+            })
+            .unwrap();
+        group.bench_function(BenchmarkId::new("observed_rewrite", consumers), |b| {
+            b.iter(rewrite)
+        });
+        assert!(!signal.is_cancelled() && handles.iter().all(FiberHandle::is_active));
+        observer.dispose();
+        owner.dispose();
+    }
+
     // A single execution publishes a batch. One consumer requires all keys,
     // exercising the grouping of touched bindings by subscriber.
     for count in [2usize, 8, 32] {
