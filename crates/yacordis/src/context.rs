@@ -845,10 +845,39 @@ impl Context {
         args: Value,
     ) -> Result<Value, ComponentError> {
         let method = method.into();
-        let publication = crate::reflect::resolve(&self.core, self, service)
-            .and_then(|slot| slot.value.load_full())
-            .ok_or_else(|| ComponentError::new(format!("rpc service `{service}` not available")))?;
+        let publication = self.rpc_publication(service)?;
         crate::service::call_publication(self.clone(), service, publication, method, args).await
+    }
+
+    /// Invoke a dynamic service with a list of positional arguments.
+    /// Event-backed methods receive the complete list, including a single
+    /// array or null. A native method receives null for zero arguments, the
+    /// value for one argument, and an array for multiple arguments.
+    /// Use [`Self::call_rpc`] to pass an already encoded JSON payload.
+    pub async fn call_rpc_positional(
+        &self,
+        service: &str,
+        method: impl Into<String>,
+        mut args: Vec<Value>,
+    ) -> Result<Value, ComponentError> {
+        let method = method.into();
+        let publication = self.rpc_publication(service)?;
+        // Adapt and dispatch against the same publication even during replacement.
+        let payload = if publication.endpoint.is_some() || args.len() > 1 {
+            Value::Array(args)
+        } else {
+            args.pop().unwrap_or(Value::Null)
+        };
+        crate::service::call_publication(self.clone(), service, publication, method, payload).await
+    }
+
+    fn rpc_publication(
+        &self,
+        service: &str,
+    ) -> Result<Arc<crate::reflect::Publication>, ComponentError> {
+        crate::reflect::resolve(&self.core, self, service)
+            .and_then(|slot| slot.value.load_full())
+            .ok_or_else(|| ComponentError::new(format!("rpc service `{service}` not available")))
     }
 
     /// Whether a value is currently available. A provider may satisfy a

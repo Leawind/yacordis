@@ -193,6 +193,60 @@ fn idle_rpc_binding_retains_neither_runtime_nor_handler() {
 }
 
 #[test]
+fn positional_rpc_keeps_the_argument_shape_of_the_selected_publication() {
+    let root = Context::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = root
+        .provide(&["echo"], move |ctx| {
+            tx.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let publisher = rx.try_recv().unwrap();
+    let request = || root.call_rpc_positional("echo", "capture", vec![json!([1, 2])]);
+    let before_publish = request();
+    publisher
+        .set_rpc_event(
+            "echo",
+            json!({"$rpc": {"event": "capture"}}),
+            |_, _| None,
+            |_, request| async move {
+                // Suspend after dispatch so the native replacement can take over.
+                let mut first = true;
+                std::future::poll_fn(|cx| {
+                    if std::mem::take(&mut first) {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                Some(json!({"ok": true, "value": request["args"]}))
+            },
+        )
+        .unwrap();
+    let mut in_flight = std::pin::pin!(before_publish);
+    assert!(
+        in_flight
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    let next = request();
+    publisher
+        .set_rpc(
+            "echo",
+            Arc::new(|_, _, args| Box::pin(async move { Ok(args) })),
+        )
+        .unwrap();
+    assert_eq!(block_on(next).unwrap(), json!([1, 2]));
+    assert_eq!(block_on(in_flight).unwrap(), json!([[1, 2]]));
+    owner.dispose();
+    assert!(block_on(request()).is_err());
+}
+
+#[test]
 fn bound_rpc_targets_only_its_own_hook_and_releases_it_during_replacement() {
     let root = Context::new();
     let (tx, rx) = std::sync::mpsc::channel();

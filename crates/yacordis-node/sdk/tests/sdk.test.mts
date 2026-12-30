@@ -117,7 +117,7 @@ class MockRuntime implements RuntimeBridge {
       if (handler) await handler(params.args)
       return undefined
     }
-    if (op === 'call_rpc') {
+    if (op === 'call_rpc' || op === 'call_rpc_positional') {
       const endpoint = this.endpoints.get(String(params.service))
       if (endpoint) {
         const reply = await endpoint(params) as { ok: boolean; value?: unknown; error?: string }
@@ -341,6 +341,22 @@ test('setRpc publishes its callback and metadata in one set per replacement', as
   }
 })
 
+test('service sends positional arguments without consulting a previous publication', async () => {
+  const runtime = new MockRuntime()
+  const ctx = makeTestContext(runtime)
+  const proxy = ctx.service<{ capture(...args: unknown[]): unknown }>('api')
+  for (const args of [[[1, 2]], [null], [[]], [], [42], [{ a: 1 }], [1, 2]]) {
+    runtime.calls.length = 0
+    await proxy.capture(...args)
+    assert.deepEqual(runtime.calls.map(c => c.op), ['call_rpc_positional'])
+    assert.deepEqual(runtime.calls[0]?.params, { service: 'api', method: 'capture', args })
+  }
+  runtime.calls.length = 0
+  await ctx.callRpc('api', 'capture', [1, 2])
+  assert.deepEqual(runtime.calls.map(c => c.op), ['call_rpc'])
+  assert.deepEqual(runtime.calls[0]?.params.args, [1, 2])
+})
+
 test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and blobs', async () => {
   const runtime = new MockRuntime()
   const ctx = makeTestContext(runtime)
@@ -360,7 +376,7 @@ test('Context dispatches optimistic calls, RPC proxies, effects, isolate, and bl
   assert.equal((math as unknown as Record<string, unknown>).then, undefined)
   assert.equal((math as unknown as Record<string, unknown>).toJSON, undefined)
   assert.equal(await math.add(20, 22), 42)
-  assert.equal(runtime.calls.at(-1)?.op, 'call_rpc')
+  assert.equal(runtime.calls.at(-1)?.op, 'call_rpc_positional')
   assert.ok(!runtime.calls.some((c) => c.op === 'serial'))
   await assert.rejects(() => math.fail(), /boom/)
   await assert.rejects(() => math.missing(), /unknown method "missing"/)

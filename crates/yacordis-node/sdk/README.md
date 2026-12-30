@@ -33,6 +33,8 @@ Declare every service in `provides`. The host reserves all names in the componen
 
 `ctx.setRpc` publishes the handler and its metadata in a single write. Replacing the service with `ctx.setRpc` or `ctx.set` releases its previous RPC handler. Clients can keep the same `ctx.service('greeter')` proxy across RPC replacements.
 
+`ctx.service(name)` sends each method's argument list in one `call_rpc_positional` request. A single array or `null` stays one argument when a service switches between Node and native implementations. Use the matching host and runner. For a pre-encoded payload, `ctx.callRpc(name, method, payload)` still uses `call_rpc`.
+
 The host rejects writes through an undeclared or differently isolated context. Even unawaited writes are checked before the enclosing callback completes.
 
 ## Sharing an isolated service

@@ -2015,6 +2015,80 @@ export async function apply(ctx) {
 }
 
 #[test]
+fn service_proxy_preserves_arguments_across_native_and_node_replacement() {
+    let dir = TempPluginDir::new("rpc-arguments");
+    let client = NodeLoader::load_file(dir.write(
+        "client.mjs",
+        r#"
+export const provides = ['probe']
+export function apply(ctx) {
+  const service = ctx.service('capture')
+  return ctx.setRpc('probe', {
+    async run() {
+      const out = []
+      for (const args of [[[1, 2]], [null], [[]], [], [42], [{ a: 1 }], [1, 2]]) {
+        out.push(await service.capture(...args))
+      }
+      return out
+    },
+    raw() { return ctx.callRpc('capture', 'capture', [1, 2]) },
+  })
+}
+"#,
+    ))
+    .unwrap();
+    let server = NodeLoader::load_file(dir.write(
+        "server.mjs",
+        r#"
+export const provides = ['capture']
+export function apply(ctx) {
+  return ctx.setRpc('capture', { capture(...args) { return args } })
+}
+"#,
+    ))
+    .unwrap();
+
+    let root = Context::new();
+    let caller = client.install(&root, json!({})).unwrap();
+    let probe = root.bind_rpc("probe").unwrap();
+    let check_node = || {
+        let provider = server.install(&root, json!({})).unwrap();
+        assert_eq!(
+            probe.call_blocking("run", Value::Null).unwrap(),
+            json!([[[1, 2]], [null], [[]], [], [42], [{"a": 1}], [1, 2]])
+        );
+        assert_eq!(
+            probe.call_blocking("raw", Value::Null).unwrap(),
+            json!([1, 2])
+        );
+        provider.dispose();
+    };
+    check_node();
+    let native = root
+        .provide(&["capture"], |ctx| {
+            ctx.set_rpc(
+                "capture",
+                Arc::new(|_, _, value| Box::pin(async move { Ok(value) })),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        probe.call_blocking("run", Value::Null).unwrap(),
+        json!([[1, 2], null, [], null, 42, {"a": 1}, [1, 2]])
+    );
+    assert_eq!(
+        probe.call_blocking("raw", Value::Null).unwrap(),
+        json!([1, 2])
+    );
+    native.dispose();
+    check_node();
+    caller.dispose();
+    client.unload().unwrap();
+    server.unload().unwrap();
+}
+
+#[test]
 fn same_name_rpc_providers_in_separate_node_processes_respect_isolation() {
     let dir = TempPluginDir::new("isolated-rpc");
     let entry = dir.write(

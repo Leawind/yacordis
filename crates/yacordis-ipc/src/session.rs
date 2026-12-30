@@ -220,6 +220,29 @@ struct HostCall {
     binary: Vec<u8>,
 }
 
+impl HostCall {
+    async fn invoke_rpc(mut self, ctx: &Context) -> Result<(Value, Vec<u8>), String> {
+        let service = required_str(&self.params, "service")?;
+        let method = required_str(&self.params, "method")?;
+        let args = self
+            .params
+            .get_mut("args")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        let result = if self.op == "call_rpc_positional" {
+            let Value::Array(args) = args else {
+                return Err("call_rpc_positional requires an argument list".to_owned());
+            };
+            ctx.call_rpc_positional(&service, method, args).await
+        } else {
+            ctx.call_rpc(&service, method, args).await
+        };
+        result
+            .map(|value| (value, Vec::new()))
+            .map_err(|err| err.to_string())
+    }
+}
+
 struct InvokeResult {
     ok: bool,
     bailed: bool,
@@ -1500,16 +1523,9 @@ impl IpcSession {
                 ctx.parallel(&name, &args).await;
                 return Ok((Value::Null, Vec::new()));
             }
-            "call_rpc" => {
+            "call_rpc" | "call_rpc_positional" => {
                 let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
-                let service = required_str(&call.params, "service")?;
-                let method = required_str(&call.params, "method")?;
-                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
-                let value = ctx
-                    .call_rpc(&service, &method, args)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                return Ok((value, Vec::new()));
+                return call.invoke_rpc(&ctx).await;
             }
             "waterfall" => {
                 let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
@@ -1950,14 +1966,7 @@ impl IpcSession {
                 block_on_sync(ctx.parallel(&name, &args));
                 Ok((Value::Null, Vec::new()))
             }
-            "call_rpc" => {
-                let service = required_str(&call.params, "service")?;
-                let method = required_str(&call.params, "method")?;
-                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
-                let value = block_on_sync(ctx.call_rpc(&service, &method, args))
-                    .map_err(|err| err.to_string())?;
-                Ok((value, Vec::new()))
-            }
+            "call_rpc" | "call_rpc_positional" => block_on_sync(call.invoke_rpc(&ctx)),
             "middleware" => {
                 let scope = call.params["scope"].as_str().unwrap_or("global");
                 let name = required_str(&call.params, "name")?;
@@ -2674,6 +2683,33 @@ fn drain_output_stream<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_rpc_rejects_malformed_arguments_before_dispatch() {
+        let root = Context::new();
+        let owner = root
+            .provide(&["echo"], |ctx| {
+                ctx.set_rpc(
+                    "echo",
+                    Arc::new(|_, _, _| panic!("invalid RPC reached the endpoint")),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        for invalid in [Value::Null, json!(42), json!({"arg": 1})] {
+            let call = HostCall {
+                req_id: 1,
+                frame_id: 0,
+                ctx_id: 1,
+                op: "call_rpc_positional".into(),
+                params: json!({"service": "echo", "method": "capture", "args": invalid}),
+                binary: vec![],
+            };
+            let err = block_on_sync(call.invoke_rpc(&root)).unwrap_err();
+            assert!(err.contains("argument list"));
+        }
+        owner.dispose();
+    }
 
     #[test]
     fn single_timeout_wakes_without_scheduling_a_successor() {

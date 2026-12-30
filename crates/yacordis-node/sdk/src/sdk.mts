@@ -1016,7 +1016,7 @@ export class Context {
 
   /**
    * Create a typed client for a native or {@link setRpc} service. The host
-   * selects the current endpoint by service name for each call.
+   * selects the current endpoint and interprets the argument list in one call.
    */
   service<K extends keyof Services & string>(name: K): RpcProxy<Services[K]>
   service<T = Record<string, (...args: any[]) => Promise<any>>>(name: string & {}): RpcProxy<T>
@@ -1033,17 +1033,8 @@ export class Context {
         ) {
           return undefined
         }
-        return async (...args: unknown[]) => {
-          // A native method takes one JSON payload. A setRpc method treats
-          // null as no arguments and an array as the positional argument list.
-          // Only these two single-argument shapes need disambiguation.
-          if (args.length === 1 && (args[0] == null || Array.isArray(args[0]))) {
-            const metadata = await this.get(serviceName)
-            if (metadata !== undefined) return this.callRpc(serviceName, prop, args)
-          }
-          const payload = args.length === 0 ? null : args.length === 1 ? args[0] : args
-          return this.callRpc(serviceName, prop, payload)
-        }
+        return (...args: unknown[]) =>
+          this.#runtime.call('call_rpc_positional', { service: serviceName, method: prop, args }, this.#ctxId)
       },
     })
   }

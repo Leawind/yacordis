@@ -10,6 +10,12 @@ The manifest in `hello`, `load_module_reply` and each child `component` request 
 
 Use the `set` host call with `{ "name": "cache", "value": { "limit": 64 } }` to publish or replace a value. For RPC, include `rpc_callback_id` in the same request and the event name in `value.$rpc.event`. The host registers the endpoint after checking ownership and retires it with the value. The host rejects writes outside the current fiber's declarations, including writes through a different isolation group. Install a child with its own manifest to publish a service in a derived context.
 
+## RPC arguments
+
+Use `call_rpc_positional` for a method with positional arguments. Send the service name, method and an `args` array in one request. For example, `{ "service": "demo", "method": "capture", "args": [[1, 2]] }` passes one array. The host selects the current publication once. An event-backed endpoint receives the argument list intact. A native endpoint receives a single JSON payload, with zero arguments mapped to `null`, one to its value and multiple to an array.
+
+Use `call_rpc` for an already encoded JSON payload. This operation forwards the payload unchanged. A host that lacks `call_rpc_positional` rejects the new operation. Do not retry it as a raw call because that can change the argument count.
+
 ## Isolation groups
 
 The `isolate` host call derives a context for one service. For example, `{ "name": "cache", "new_ctx_id": 2, "label_id": 0 }` selects group `0` for `cache` in this session. Omit `label_id` to create a fresh group on every call. Use a fresh, positive even `new_ctx_id` for each derived context.
