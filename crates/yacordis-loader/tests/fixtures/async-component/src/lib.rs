@@ -105,7 +105,11 @@ impl AsyncComponent for AsyncDemo {
                 .map_err(ComponentError::new)?;
             }
 
-            ctx.set("async_ready", json!({ "status": "active" }))
+            let status = config
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("active");
+            ctx.set("async_ready", json!({ "status": status }))
                 .map_err(ComponentError::new)?;
             Ok(())
         })

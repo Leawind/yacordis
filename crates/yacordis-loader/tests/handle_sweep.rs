@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::json;
 use yacordis::prelude::*;
@@ -86,7 +86,10 @@ fn dispose_and_unload_leave_no_stale_context_handles() {
         0,
         "unload swept the stale handle: no residue pins the runtime"
     );
-    assert!(file_is_writable(&artifact), "unmap released the file lock");
+    assert!(
+        common::file_is_writable(&artifact),
+        "unmap released the file lock"
+    );
 
     // Third cycle: components that register effects, listeners, children,
     // and blocking work without manually disposing their returned handles
@@ -137,8 +140,4 @@ fn dispose_and_unload_leave_no_stale_context_handles() {
         (cores_before, fibers_before),
         "stale handles must not pin the runtime Core or Fibers"
     );
-}
-
-fn file_is_writable(path: &Path) -> bool {
-    std::fs::OpenOptions::new().write(true).open(path).is_ok()
 }

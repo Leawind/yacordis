@@ -161,7 +161,7 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sha256, sha256_hex};
+    use super::{Sha256, sha256, sha256_hex};
 
     #[test]
     fn streaming_hash_matches_one_shot_across_chunk_boundaries() {
@@ -175,5 +175,24 @@ mod tests {
             hasher.update(&data[split..]);
             assert_eq!(hasher.finish_hex(), expected, "split at {split}");
         }
+    }
+
+    #[test]
+    fn raw_sha256_matches_nist_empty_and_padding_boundaries() {
+        let empty = sha256(b"");
+        assert_eq!(
+            empty[..4],
+            [0xe3, 0xb0, 0xc4, 0x42],
+            "empty sha256 prefix mismatch"
+        );
+        let msg64 = vec![b'a'; 64];
+        let mut h = Sha256::new();
+        h.update(&msg64[..32]);
+        h.update(&msg64[32..]);
+        assert_eq!(h.finish(), sha256(&msg64));
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 }

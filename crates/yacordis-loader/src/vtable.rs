@@ -10,6 +10,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::ffi::c_void;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::task::Waker;
@@ -17,13 +19,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use yacordis_component_api::{
-    ABI_VERSION, AsyncCallback, Callback, HostVTable, RawBuffer, RawFuture, RawFutureOutput,
-    RawSlice, log_level,
+    ABI_VERSION, AsyncCallback, Callback, HostVTable, RawBuffer, RawCallbacks, RawFuture,
+    RawFutureOutput, RawSlice, RawWakerFfi, log_level,
 };
 
 use crate::adapter::{Invocation, SendAsyncCallback, SendCallback, SendFuture, current_lease};
 use crate::blobs::blobs;
 use crate::handles::{HandleTable, HostObject};
+use crate::lease::LibraryLease;
 use yacordis::{CancellationToken, Context, EffectOutcome};
 
 pub(crate) fn handles() -> &'static HandleTable {
@@ -84,6 +87,9 @@ unsafe extern "C" fn v_alloc_buffer(len: usize) -> *mut u8 {
 }
 
 unsafe extern "C" fn v_free_buffer(buffer: RawBuffer) {
+    if buffer.ptr.is_null() {
+        return;
+    }
     if let Some(lease) = current_lease() {
         lease.note_buffer_free();
     }
@@ -91,11 +97,17 @@ unsafe extern "C" fn v_free_buffer(buffer: RawBuffer) {
 }
 
 unsafe extern "C" fn v_take_last_error(out: *mut RawBuffer) -> bool {
+    if out.is_null() {
+        return false;
+    }
     let Some(message) = LAST_ERROR.with_borrow_mut(Option::take) else {
         return false;
     };
     let buffer = yacordis_component_api::buffer_from_slice(message.as_bytes());
-    // SAFETY: the component always passes a valid out-pointer.
+    if let Some(lease) = current_lease() {
+        lease.note_buffer_alloc();
+    }
+    // SAFETY: `out` was verified non-null above.
     unsafe {
         *out = buffer;
     }
@@ -116,6 +128,22 @@ unsafe extern "C" fn v_log(ctx_handle: u64, level: i32, target: RawSlice, messag
     }
 }
 
+struct ContextHandleGuard(Option<u64>);
+
+impl ContextHandleGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ContextHandleGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            handles().remove_context(id);
+        }
+    }
+}
+
 unsafe extern "C" fn v_effect(ctx_handle: u64, label: RawSlice, setup: Callback) -> u64 {
     clear_last_error();
     let label = slice_to_str(label).into_owned();
@@ -127,23 +155,20 @@ unsafe extern "C" fn v_effect(ctx_handle: u64, label: RawSlice, setup: Callback)
     };
     let result = ctx.effect(label, move |inner_ctx| {
         let inner_handle = handles().insert(HostObject::Context(inner_ctx.clone()));
-        let cleanup: yacordis::Disposer = Box::new(move || {
-            let _ = handles().take_lifecycle(inner_handle);
-        });
-        let outcome = match setup.invoke("effect setup", inner_handle, &Value::Null) {
-            Invocation::Disposers(mut disposers) => {
-                // Insert first so reverse-order disposal runs cleanup AFTER
-                // component disposers finish using `inner_handle`.
-                disposers.insert(0, cleanup);
-                EffectOutcome::Many(disposers)
-            }
-            Invocation::Failed(message) => {
-                cleanup();
-                return Err(message.into());
-            }
-            Invocation::Ok(_) => EffectOutcome::One(cleanup),
-        };
-        Ok(outcome)
+        let mut guard = ContextHandleGuard(Some(inner_handle));
+        // Register removal BEFORE running guest setup so LIFO teardown unwinds
+        // guest disposers and nested registrations before removing `inner_handle`.
+        inner_ctx.effect("ffi:effect-ctx", move |_| {
+            Ok(EffectOutcome::One(Box::new(move || {
+                handles().remove_context(inner_handle);
+            })))
+        })?;
+        guard.disarm();
+        match setup.invoke("effect setup", inner_handle, &Value::Null) {
+            Invocation::Disposers(disposers) => Ok(EffectOutcome::Many(disposers)),
+            Invocation::Failed(message) => Err(message.into()),
+            Invocation::Ok(_) => Ok(EffectOutcome::None),
+        }
     });
     match result {
         Ok(handle) => handles().insert(HostObject::Effect(handle)),
@@ -212,8 +237,19 @@ unsafe extern "C" fn v_dispose_handle(handle: u64) -> i32 {
             0
         }
         Some(crate::handles::LifecycleHandle::Fiber(fiber)) => {
+            let fiber_id = fiber.id();
             // false = already disposed, still a success for the caller.
-            u8::from(!fiber.dispose()) as i32
+            let already_disposed = !fiber.dispose();
+            let collected = handles().audit_fiber(fiber_id.unwrap_or(u64::MAX));
+            blobs().audit_fiber(fiber_id.unwrap_or(u64::MAX));
+            if collected > 0 {
+                component_log(
+                    "cordis/component",
+                    log_level::DEBUG,
+                    &format!("dispose audit: collected {collected} stale context handles"),
+                );
+            }
+            u8::from(already_disposed) as i32
         }
         Some(crate::handles::LifecycleHandle::Work(work)) => {
             // Disposing a work handle cancels the unit.
@@ -259,6 +295,9 @@ unsafe extern "C" fn v_intercept(ctx_handle: u64, name: RawSlice, value: RawSlic
 }
 
 unsafe extern "C" fn v_get(ctx_handle: u64, name: RawSlice, out: *mut RawBuffer) -> bool {
+    if out.is_null() {
+        return false;
+    }
     let name = slice_to_str(name);
     let Some(ctx) = handles().get_read_context(ctx_handle) else {
         return false;
@@ -269,7 +308,10 @@ unsafe extern "C" fn v_get(ctx_handle: u64, name: RawSlice, out: *mut RawBuffer)
         .map(|boxed| make_json(&boxed));
     match found {
         Some(buffer) => {
-            // SAFETY: the host always passes a valid out-pointer.
+            if let Some(lease) = current_lease() {
+                lease.note_buffer_alloc();
+            }
+            // SAFETY: `out` was verified non-null above.
             unsafe {
                 *out = buffer;
             }
@@ -301,6 +343,9 @@ unsafe extern "C" fn v_bail(
     args: RawSlice,
     out: *mut RawBuffer,
 ) -> bool {
+    if out.is_null() {
+        return false;
+    }
     let name = slice_to_str(name);
     let args = slice_to_json(args);
     let Some(ctx) = handles().get_context(ctx_handle) else {
@@ -308,9 +353,13 @@ unsafe extern "C" fn v_bail(
     };
     match ctx.bail(name.as_ref(), &args) {
         Some(value) => {
-            // SAFETY: the host always passes a valid out-pointer.
+            let buffer = make_json(&value);
+            if let Some(lease) = current_lease() {
+                lease.note_buffer_alloc();
+            }
+            // SAFETY: `out` was verified non-null above.
             unsafe {
-                *out = make_json(&value);
+                *out = buffer;
             }
             true
         }
@@ -493,17 +542,19 @@ unsafe extern "C" fn v_work_cancelled(token: u64) -> i32 {
 }
 
 unsafe extern "C" fn v_work_cancel(handle: u64) -> i32 {
-    match handles().take_lifecycle(handle) {
-        Some(crate::handles::LifecycleHandle::Work(work)) => {
+    match handles().take_work(handle) {
+        Ok(work) => {
             work.cancel();
             0
         }
-        Some(_) => -1,
-        None => -2,
+        Err(code) => code,
     }
 }
 
 unsafe extern "C" fn v_blob_alloc(ctx_handle: u64, len: usize, out: *mut RawBuffer) -> u64 {
+    if out.is_null() {
+        return 0;
+    }
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return 0;
     };
@@ -511,12 +562,15 @@ unsafe extern "C" fn v_blob_alloc(ctx_handle: u64, len: usize, out: *mut RawBuff
         return 0;
     };
     blobs().watch(&ctx);
-    // SAFETY: the component side always passes a valid out-pointer.
+    // SAFETY: `out` was verified non-null above.
     unsafe { *out = RawBuffer { ptr, len } };
     id
 }
 
 unsafe extern "C" fn v_work_blob_alloc(token: u64, len: usize, out: *mut RawBuffer) -> u64 {
+    if out.is_null() {
+        return 0;
+    }
     let ctx = work_tokens()
         .read()
         .unwrap()
@@ -530,12 +584,15 @@ unsafe extern "C" fn v_work_blob_alloc(token: u64, len: usize, out: *mut RawBuff
         return 0;
     };
     blobs().watch(&ctx);
-    // SAFETY: the component side always passes a valid out-pointer.
+    // SAFETY: `out` was verified non-null above.
     unsafe { *out = RawBuffer { ptr, len } };
     id
 }
 
 unsafe extern "C" fn v_blob_open(ctx_handle: u64, handle: u64, out: *mut RawBuffer) -> u64 {
+    if out.is_null() {
+        return 0;
+    }
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return 0;
     };
@@ -543,7 +600,7 @@ unsafe extern "C" fn v_blob_open(ctx_handle: u64, handle: u64, out: *mut RawBuff
         return 0;
     };
     blobs().watch(&ctx);
-    // SAFETY: the component side always passes a valid out-pointer.
+    // SAFETY: `out` was verified non-null above.
     unsafe { *out = RawBuffer { ptr, len } };
     reference
 }
@@ -553,6 +610,9 @@ unsafe extern "C" fn v_blob_release(handle: u64) -> i32 {
 }
 
 unsafe extern "C" fn v_work_blob_open(token: u64, handle: u64, out: *mut RawBuffer) -> u64 {
+    if out.is_null() {
+        return 0;
+    }
     let ctx = work_tokens()
         .read()
         .unwrap()
@@ -566,9 +626,122 @@ unsafe extern "C" fn v_work_blob_open(token: u64, handle: u64, out: *mut RawBuff
         return 0;
     };
     blobs().watch(&ctx);
-    // SAFETY: the component side always passes a valid out-pointer.
+    // SAFETY: `out` was verified non-null above.
     unsafe { *out = RawBuffer { ptr, len } };
     reference
+}
+
+// ---------------------------------------------------------------------
+// Gated cdylib wakers for host-created RawFutures
+// ---------------------------------------------------------------------
+
+struct GatedWaker {
+    inner: RawWakerFfi,
+    lease: Arc<LibraryLease>,
+}
+
+unsafe extern "C" fn noop_waker_clone(_: *const c_void) -> RawWakerFfi {
+    noop_raw_waker()
+}
+unsafe extern "C" fn noop_waker_noop(_: *const c_void) {}
+
+fn noop_raw_waker() -> RawWakerFfi {
+    RawWakerFfi {
+        data: std::ptr::null(),
+        clone_fn: noop_waker_clone,
+        wake_fn: noop_waker_noop,
+        wake_by_ref_fn: noop_waker_noop,
+        drop_fn: noop_waker_noop,
+    }
+}
+
+unsafe extern "C" fn gated_waker_clone(data: *const c_void) -> RawWakerFfi {
+    let gw = unsafe { &*data.cast::<GatedWaker>() };
+    let Some(_gate) = gw.lease.enter("waker") else {
+        return noop_raw_waker();
+    };
+    let cloned = unsafe { (gw.inner.clone_fn)(gw.inner.data) };
+    wrap_gated_waker(cloned, Arc::clone(&gw.lease))
+}
+
+unsafe extern "C" fn gated_waker_wake(data: *const c_void) {
+    let gw = unsafe { Box::from_raw(data.cast_mut().cast::<GatedWaker>()) };
+    if let Some(_gate) = gw.lease.enter("waker") {
+        unsafe { (gw.inner.wake_fn)(gw.inner.data) };
+    }
+    gw.lease.dec_waker();
+}
+
+unsafe extern "C" fn gated_waker_wake_by_ref(data: *const c_void) {
+    let gw = unsafe { &*data.cast::<GatedWaker>() };
+    if let Some(_gate) = gw.lease.enter("waker") {
+        unsafe { (gw.inner.wake_by_ref_fn)(gw.inner.data) };
+    }
+}
+
+unsafe extern "C" fn gated_waker_drop(data: *const c_void) {
+    let gw = unsafe { Box::from_raw(data.cast_mut().cast::<GatedWaker>()) };
+    if let Some(_gate) = gw.lease.enter("waker") {
+        unsafe { (gw.inner.drop_fn)(gw.inner.data) };
+    }
+    gw.lease.dec_waker();
+}
+
+fn wrap_gated_waker(inner: RawWakerFfi, lease: Arc<LibraryLease>) -> RawWakerFfi {
+    lease.inc_waker();
+    let boxed = Box::new(GatedWaker { inner, lease });
+    RawWakerFfi {
+        data: Box::into_raw(boxed).cast::<c_void>(),
+        clone_fn: gated_waker_clone,
+        wake_fn: gated_waker_wake,
+        wake_by_ref_fn: gated_waker_wake_by_ref,
+        drop_fn: gated_waker_drop,
+    }
+}
+
+struct GatedHostFuture {
+    inner: RawFuture,
+    lease: Arc<LibraryLease>,
+}
+
+unsafe extern "C" fn poll_gated_host_future(
+    data: *mut c_void,
+    waker: RawWakerFfi,
+    out_json: *mut RawBuffer,
+    out_callbacks: *mut RawCallbacks,
+) -> i32 {
+    let this = unsafe { &mut *data.cast::<GatedHostFuture>() };
+    let Some(poll_fn) = this.inner.poll_fn else {
+        if let Some(_gate) = this.lease.enter("waker") {
+            unsafe { (waker.drop_fn)(waker.data) };
+        }
+        return yacordis_component_api::POLL_READY_OK;
+    };
+    let gated = wrap_gated_waker(waker, Arc::clone(&this.lease));
+    unsafe { poll_fn(this.inner.data, gated, out_json, out_callbacks) }
+}
+
+unsafe extern "C" fn drop_gated_host_future(data: *mut c_void) {
+    let this = unsafe { Box::from_raw(data.cast::<GatedHostFuture>()) };
+    if let Some(drop_fn) = this.inner.drop_fn {
+        unsafe { drop_fn(this.inner.data) };
+    }
+}
+
+fn host_raw_future<F>(future: F) -> RawFuture
+where
+    F: Future<Output = RawFutureOutput> + Send + 'static,
+{
+    let inner = RawFuture::from_output_future(&HOST_VTABLE, future);
+    let Some(lease) = current_lease() else {
+        return inner;
+    };
+    let wrapped = Box::new(GatedHostFuture { inner, lease });
+    RawFuture {
+        data: Box::into_raw(wrapped).cast::<c_void>(),
+        poll_fn: Some(poll_gated_host_future),
+        drop_fn: Some(drop_gated_host_future),
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -624,6 +797,26 @@ struct HostSleepWheel {
     cv: Condvar,
 }
 
+const MAX_SLEEP_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
+const MAX_WAIT_SLICE: Duration = Duration::from_secs(3600);
+
+fn safe_deadline(duration: Duration) -> Instant {
+    let now = Instant::now();
+    if let Some(deadline) = now.checked_add(duration) {
+        return deadline;
+    }
+    let mut cap = MAX_SLEEP_DURATION;
+    loop {
+        if let Some(deadline) = now.checked_add(cap) {
+            return deadline;
+        }
+        cap /= 2;
+        if cap.is_zero() {
+            return now;
+        }
+    }
+}
+
 fn host_sleep_wheel() -> &'static HostSleepWheel {
     static WHEEL: OnceLock<HostSleepWheel> = OnceLock::new();
     WHEEL.get_or_init(|| {
@@ -652,7 +845,10 @@ fn host_sleep_wheel() -> &'static HostSleepWheel {
                                     if !expired.is_empty() {
                                         break;
                                     }
-                                    let wait = top.deadline.saturating_duration_since(now);
+                                    let wait = top
+                                        .deadline
+                                        .saturating_duration_since(now)
+                                        .min(MAX_WAIT_SLICE);
                                     drop(wheel.cv.wait_timeout(heap, wait).unwrap());
                                     break;
                                 }
@@ -678,27 +874,47 @@ fn host_sleep_wheel() -> &'static HostSleepWheel {
 
 struct HostSleepFuture {
     state: Arc<SleepState>,
-    _effect: Option<yacordis::EffectHandle>,
+    effect: Option<yacordis::EffectHandle>,
+}
+
+impl HostSleepFuture {
+    fn cleanup(&mut self) {
+        *self.state.waker.lock().unwrap() = None;
+        if let Some(effect) = self.effect.take() {
+            effect.dispose();
+        }
+    }
+}
+
+impl Drop for HostSleepFuture {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 impl std::future::Future for HostSleepFuture {
     type Output = RawFutureOutput;
 
     fn poll(
-        self: std::pin::Pin<&mut Self>,
+        mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        if self.state.done.load(Ordering::Acquire) {
-            if self.state.cancelled.load(Ordering::Acquire) {
+        let this = self.as_mut().get_mut();
+        if this.state.done.load(Ordering::Acquire) {
+            let cancelled = this.state.cancelled.load(Ordering::Acquire);
+            this.cleanup();
+            if cancelled {
                 return std::task::Poll::Ready(RawFutureOutput::Error(
                     "sleep cancelled: fiber disposed".into(),
                 ));
             }
             return std::task::Poll::Ready(RawFutureOutput::Empty);
         }
-        *self.state.waker.lock().unwrap() = Some(cx.waker().clone());
-        if self.state.done.load(Ordering::Acquire) {
-            if self.state.cancelled.load(Ordering::Acquire) {
+        *this.state.waker.lock().unwrap() = Some(cx.waker().clone());
+        if this.state.done.load(Ordering::Acquire) {
+            let cancelled = this.state.cancelled.load(Ordering::Acquire);
+            this.cleanup();
+            if cancelled {
                 return std::task::Poll::Ready(RawFutureOutput::Error(
                     "sleep cancelled: fiber disposed".into(),
                 ));
@@ -715,7 +931,7 @@ unsafe extern "C" fn v_serial_async(ctx_handle: u64, name: RawSlice, args: RawSl
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
     };
-    RawFuture::from_output_future(&HOST_VTABLE, async move {
+    host_raw_future(async move {
         match ctx.serial(&name, &args).await {
             Some(value) => RawFutureOutput::Json(value),
             None => RawFutureOutput::Empty,
@@ -733,7 +949,7 @@ unsafe extern "C" fn v_parallel_async(
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
     };
-    RawFuture::from_output_future(&HOST_VTABLE, async move {
+    host_raw_future(async move {
         ctx.parallel(&name, &args).await;
         RawFutureOutput::Empty
     })
@@ -759,7 +975,7 @@ unsafe extern "C" fn v_sleep_async(ctx_handle: u64, duration_ms: u64) -> RawFutu
     };
     let wheel = host_sleep_wheel();
     let id = wheel.next_id.fetch_add(1, Ordering::Relaxed);
-    let deadline = Instant::now() + Duration::from_millis(duration_ms);
+    let deadline = safe_deadline(Duration::from_millis(duration_ms));
     {
         let mut heap = wheel.heap.lock().unwrap();
         heap.push(Reverse(SleepEntry {
@@ -769,13 +985,7 @@ unsafe extern "C" fn v_sleep_async(ctx_handle: u64, duration_ms: u64) -> RawFutu
         }));
         wheel.cv.notify_one();
     }
-    RawFuture::from_output_future(
-        &HOST_VTABLE,
-        HostSleepFuture {
-            state,
-            _effect: effect,
-        },
-    )
+    host_raw_future(HostSleepFuture { state, effect })
 }
 
 unsafe extern "C" fn v_on_async(ctx_handle: u64, name: RawSlice, listener: AsyncCallback) -> u64 {
@@ -869,30 +1079,22 @@ unsafe extern "C" fn v_effect_async(
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
     };
-    RawFuture::from_output_future(&HOST_VTABLE, async move {
+    host_raw_future(async move {
         let result = ctx
             .effect_async(label, move |inner_ctx| async move {
                 let inner_handle = handles().insert(HostObject::Context(inner_ctx.clone()));
-                let cleanup: yacordis::Disposer = Box::new(move || {
-                    let _ = handles().take_lifecycle(inner_handle);
-                });
-                let fut = match setup.start("effect_async setup", inner_handle, &Value::Null) {
-                    Ok(fut) => fut,
-                    Err(message) => {
-                        cleanup();
-                        return Err(message.into());
-                    }
-                };
+                let mut guard = ContextHandleGuard(Some(inner_handle));
+                inner_ctx.effect("ffi:effect-ctx", move |_| {
+                    Ok(EffectOutcome::One(Box::new(move || {
+                        handles().remove_context(inner_handle);
+                    })))
+                })?;
+                guard.disarm();
+                let fut = setup.start("effect_async setup", inner_handle, &Value::Null)?;
                 match fut.await {
-                    Invocation::Disposers(mut disposers) => {
-                        disposers.insert(0, cleanup);
-                        Ok(EffectOutcome::Many(disposers))
-                    }
-                    Invocation::Failed(message) => {
-                        cleanup();
-                        Err(message.into())
-                    }
-                    Invocation::Ok(_) => Ok(EffectOutcome::One(cleanup)),
+                    Invocation::Disposers(disposers) => Ok(EffectOutcome::Many(disposers)),
+                    Invocation::Failed(message) => Err(message.into()),
+                    Invocation::Ok(_) => Ok(EffectOutcome::None),
                 }
             })
             .await;
@@ -918,7 +1120,7 @@ unsafe extern "C" fn v_call_rpc_async(
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
     };
-    RawFuture::from_output_future(&HOST_VTABLE, async move {
+    host_raw_future(async move {
         match ctx.call_rpc(&service, &method, args).await {
             Ok(value) => RawFutureOutput::Json(value),
             Err(err) => RawFutureOutput::Error(err.to_string()),

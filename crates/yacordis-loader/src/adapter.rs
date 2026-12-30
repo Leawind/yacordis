@@ -169,17 +169,17 @@ impl SendCallback {
             0 => Invocation::Ok(None),
             1 => {
                 let value = yacordis_component_api::buffer_to_json(out_json);
-                yacordis_component_api::free_buffer(out_json);
+                free_component_buffer(&self.lease, out_json);
                 Invocation::Ok(value)
             }
             2 => {
                 let disposers = copy_callbacks(out_callbacks);
-                yacordis_component_api::free_buffer(callbacks_as_buffer(out_callbacks));
+                free_component_buffer(&self.lease, callbacks_as_buffer(out_callbacks));
                 Invocation::Disposers(disposers)
             }
             3 => {
                 let message = yacordis_component_api::buffer_to_string(out_json);
-                yacordis_component_api::free_buffer(out_json);
+                free_component_buffer(&self.lease, out_json);
                 Invocation::Failed(message)
             }
             yacordis_component_api::CODE_PANIC => {
@@ -274,6 +274,7 @@ pub(crate) fn release_disarmed_async_state(callback: AsyncCallback) {
 pub(crate) struct SendFuture {
     raw: RawFuture,
     lease: Option<Arc<LibraryLease>>,
+    pinned_blobs: crate::blobs::Minted,
     done: bool,
 }
 
@@ -289,7 +290,20 @@ impl SendFuture {
         Self {
             raw,
             lease,
+            pinned_blobs: Vec::new(),
             done: false,
+        }
+    }
+
+    fn settle_blobs(&mut self, frame: RootFrame, returned: Option<&Value>) {
+        let mut returned_ids = Vec::new();
+        if let Some(value) = returned {
+            yacordis_component_api::visit_blobs(value, &mut |id| returned_ids.push(id));
+        }
+        let mut all_pinned = std::mem::take(&mut self.pinned_blobs);
+        all_pinned.extend(frame.suspend());
+        if !all_pinned.is_empty() || !returned_ids.is_empty() {
+            crate::blobs::blobs().frame_exit(all_pinned, &returned_ids);
         }
     }
 }
@@ -307,9 +321,13 @@ impl Future for SendFuture {
         };
         if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
             self.done = true;
+            let pinned = std::mem::take(&mut self.pinned_blobs);
+            if !pinned.is_empty() {
+                crate::blobs::blobs().frame_exit(pinned, &[]);
+            }
             return Poll::Ready(Invocation::Failed("component library is unloaded".into()));
         }
-        let mut frame = RootFrame::enter();
+        let frame = RootFrame::enter();
         let _current = CurrentLeaseGuard::set(self.lease.clone());
         let mut out_json = RawBuffer::EMPTY;
         let mut out_callbacks = RawCallbacks::EMPTY;
@@ -321,45 +339,51 @@ impl Future for SendFuture {
                     // Drop the unused owned waker before returning.
                     unsafe { (raw_waker.drop_fn)(raw_waker.data) };
                     self.done = true;
+                    self.settle_blobs(frame, None);
                     return Poll::Ready(Invocation::Failed("component library is unloaded".into()));
                 };
                 unsafe { poll_fn(self.raw.data, raw_waker, &mut out_json, &mut out_callbacks) }
             }
         };
         match code {
-            POLL_PENDING => Poll::Pending,
+            POLL_PENDING => {
+                self.pinned_blobs.extend(frame.suspend());
+                Poll::Pending
+            }
             POLL_READY_OK => {
                 self.done = true;
                 let value = if out_json.ptr.is_null() {
                     None
                 } else {
                     let v = yacordis_component_api::buffer_to_json(out_json);
-                    yacordis_component_api::free_buffer(out_json);
+                    free_component_buffer(&self.lease, out_json);
                     v
                 };
-                frame.returned(value.as_ref());
+                self.settle_blobs(frame, value.as_ref());
                 Poll::Ready(Invocation::Ok(value))
             }
             POLL_READY_DISPOSERS => {
                 self.done = true;
                 let disposers = copy_callbacks(out_callbacks);
-                if !out_callbacks.ptr.is_null() {
-                    yacordis_component_api::free_buffer(callbacks_as_buffer(out_callbacks));
-                }
+                free_component_buffer(&self.lease, callbacks_as_buffer(out_callbacks));
+                self.settle_blobs(frame, None);
                 Poll::Ready(Invocation::Disposers(disposers))
             }
             POLL_READY_ERR => {
                 self.done = true;
                 let message = yacordis_component_api::buffer_to_string(out_json);
-                yacordis_component_api::free_buffer(out_json);
+                free_component_buffer(&self.lease, out_json);
+                self.settle_blobs(frame, None);
                 Poll::Ready(Invocation::Failed(message))
             }
             POLL_PANIC => {
                 self.done = true;
+                self.settle_blobs(frame, None);
                 Poll::Ready(Invocation::Failed("component async future panicked".into()))
             }
             other => {
                 self.done = true;
+                self.settle_blobs(frame, None);
                 Poll::Ready(Invocation::Failed(format!(
                     "component async future returned code {other}"
                 )))
@@ -385,6 +409,10 @@ impl Drop for SendFuture {
                     }
                 }
             }
+        }
+        let pinned = std::mem::take(&mut self.pinned_blobs);
+        if !pinned.is_empty() {
+            crate::blobs::blobs().frame_exit(pinned, &[]);
         }
         if let Some(lease) = &self.lease {
             lease.dec_future();
@@ -452,16 +480,25 @@ impl SendAsyncCallback {
             None => RawSlice::from_bytes(b"null"),
         };
         let _current = CurrentLeaseGuard::set(self.lease.clone());
-        let raw_future = match &self.lease {
-            None => unsafe { start_fn(callback.user_data, &HOST_VTABLE, ctx_handle, args_slice) },
+        let future = match &self.lease {
+            None => {
+                let raw_future =
+                    unsafe { start_fn(callback.user_data, &HOST_VTABLE, ctx_handle, args_slice) };
+                SendFuture::new(raw_future, None)
+            }
             Some(lease) => {
                 let Some(_gate) = lease.enter(kind) else {
                     return Err("component library is unloaded".into());
                 };
-                unsafe { start_fn(callback.user_data, &HOST_VTABLE, ctx_handle, args_slice) }
+                let raw_future =
+                    unsafe { start_fn(callback.user_data, &HOST_VTABLE, ctx_handle, args_slice) };
+                // Increment `active_futures` while `_gate` is still held so
+                // `LibraryLease::close` cannot observe zero in-flight and zero
+                // active futures in between.
+                SendFuture::new(raw_future, Some(Arc::clone(lease)))
             }
         };
-        Ok(SendFuture::new(raw_future, self.lease.clone()))
+        Ok(future)
     }
 }
 
@@ -505,6 +542,16 @@ fn copy_callbacks(raw: RawCallbacks) -> Vec<yacordis::Disposer> {
             }) as yacordis::Disposer
         })
         .collect()
+}
+
+fn free_component_buffer(lease: &Option<Arc<LibraryLease>>, buffer: RawBuffer) {
+    if buffer.ptr.is_null() {
+        return;
+    }
+    if let Some(lease) = lease {
+        lease.note_buffer_free();
+    }
+    yacordis_component_api::free_buffer(buffer);
 }
 
 fn callbacks_as_buffer(raw: RawCallbacks) -> RawBuffer {
@@ -583,11 +630,11 @@ impl FfiComponent {
     pub(crate) fn context_handle(&self, ctx: &yacordis::Context, handles: &HandleTable) -> u64 {
         let fiber_id = ctx.fiber().id().unwrap_or(0);
         let mut cached = self.ctx_handles.lock().unwrap();
-        if let Some(id) = cached.get(&fiber_id) {
-            // Still resolvable (its fiber alive)? Reuse; otherwise drop
-            // the stale entry and mint a fresh handle.
-            if handles.get_context(*id).is_some() {
-                return *id;
+        if let Some(&id) = cached.get(&fiber_id) {
+            // Keep the numeric handle stable across reloads while refreshing
+            // the underlying execution-scoped `Context` for async rollback.
+            if handles.context_alive(id) && handles.refresh_context(id, ctx.clone()) {
+                return id;
             }
             cached.remove(&fiber_id);
         }

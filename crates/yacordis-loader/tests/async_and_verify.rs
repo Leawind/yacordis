@@ -310,6 +310,55 @@ fn async_cdylib_cancellation_on_dispose_while_loading() {
     });
 }
 
+#[test]
+fn async_cdylib_update_refreshes_context_and_max_sleep_cancels_cleanly() {
+    let artifact = common::unique_fixture_copy("async_and_verify", "update_max", "async-component");
+    let lib = Loader::load_file(&artifact).expect("load async cdylib");
+    let ctx = Context::new();
+    let disposed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let disposed_c = Arc::clone(&disposed);
+    ctx.on("async-demo/effect-disposed", move |_, _| {
+        disposed_c.fetch_add(1, Ordering::SeqCst);
+        None
+    })
+    .unwrap();
+
+    block_on(async {
+        let handle = lib
+            .install_async(&ctx, json!({ "delay_ms": 1, "status": "first" }))
+            .await
+            .expect("install_async");
+        assert_eq!(
+            ctx.get::<Value>("async_ready").unwrap()["status"],
+            json!("first")
+        );
+
+        handle
+            .update_async(json!({ "delay_ms": 1, "status": "second" }))
+            .await
+            .expect("update_async");
+        assert_eq!(handle.state(), FiberState::Active);
+        assert_eq!(
+            ctx.get::<Value>("async_ready").unwrap()["status"],
+            json!("second")
+        );
+        assert_eq!(disposed.load(Ordering::SeqCst), 1);
+        assert!(handle.dispose_async().await);
+        assert_eq!(disposed.load(Ordering::SeqCst), 2);
+
+        // u64::MAX sleep must not overflow Instant and must cancel cleanly.
+        let max_sleep = lib
+            .install(&ctx, json!({ "delay_ms": u64::MAX }))
+            .expect("install max sleep");
+        assert_eq!(max_sleep.state(), FiberState::Loading);
+        assert!(max_sleep.dispose_async().await);
+        assert_eq!(max_sleep.state(), FiberState::Disposed);
+
+        lib.unload_async().await.expect("unload_async");
+        assert_eq!(lib.audit().allocated_buffers, 0);
+    });
+}
+
 #[cfg(windows)]
 #[test]
 fn unload_refuses_when_rogue_os_thread_originates_in_cdylib_image() {

@@ -8,24 +8,15 @@
 
 mod common;
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
 use yacordis_loader::blobs::{self, HostBlob};
-use yacordis_loader::{BuildOptions, Loader, live_blobs};
+use yacordis_loader::{Loader, live_blobs};
 
 const WAIT: Duration = Duration::from_secs(5);
-
-fn fixture_dir() -> PathBuf {
-    common::fixture_dir("blob-component")
-}
-
-fn build_options() -> BuildOptions {
-    common::fixture_build_options()
-}
 
 /// The service the blob component injects, provided by a fiber of its own
 /// so the test can withdraw it.
@@ -130,8 +121,11 @@ fn checksum(bytes: &[u8]) -> u64 {
 
 #[test]
 fn blobs_cross_the_boundary_and_every_reference_is_reclaimed() {
-    let component =
-        Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
+    let component = Loader::load_materialized_ephemeral(
+        common::prebuilt_fixture("blob-component"),
+        common::scratch_dir("blobs", "ephemeral"),
+    )
+    .expect("load ephemeral blob component");
     assert_eq!(component.manifest.name.as_deref(), Some("blob-demo"));
     assert_eq!(component.manifest.required, ["blob-dep"]);
 

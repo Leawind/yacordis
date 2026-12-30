@@ -136,7 +136,6 @@ fn owner_installed(ctx: &Context) -> bool {
     ctx.is_root() || (ctx.fiber_alive() && !ctx.fiber().is_disposed())
 }
 
-#[derive(Default)]
 struct State {
     entries: HashMap<u64, Entry>,
     /// Fibers with a disposal effect registered; fiber ids are never
@@ -149,6 +148,17 @@ struct State {
     unregistered: HashSet<u64>,
     /// Table size at which the next sweep of dead-owner references runs.
     sweep_at: usize,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            registered: HashSet::new(),
+            unregistered: HashSet::new(),
+            sweep_at: SWEEP_FLOOR,
+        }
+    }
 }
 
 /// Below this size a sweep costs more than the stale references it frees.
@@ -165,7 +175,7 @@ pub(crate) struct BlobTable {
 pub(crate) fn blobs() -> &'static BlobTable {
     static BLOBS: OnceLock<BlobTable> = OnceLock::new();
     BLOBS.get_or_init(|| BlobTable {
-        state: Mutex::new(State::default()),
+        state: Mutex::new(State::new()),
     })
 }
 
@@ -292,6 +302,9 @@ impl BlobTable {
     /// A component created a blob: its handle and bytes, with a reference
     /// owned by its fiber and pinned by the running root callback.
     pub(crate) fn allocate(&self, len: usize, owner: &Context) -> Option<(u64, *mut u8, usize)> {
+        if !owner_installed(owner) {
+            return None;
+        }
         let data = Arc::new(BlobData::zeroed(len)?);
         let bytes = (data.as_mut_ptr(), data.len());
         let mut state = self.lock();
@@ -329,6 +342,9 @@ impl BlobTable {
     /// shared handle to the bytes. A returned reference is claimed instead
     /// of duplicated.
     pub(crate) fn open_shared(&self, id: u64, reader: &Context) -> Option<(u64, Arc<BlobData>)> {
+        if !owner_installed(reader) {
+            return None;
+        }
         let mut state = self.lock();
         let mut removed = Vec::new();
         let (data, returned) = match live(&mut state, id, &mut removed) {
@@ -464,7 +480,13 @@ impl BlobTable {
             state.unregistered.remove(&fiber_id);
         } else {
             state.registered.remove(&fiber_id);
-            state.unregistered.insert(fiber_id);
+            if state
+                .entries
+                .values()
+                .any(|entry| entry.owner_id == Some(fiber_id))
+            {
+                state.unregistered.insert(fiber_id);
+            }
         }
     }
 
@@ -576,6 +598,40 @@ pub fn open(ctx: &Context, value: &Value) -> Option<(u64, Arc<BlobData>)> {
 /// removed.
 pub fn release(handle: u64) -> bool {
     blobs().release(handle)
+}
+
+/// Settle blob handles minted during an async invocation that cannot hold a
+/// thread-local [`BlobFrame`] across `.await` points: entries referenced by
+/// `returned` are marked returned for adoption via [`take`], while all other
+/// handles in `minted_ids` are released immediately.
+pub fn settle_minted(minted_ids: &[u64], returned: Option<&Value>) {
+    if minted_ids.is_empty() {
+        return;
+    }
+    let mut returned_ids = Vec::new();
+    if let Some(value) = returned {
+        yacordis_component_api::visit_blobs(value, &mut |id| returned_ids.push(id));
+    }
+    let (owners, removed) = {
+        let mut state = blobs().lock();
+        let mut removed = Vec::new();
+        for &id in minted_ids {
+            if returned_ids.contains(&id) {
+                if let Some(entry) = state.entries.get_mut(&id) {
+                    entry.returned = true;
+                }
+            } else {
+                removed.extend(remove_locked(&mut state, id));
+            }
+        }
+        let (owners, reclaimed) = unregistered_owners(&mut state);
+        removed.extend(reclaimed);
+        (owners, removed)
+    };
+    drop(removed);
+    for owner in owners {
+        blobs().watch(&owner);
+    }
 }
 
 /// Sweep every blob reference whose owning fiber is no longer installed.
@@ -872,8 +928,30 @@ mod tests {
             .component(Publisher(Arc::clone(&seen)), json!({}))
             .expect("install the publisher");
         let ctx = seen.lock().unwrap().clone().expect("the body ran");
+        let host = HostBlob::new(&root, b"abc".to_vec()).expect("host blob");
         assert!(handle.dispose());
         assert!(super::mint(&ctx, vec![1, 2, 3]).is_none());
+        assert!(blobs().allocate(8, &ctx).is_none());
+        assert!(super::open(&ctx, &host.reference()).is_none());
+        drop(host);
+        assert_eq!(crate::live_blobs(), 0);
+    }
+
+    #[test]
+    fn settle_minted_keeps_returned_blobs_and_releases_unreturned() {
+        let _serial = serial_blob_tests();
+        let root = Context::new();
+        let keep_ref = super::mint(&root, b"keep".to_vec()).expect("keep");
+        let drop_ref = super::mint(&root, b"drop".to_vec()).expect("drop");
+        let keep_id = keep_ref["$blob"].as_u64().unwrap();
+        let drop_id = drop_ref["$blob"].as_u64().unwrap();
+        assert_eq!(crate::live_blobs(), 2);
+
+        super::settle_minted(&[keep_id, drop_id], Some(&keep_ref));
+        assert_eq!(crate::live_blobs(), 1);
+        assert!(super::peek(&drop_ref).is_none());
+        let adopted = super::take(&keep_ref).expect("returned blob kept for take");
+        assert_eq!(adopted.as_slice(), b"keep");
         assert_eq!(crate::live_blobs(), 0);
     }
 }

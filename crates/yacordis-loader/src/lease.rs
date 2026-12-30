@@ -160,6 +160,8 @@ pub(crate) struct LibraryLease {
     image_range: Option<ImageRange>,
     /// Live component-owned async futures (`SendFuture`).
     active_futures: AtomicUsize,
+    /// Live host-wrapped cdylib wakers (`GatedWaker`).
+    active_wakers: AtomicUsize,
     /// Net host-allocated boundary buffers attributed to this library.
     allocated_buffers: AtomicUsize,
     /// Whether closing the lease also deletes the mapped file (an
@@ -190,6 +192,7 @@ impl LibraryLease {
             path,
             image_range,
             active_futures: AtomicUsize::new(0),
+            active_wakers: AtomicUsize::new(0),
             allocated_buffers: AtomicUsize::new(0),
             remove_on_close: AtomicBool::new(false),
         })
@@ -201,6 +204,14 @@ impl LibraryLease {
 
     pub(crate) fn dec_future(&self) {
         self.active_futures.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn inc_waker(&self) {
+        self.active_wakers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn dec_waker(&self) {
+        self.active_wakers.fetch_sub(1, Ordering::AcqRel);
     }
 
     pub(crate) fn note_buffer_alloc(&self) {
@@ -302,6 +313,10 @@ impl LibraryLease {
     /// `root` is the library's own adapter; any other live adapter is a
     /// violation.
     pub(crate) fn close(&self, root: &Arc<FfiComponent>) -> Result<(), UnloadError> {
+        // An upgraded adapter could become the last reference while we inspect
+        // it; its destructor re-enters `self.gate`, so keep upgraded `Arc`s
+        // alive until after the gate lock is released.
+        let mut inspected: Vec<Arc<FfiComponent>> = Vec::new();
         let mut gate = self.gate.lock().unwrap();
         if gate.closed {
             // Another close already sealed the gate and owns the mapping.
@@ -314,6 +329,12 @@ impl LibraryLease {
         if live_futures > 0 {
             return Err(UnloadError::InFlight {
                 calls: vec![format!("async future × {live_futures}")],
+            });
+        }
+        let live_wakers = self.active_wakers.load(Ordering::Acquire);
+        if live_wakers > 0 {
+            return Err(UnloadError::InFlight {
+                calls: vec![format!("async waker × {live_wakers}")],
             });
         }
         if let Some(range) = self.image_range {
@@ -335,7 +356,7 @@ impl LibraryLease {
                     .unwrap_or_else(|| "unnamed".to_owned()),
             );
         }
-        if let Some(components) = live_adapters(&self.adapters, root) {
+        if let Some(components) = live_adapters(&self.adapters, root, &mut inspected) {
             held.extend(components);
         }
         if !held.is_empty() {
@@ -355,6 +376,7 @@ impl LibraryLease {
         let apply = root.disarm_apply();
         let apply_async = root.disarm_apply_async();
         drop(gate);
+        drop(inspected);
         crate::adapter::release_disarmed_state(apply);
         if let Some(async_cb) = apply_async {
             crate::adapter::release_disarmed_async_state(async_cb);
@@ -376,10 +398,16 @@ impl Drop for LibraryLease {
         // Last owner gone (the library handle and every adapter dropped):
         // no fiber can run component code again, so the mapping goes with
         // the lease. A live entry guard would pin an `Arc` of this lease,
-        // so the in-flight check below is unreachable by construction —
-        // if that ever changes, keep-mapped is the backstop, not a crash.
+        // so the checks below are unreachable by construction — if that ever
+        // changes, keep-mapped is the backstop, not a crash.
         let library = self.library.lock().unwrap().take();
-        if self.gate.lock().unwrap().in_flight.is_empty() {
+        let quiet = self.gate.lock().unwrap().in_flight.is_empty()
+            && self.active_futures.load(Ordering::Acquire) == 0
+            && self.active_wakers.load(Ordering::Acquire) == 0
+            && self
+                .image_range
+                .is_none_or(|range| crate::verify::count_rogue_threads(range) == 0);
+        if quiet {
             drop(library);
             self.remove_copy();
         } else {
@@ -418,6 +446,7 @@ fn in_flight_error(in_flight: &HashMap<&'static str, usize>) -> UnloadError {
 fn live_adapters(
     adapters: &Mutex<Vec<Weak<FfiComponent>>>,
     root: &Arc<FfiComponent>,
+    inspected: &mut Vec<Arc<FfiComponent>>,
 ) -> Option<Vec<String>> {
     let mut adapters = adapters.lock().unwrap();
     adapters.retain(|entry| entry.strong_count() > 0);
@@ -426,15 +455,15 @@ fn live_adapters(
         let Some(adapter) = entry.upgrade() else {
             continue;
         };
-        if Arc::ptr_eq(root, &adapter) {
-            continue;
+        if !Arc::ptr_eq(root, &adapter) {
+            alive.push(
+                adapter
+                    .name()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "unnamed".to_owned()),
+            );
         }
-        alive.push(
-            adapter
-                .name()
-                .map(str::to_owned)
-                .unwrap_or_else(|| "unnamed".to_owned()),
-        );
+        inspected.push(adapter);
     }
     if alive.is_empty() { None } else { Some(alive) }
 }

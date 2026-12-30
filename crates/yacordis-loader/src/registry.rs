@@ -83,7 +83,14 @@ impl std::fmt::Display for RegistryError {
     }
 }
 
-impl std::error::Error for RegistryError {}
+impl std::error::Error for RegistryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Load(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------
 // Minimal semver: major.minor.patch, `^` / `~` / comparison / exact.
@@ -109,10 +116,7 @@ impl Version {
         }
         let numbers: Result<Vec<u64>, _> = parts
             .iter()
-            .map(|p| {
-                p.parse::<u64>()
-                    .map_err(|_| RegistryError::Version(text.to_owned()))
-            })
+            .map(|p| parse_digits(p).ok_or_else(|| RegistryError::Version(text.to_owned())))
             .collect();
         let numbers = numbers?;
         Ok(Self {
@@ -135,8 +139,8 @@ enum Atom {
     /// `^X[.Y[.Z]]`: standard SemVer caret compatibility (tracks the
     /// leftmost non-zero component, or the rightmost specified zero).
     Caret(Version, usize),
-    /// `~X[.Y[.Z]]`: same major.minor, at least the stated patch.
-    Tilde(Version),
+    /// `~X[.Y[.Z]]`: `~X` allows minor bumps; `~X.Y[.Z]` keeps major.minor.
+    Tilde(Version, usize),
     /// `>`, `>=`, `<`, `<=`, `=` against an exact version.
     Compare(u8, Version),
 }
@@ -154,10 +158,10 @@ impl Atom {
             t if t.starts_with('=') => ('=', &t[1..]),
             _ => ('=', text),
         };
-        let (version, parts) = parse_partial(rest)?;
+        let (version, parts) = parse_partial(rest.trim())?;
         Ok(match op {
             '^' => Self::Caret(version, parts),
-            '~' => Self::Tilde(version),
+            '~' => Self::Tilde(version, parts),
             '>' => Self::Compare(b'>', version),
             'G' => Self::Compare(b'G', version),
             '<' => Self::Compare(b'<', version),
@@ -181,8 +185,14 @@ impl Atom {
                     candidate == base
                 }
             }
-            Self::Tilde(base) => {
-                candidate.major == base.major && candidate.minor == base.minor && candidate >= base
+            Self::Tilde(base, parts) => {
+                if parts == 1 {
+                    candidate.major == base.major && candidate >= base
+                } else {
+                    candidate.major == base.major
+                        && candidate.minor == base.minor
+                        && candidate >= base
+                }
             }
             Self::Compare(op, base) => match op {
                 b'>' => candidate > base,
@@ -195,6 +205,13 @@ impl Atom {
     }
 }
 
+fn parse_digits(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
 /// Parse `X`, `X.Y` or `X.Y.Z` (missing parts are zero), returning both the
 /// normalized version and how many components were specified.
 fn parse_partial(text: &str) -> Result<(Version, usize), RegistryError> {
@@ -204,9 +221,8 @@ fn parse_partial(text: &str) -> Result<(Version, usize), RegistryError> {
     }
     let mut numbers = [0u64; 3];
     for (index, part) in parts.iter().enumerate() {
-        numbers[index] = part
-            .parse::<u64>()
-            .map_err(|_| RegistryError::Version(text.to_owned()))?;
+        numbers[index] =
+            parse_digits(part).ok_or_else(|| RegistryError::Version(text.to_owned()))?;
     }
     Ok((
         Version {
@@ -298,7 +314,15 @@ impl RegistryIndex {
                     .and_then(Value::as_str)
                     .ok_or_else(|| RegistryError::Format(format!("`{name}` entry missing sha256")))?
                     .to_lowercase();
-                let abi = entry.get("abi").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let abi = match entry.get("abi") {
+                    None => yacordis_component_api::ABI_VERSION,
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            RegistryError::Format(format!("`{name}` entry has invalid abi"))
+                        })?,
+                };
                 entries.push(Entry {
                     version: Version::parse(version_text)?,
                     artifact,
@@ -415,10 +439,14 @@ impl Repository {
     }
 
     fn artifact_bytes(&self, entry: &Entry) -> Result<Vec<u8>, RegistryError> {
-        let local = Path::new(&entry.artifact);
-        if local.exists() {
-            return std::fs::read(local)
-                .map_err(|e| RegistryError::Fetch(format!("cannot read artifact: {e}")));
+        let is_http =
+            entry.artifact.starts_with("http://") || entry.artifact.starts_with("https://");
+        if !is_http {
+            let local = Path::new(&entry.artifact);
+            if local.exists() {
+                return std::fs::read(local)
+                    .map_err(|e| RegistryError::Fetch(format!("cannot read artifact: {e}")));
+            }
         }
         #[cfg(feature = "download")]
         {

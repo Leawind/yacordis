@@ -313,6 +313,38 @@ impl ComponentLibrary {
         Ok(handles)
     }
 
+    /// Async counterpart of [`ComponentLibrary::replace_in`]: replaces every
+    /// installed fiber in place without blocking the executor and transfers
+    /// the unload ledger to `replacement`.
+    pub async fn replace_in_async(
+        &self,
+        ctx: &yacordis::Context,
+        replacement: &ComponentLibrary,
+    ) -> Result<Vec<yacordis::FiberHandle>, yacordis::CordisError> {
+        if self.lease.is_closed() {
+            return Err(yacordis::CordisError::InactiveContext {
+                action: "replace a component from an unloaded library",
+                fiber: self.manifest.name.clone(),
+            });
+        }
+        if replacement.lease.is_closed() {
+            return Err(yacordis::CordisError::InactiveContext {
+                action: "replace with a component from an unloaded library",
+                fiber: replacement.manifest.name.clone(),
+            });
+        }
+        let handles = ctx
+            .replace_component_async(self.component(), replacement.component())
+            .await?;
+        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
+            replacement
+                .lease
+                .fibers
+                .adopt_from(&self.lease.fibers, &handles);
+        }
+        Ok(handles)
+    }
+
     /// Unmap the component binary from this process.
     ///
     /// Unloading is only allowed on a proven-quiet state; anything less is
@@ -551,12 +583,25 @@ pub fn lint_source(source_dir: impl AsRef<Path>) -> Result<(), String> {
         // Rule tree unavailable: nothing to lint with.
         return Ok(());
     };
-    let output = std::process::Command::new("ast-grep")
+    let output = match std::process::Command::new("ast-grep")
         .args(["scan", "--config", &config])
         .arg(source_dir.as_ref())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output();
+        .output()
+    {
+        Ok(out) => Ok(out),
+        #[cfg(windows)]
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::process::Command::new("ast-grep.cmd")
+                .args(["scan", "--config", &config])
+                .arg(source_dir.as_ref())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output()
+        }
+        Err(err) => Err(err),
+    };
     let Ok(output) = output else {
         // ast-grep not installed: best-effort lint skips.
         return Ok(());
@@ -719,9 +764,12 @@ impl Loader {
                 }
                 continue;
             }
-            let Some((stem, _extension)) = name.split_once('.') else {
+            let Some((stem, extension)) = name.split_once('.') else {
                 continue;
             };
+            if extension != std::env::consts::DLL_EXTENSION {
+                continue;
+            }
             let is_digest = stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit());
             if !is_digest || keep.contains(&stem) {
                 continue;
@@ -796,10 +844,32 @@ impl Loader {
                 .map(|kinds| kinds.iter().any(|k| k.as_str() == Some("cdylib")))
                 .unwrap_or(false);
             if is_cdylib {
-                if let Some(path) = message["filenames"].as_array().and_then(|f| f.first()) {
-                    artifact = Some(PathBuf::from(path.as_str().unwrap_or_default()));
+                if let Some(filenames) = message["filenames"].as_array() {
+                    let chosen = filenames
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .find(|p| {
+                            Path::new(p).extension().and_then(|e| e.to_str())
+                                == Some(std::env::consts::DLL_EXTENSION)
+                        })
+                        .or_else(|| filenames.first().and_then(Value::as_str));
+                    if let Some(path) = chosen {
+                        artifact = Some(PathBuf::from(path));
+                    }
                 }
             }
+        }
+        if !output.status.success() {
+            let detail = diagnostics.trim();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = if !detail.is_empty() {
+                detail.to_owned()
+            } else if !stderr.trim().is_empty() {
+                stderr.into_owned()
+            } else {
+                format!("cargo exited with {}", output.status)
+            };
+            return Err(LoadError::Build(msg));
         }
         artifact.ok_or_else(|| {
             let detail = diagnostics.trim();
@@ -1083,5 +1153,35 @@ mod tests {
         let unwritable = blocker.join("rules-root");
         assert!(write_rule_tree(&unwritable).is_err());
         let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn prune_materialized_preserves_foreign_digest_named_files() {
+        let dir = scratch_dir_unique("prune-foreign");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("cache dir");
+        let digest = "a".repeat(64);
+        let dll = dir.join(format!("{digest}.{}", std::env::consts::DLL_EXTENSION));
+        let json_file = dir.join(format!("{digest}.json"));
+        let keep_digest = "b".repeat(64);
+        let kept_dll = dir.join(format!("{keep_digest}.{}", std::env::consts::DLL_EXTENSION));
+        std::fs::write(&dll, b"old").unwrap();
+        std::fs::write(&json_file, b"{}").unwrap();
+        std::fs::write(&kept_dll, b"keep").unwrap();
+
+        Loader::prune_materialized(&dir, &[keep_digest.as_str()]).expect("prune");
+        assert!(!dll.exists(), "stale digest library should be pruned");
+        assert!(kept_dll.exists(), "kept digest library should remain");
+        assert!(json_file.exists(), "foreign .json file must remain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch_dir_unique(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "yacordis-loader-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 }

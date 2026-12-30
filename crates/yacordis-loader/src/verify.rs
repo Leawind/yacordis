@@ -76,11 +76,22 @@ pub fn lint_clippy(
     if !manifest_path.is_file() {
         return Ok(());
     }
-    let conf_dir =
-        std::env::temp_dir().join(format!("yacordis-clippy-conf-{}", std::process::id()));
+    static CONF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let conf_dir = std::env::temp_dir().join(format!(
+        "yacordis-clippy-conf-{}-{}",
+        std::process::id(),
+        CONF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     if std::fs::create_dir_all(&conf_dir).is_err() {
         return Ok(());
     }
+    let _conf_guard = TempDirGuard(conf_dir.clone());
     if std::fs::write(conf_dir.join("clippy.toml"), CLIPPY_DISALLOWED_TOML).is_err() {
         return Ok(());
     }
@@ -336,4 +347,31 @@ pub(crate) fn capture_image_range(symbol_addr: usize) -> Option<ImageRange> {
 
 pub(crate) fn count_rogue_threads(range: ImageRange) -> usize {
     platform::count_rogue_threads(range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_range_checks_half_open_bounds() {
+        let range = ImageRange {
+            base: 0x1000,
+            end: 0x2000,
+        };
+        assert!(!range.contains(0x0fff));
+        assert!(range.contains(0x1000));
+        assert!(range.contains(0x1fff));
+        assert!(!range.contains(0x2000));
+    }
+
+    #[test]
+    fn lint_clippy_skips_missing_manifest() {
+        let empty =
+            std::env::temp_dir().join(format!("yacordis-verify-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(lint_clippy(&empty, true, None).is_ok());
+        let _ = std::fs::remove_dir_all(&empty);
+    }
 }

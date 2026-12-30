@@ -7,13 +7,23 @@ use yacordis::prelude::*;
 use yacordis_loader::{BuildOptions, Loader, lint_source};
 
 fn ast_grep_available() -> bool {
-    std::process::Command::new("ast-grep")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    let check = |bin: &str| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    };
+    if check("ast-grep") {
+        return true;
+    }
+    #[cfg(windows)]
+    if check("ast-grep.cmd") {
+        return true;
+    }
+    false
 }
 
 fn scratch_dir(name: &str) -> PathBuf {
@@ -88,8 +98,11 @@ fn lint_gated_build_rejects_violating_sources() {
 
 #[test]
 fn dispose_audit_collects_stashed_context_handles() {
-    let component =
-        Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
+    let component = Loader::load_materialized_ephemeral(
+        common::prebuilt_fixture("demo-component"),
+        scratch_dir("audit"),
+    )
+    .expect("load ephemeral");
     let ctx = Context::new();
     common::provide_database(&ctx, "pg://x");
 
@@ -114,12 +127,5 @@ fn dispose_audit_collects_stashed_context_handles() {
         0,
         "dispose must collect every context handle bound to the dead fiber"
     );
-}
-
-fn fixture_dir() -> PathBuf {
-    common::fixture_dir("demo-component")
-}
-
-fn build_options() -> BuildOptions {
-    common::fixture_build_options()
+    component.unload().expect("unload");
 }

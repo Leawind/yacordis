@@ -194,3 +194,50 @@ fn caret_constraints_respect_zero_major_semver_rules() {
     assert!(c0.matches(Version::parse("0.9.0").unwrap()));
     assert!(!c0.matches(Version::parse("1.0.0").unwrap()));
 }
+
+#[test]
+fn registry_edge_cases_tilde_whitespace_digits_abi_and_error_source() {
+    use std::error::Error;
+
+    let t1 = Constraint::parse("~1").expect("~1");
+    assert!(t1.matches(Version::parse("1.0.0").unwrap()));
+    assert!(t1.matches(Version::parse("1.5.2").unwrap()));
+    assert!(!t1.matches(Version::parse("2.0.0").unwrap()));
+
+    let spaced = Constraint::parse(">= 1.0.0, < 2.0.0").expect("spaced range");
+    assert!(spaced.matches(Version::parse("1.0.0").unwrap()));
+    assert!(!spaced.matches(Version::parse("2.0.0").unwrap()));
+
+    assert!(matches!(
+        Version::parse("+1.+2.+3"),
+        Err(RegistryError::Version(_))
+    ));
+    assert!(matches!(
+        Constraint::parse("^1.+2"),
+        Err(RegistryError::Version(_))
+    ));
+
+    let bad_abi = RegistryIndex::from_json(&json!({
+        "components": {
+            "x": [{ "version": "1.0.0", "artifact": "x.dll", "sha256": "0", "abi": u64::MAX }]
+        }
+    }));
+    assert!(matches!(bad_abi, Err(RegistryError::Format(_))));
+
+    let default_abi = RegistryIndex::from_json(&json!({
+        "components": {
+            "x": [{ "version": "1.0.0", "artifact": "x.dll", "sha256": "0" }]
+        }
+    }))
+    .expect("missing abi defaults to host abi");
+    assert_eq!(
+        default_abi
+            .resolve("x", &Constraint::parse("*").unwrap())
+            .unwrap()
+            .abi,
+        yacordis_loader::abi::ABI_VERSION
+    );
+
+    let err = RegistryError::Load(yacordis_loader::LoadError::Manifest("bad".into()));
+    assert!(err.source().is_some());
+}

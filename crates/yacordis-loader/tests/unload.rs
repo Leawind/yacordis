@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,21 +25,8 @@ fn provide_database(ctx: &Context) {
     common::provide_database(ctx, "pg://host/test");
 }
 
-/// Open the artifact for writing: the observable form of "the loader lock
-/// is released" (on Unix a mapped file is always writable, so the real
-/// cross-platform proof is the successful unmap itself). Retries ride out
-/// transient interference (indexing, antivirus).
-fn file_is_writable(path: &Path) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if std::fs::OpenOptions::new().write(true).open(path).is_ok() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+fn file_is_writable(path: &std::path::Path) -> bool {
+    common::file_is_writable(path)
 }
 
 #[test]
@@ -242,8 +229,17 @@ fn compliant_components_survive_repeated_load_unload_cycles() {
         component.unload().expect("unload");
 
         // Overwriting the artifact between rounds proves the lock is gone.
-        std::fs::write(&artifact, std::fs::read(&artifact).unwrap())
-            .expect("overwrite the artifact");
+        let bytes = std::fs::read(&artifact).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::write(&artifact, &bytes) {
+                Ok(()) => break,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => panic!("overwrite the artifact: {err}"),
+            }
+        }
     }
 }
 
@@ -324,4 +320,39 @@ fn concurrent_dispose_and_unload_settle_without_crashes() {
         assert!(component.is_unloaded());
         assert!(file_is_writable(&artifact), "round {round}: lock released");
     }
+}
+
+#[test]
+fn unload_refuses_extra_adapter_clone_and_balances_allocated_buffers() {
+    let artifact = unique_artifact("components-alive");
+    let component = Loader::load_file(&artifact).expect("load");
+    let ctx = context();
+    provide_database(&ctx);
+
+    let extra = component.component();
+    assert!(matches!(
+        component.unload(),
+        Err(UnloadError::ComponentsAlive { .. })
+    ));
+    drop(extra);
+
+    let handle = component
+        .install(&ctx, json!({ "greeting": "hi" }))
+        .expect("install");
+    assert_eq!(
+        ctx.bail("greet", &json!({ "who": "ada" })),
+        Some(json!({ "text": "hi, ada (db: pg://host/test)" }))
+    );
+    let fail = component
+        .install(&ctx.isolate("greeter"), json!({ "fail": true }))
+        .expect("install fail");
+    assert_eq!(fail.state(), FiberState::Failed);
+    fail.dispose();
+    handle.dispose();
+    component.unload().expect("unload");
+    assert_eq!(
+        component.audit().allocated_buffers,
+        0,
+        "host-allocated boundary buffers must be balanced after unload"
+    );
 }

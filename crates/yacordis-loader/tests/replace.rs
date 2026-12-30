@@ -142,3 +142,61 @@ fn replace_in_refuses_closed_leases_before_changing_anything() {
         .expect_err("an unloaded source is refused");
     assert!(error.to_string().contains("unloaded"), "{error}");
 }
+
+#[test]
+fn replace_in_async_transfers_async_component_fibers_and_allows_old_unload() {
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+    struct ThreadWaker(std::thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = TaskContext::from_waker(&waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    let artifact = common::unique_fixture_copy("replace", "async-transfer", "async-component");
+    let old = Loader::load_file(&artifact).expect("load old async");
+    let replacement = Loader::load_file(&artifact).expect("load new async");
+    let ctx = Context::new();
+
+    block_on(async {
+        let handle = old
+            .install_async(&ctx, json!({ "delay_ms": 1, "status": "v1" }))
+            .await
+            .expect("install old");
+        assert_eq!(handle.state(), FiberState::Active);
+        let fiber_id = handle.id().unwrap();
+
+        let replaced = old
+            .replace_in_async(&ctx, &replacement)
+            .await
+            .expect("replace_in_async");
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].id(), Some(fiber_id));
+        assert_eq!(handle.state(), FiberState::Active);
+
+        old.unload_async().await.expect("old unloads cleanly");
+        assert!(old.is_unloaded());
+        assert!(handle.dispose_async().await);
+        replacement
+            .unload_async()
+            .await
+            .expect("replacement unloads cleanly");
+    });
+}

@@ -27,6 +27,7 @@ thread_local! {
 /// the record.
 pub(crate) struct RootFrame {
     root: bool,
+    settled: bool,
     returned: Vec<u64>,
 }
 
@@ -39,6 +40,7 @@ impl RootFrame {
         });
         Self {
             root,
+            settled: false,
             returned: Vec::new(),
         }
     }
@@ -58,10 +60,28 @@ impl RootFrame {
         }
         visit_blobs(value, &mut |handle| self.returned.push(handle));
     }
+
+    /// Leave this thread-local frame without settling minted references,
+    /// returning them so an async future can keep them pinned across `.await`.
+    pub(crate) fn suspend(mut self) -> Minted {
+        self.settled = true;
+        FRAME.with(|slot| {
+            let mut frame = slot.borrow_mut();
+            frame.0 -= 1;
+            if self.root {
+                std::mem::take(&mut frame.1)
+            } else {
+                Vec::new()
+            }
+        })
+    }
 }
 
 impl Drop for RootFrame {
     fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
         let minted = FRAME.with(|slot| {
             let mut frame = slot.borrow_mut();
             frame.0 -= 1;
@@ -89,4 +109,30 @@ pub(crate) fn minted(handle: u64, data: &Arc<BlobData>) {
             frame.1.push((handle, Arc::clone(data)));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blobs::{blobs, serial_blob_tests};
+    use yacordis::Context;
+
+    #[test]
+    fn nested_frame_defers_settlement_and_suspend_transfers_pins() {
+        let _serial = serial_blob_tests();
+        let ctx = Context::new();
+        let outer = RootFrame::enter();
+        let (id, _, _) = blobs().allocate(8, &ctx).expect("allocate");
+        {
+            let _inner = RootFrame::enter();
+            assert_eq!(blobs().len(), 1);
+        }
+        assert_eq!(blobs().len(), 1, "inner frame must not settle outer mints");
+        let suspended = outer.suspend();
+        assert_eq!(suspended.len(), 1);
+        assert_eq!(suspended[0].0, id);
+        assert_eq!(blobs().len(), 1, "suspend leaves blob live across await");
+        blobs().frame_exit(suspended, &[]);
+        assert_eq!(blobs().len(), 0);
+    }
 }

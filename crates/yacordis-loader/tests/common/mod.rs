@@ -71,3 +71,16 @@ pub fn unique_fixture_copy(suite: &str, test: &str, fixture: &str) -> PathBuf {
     std::fs::copy(&artifact, &unique).expect("copy fixture artifact");
     unique
 }
+
+pub fn file_is_writable(path: &Path) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if std::fs::OpenOptions::new().write(true).open(path).is_ok() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

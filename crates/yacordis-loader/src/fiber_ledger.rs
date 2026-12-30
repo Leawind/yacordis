@@ -116,3 +116,40 @@ impl FiberLedger {
         Err(UnloadError::FibersAlive { fibers })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yacordis::Context;
+
+    #[test]
+    fn ledger_tracks_adopts_and_sweeps_disposed_fibers() {
+        let root = Context::new();
+        let f1 = root.provide(&["a"], |_| Ok(())).unwrap();
+        let f2 = root.provide(&["b"], |_| Ok(())).unwrap();
+
+        let src = FiberLedger::default();
+        let dst = FiberLedger::default();
+        src.register(f1.clone(), Some("first".into()));
+        src.register(f2.clone(), None);
+        assert_eq!(src.snapshot().len(), 2);
+        assert!(matches!(
+            src.check_empty(),
+            Err(UnloadError::FibersAlive { fibers }) if fibers.len() == 2
+        ));
+
+        dst.adopt_from(&src, std::slice::from_ref(&f1));
+        assert_eq!(src.snapshot().len(), 1);
+        assert_eq!(dst.snapshot().len(), 1);
+        assert!(matches!(
+            dst.check_empty(),
+            Err(UnloadError::FibersAlive { fibers }) if fibers[0].starts_with("first#")
+        ));
+
+        f1.dispose();
+        assert!(dst.check_empty().is_ok());
+        assert_eq!(dst.snapshot().len(), 0);
+        f2.dispose();
+        assert!(src.check_empty().is_ok());
+    }
+}

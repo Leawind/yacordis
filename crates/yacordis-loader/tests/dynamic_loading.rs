@@ -4,20 +4,17 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
-use yacordis_loader::{BuildOptions, Loader};
+use yacordis_loader::Loader;
 
-fn fixture_dir() -> std::path::PathBuf {
-    common::fixture_dir("demo-component")
-}
-
-fn build_options() -> BuildOptions {
-    common::fixture_build_options()
+fn load_demo(test: &str) -> yacordis_loader::ComponentLibrary {
+    let artifact = common::prebuilt_fixture("demo-component");
+    let cache = common::scratch_dir("dynamic-loading", test);
+    Loader::load_materialized_ephemeral(artifact, cache).expect("load ephemeral demo")
 }
 
 #[test]
 fn full_binary_component_lifecycle() {
-    let component =
-        Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
+    let component = load_demo("lifecycle-bin");
     assert_eq!(component.manifest.name.as_deref(), Some("demo-greeter"));
     assert_eq!(component.manifest.required, vec!["database".to_owned()]);
     assert!(component.manifest.optional.is_empty());
@@ -101,12 +98,12 @@ fn full_binary_component_lifecycle() {
     assert!(ctx.has("greeter"));
     handle2.dispose();
     assert!(!ctx.has("greeter"));
+    component.unload().expect("unload");
 }
 
 #[test]
 fn pending_until_host_provides_the_dependency() {
-    let component =
-        Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
+    let component = load_demo("pending");
     let ctx = Context::new();
 
     let handle = component
@@ -119,18 +116,18 @@ fn pending_until_host_provides_the_dependency() {
     assert_eq!(handle.state(), FiberState::Active);
     assert!(ctx.has("greeter"));
     handle.dispose();
+    component.unload().expect("unload");
 }
 
 #[test]
 fn binary_component_blocking_work() {
-    let component =
-        Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
+    let component = load_demo("blocking-work");
     let ctx = Context::new();
     common::provide_database(&ctx, "pg://host/test");
 
-    let target = build_options().target_dir.unwrap();
+    let scratch = common::scratch_dir("dynamic-loading", "work-logs");
 
-    let log_path = target.join("demo-work.log");
+    let log_path = scratch.join("demo-work.log");
     let _ = std::fs::remove_file(&log_path);
     let handle = component
         .install(
@@ -153,7 +150,7 @@ fn binary_component_blocking_work() {
     }
     handle.dispose();
 
-    let cancel_log = target.join("demo-work-cancel.log");
+    let cancel_log = scratch.join("demo-work-cancel.log");
     let _ = std::fs::remove_file(&cancel_log);
     let handle2 = component
         .install(
@@ -171,12 +168,12 @@ fn binary_component_blocking_work() {
     let log = std::fs::read_to_string(&cancel_log).expect("cancel log");
     assert!(log.contains("work-cancelled"), "{log}");
     assert!(!log.contains("work-done"), "{log}");
+    component.unload().expect("unload");
 }
 
 #[test]
 fn cdylib_host_errors_preserve_diagnostic_details() {
-    let component =
-        Loader::build_and_load(fixture_dir(), &build_options()).expect("build and load");
+    let component = load_demo("host-errors");
 
     let ctx = Context::new();
     common::provide_database(&ctx, "pg://host/test");
@@ -218,4 +215,5 @@ fn cdylib_host_errors_preserve_diagnostic_details() {
     assert!(handle2.is_active());
     assert_eq!(ctx2.get::<Value>("greeter").unwrap()["greeting"], "hi");
     handle2.dispose();
+    component.unload().expect("unload");
 }
