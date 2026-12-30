@@ -2,12 +2,11 @@
 //! plumbing — registered as effects, drained (cancel + join) before
 //! rollback, completion delivered as framework-initiated calls.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use yacordis::prelude::*;
@@ -123,19 +122,27 @@ fn completion_callback_can_use_the_framework() {
 fn unload_joins_in_flight_work_before_rollback() {
     let ctx = Context::new();
     let (tx, rx) = mpsc::channel::<&'static str>();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_worker = finished.clone();
 
     let worker = ctx
         .component(
             move |ctx: &Context, _: &Value| -> ComponentResult {
-                // Ignores the token: dispose must block until the unit
-                // returns, then deliver Cancelled. The sleep starts before
-                // `component()` returns (install quiesces), so the lower
-                // bound on dispose latency stays well under the sleep.
                 let tx = tx.clone();
+                let entered_tx = entered_tx.clone();
+                let release_rx = release_rx.clone();
+                let finished_worker = finished_worker.clone();
                 ctx.run_blocking(
                     "stubborn",
-                    |_| {
-                        thread::sleep(Duration::from_millis(250));
+                    move |_| {
+                        let _ = entered_tx.send(());
+                        if let Some(rx) = release_rx.lock().unwrap().take() {
+                            let _ = rx.recv();
+                        }
+                        finished_worker.store(true, Ordering::SeqCst);
                         Ok(json!(null))
                     },
                     move |_, outcome| {
@@ -148,13 +155,21 @@ fn unload_joins_in_flight_work_before_rollback() {
         )
         .expect("install worker");
 
-    let start = Instant::now();
-    worker.dispose();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker entered");
+    let (done_tx, done_rx) = mpsc::channel::<bool>();
+    thread::spawn(move || {
+        let _ = done_tx.send(worker.dispose());
+    });
     assert!(
-        start.elapsed() >= Duration::from_millis(100),
-        "dispose must join the in-flight unit (elapsed {:?})",
-        start.elapsed()
+        done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "dispose must block while the work unit is in flight"
     );
+    assert!(!finished.load(Ordering::SeqCst));
+    release_tx.send(()).expect("release worker");
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+    assert!(finished.load(Ordering::SeqCst));
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok("cancelled"));
 }
 

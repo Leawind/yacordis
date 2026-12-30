@@ -83,6 +83,26 @@ pub(crate) fn set(
         action: "set a service",
         fiber: None,
     })?;
+    let inner = fiber.lock_inner();
+    if !inner.is_live() || !inner.claims.granted() {
+        return Err(CordisError::InactiveContext {
+            action: "set a service",
+            fiber: Some(fiber.name.clone()),
+        });
+    }
+    let Some(binding) = core.store_impl(name, label) else {
+        return Err(core.claims.lock().unwrap().missing_slot(name, label));
+    };
+    if binding.owner_id != fiber.id {
+        drop(inner);
+        return Err(CordisError::ForeignService {
+            name: name.into(),
+            owner: binding.owner_name.clone(),
+        });
+    }
+    // Validate against registered JSON schemas after verifying liveness and
+    // slot ownership so dead or foreign contexts never report schema errors.
+    drop(inner);
     check_service_value(core, name, label, &value)?;
     let inner = fiber.lock_inner();
     if !inner.is_live() || !inner.claims.granted() {

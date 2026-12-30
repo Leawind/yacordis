@@ -238,7 +238,7 @@ fn component_macro_async_owned_arc_and_json_branches() {
     let h_arc = block_on(ctx.component_async(AsyncArc, json!({ "count": 7 }))).unwrap();
     assert_eq!(h_owned.state(), FiberState::Active);
     assert_eq!(h_arc.state(), FiberState::Active);
-    assert_eq!(h_json.state(), FiberState::Active);
+    assert_eq!(block_on(h_json.settled()).state, FiberState::Active);
     assert_eq!(*ctx.get::<u32>("ao").unwrap(), 10);
     assert_eq!(*ctx.get::<u32>("aa").unwrap(), 14);
     assert_eq!(*ctx.get::<u32>("aj").unwrap(), 15);

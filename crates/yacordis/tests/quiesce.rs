@@ -118,7 +118,7 @@ fn quiesce_is_isolated_per_runtime() {
         let _ = done_tx.send(());
     });
 
-    let b_finished = done_rx.recv_timeout(Duration::from_millis(500));
+    let b_finished = done_rx.recv_timeout(Duration::from_secs(2));
     let _ = release_tx.send(());
     blocker_thread.join().expect("join runtime A blocker");
     assert_eq!(

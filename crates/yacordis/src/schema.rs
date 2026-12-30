@@ -307,10 +307,18 @@ pub struct SchemaBuilder {
 }
 
 impl SchemaBuilder {
+    fn push_field(&mut self, field: Field) {
+        if let Some(existing) = self.fields.iter_mut().find(|f| f.name == field.name) {
+            *existing = field;
+        } else {
+            self.fields.push(field);
+        }
+    }
+
     /// Declare a required field: absent configs are rejected.
     #[must_use]
     pub fn req(mut self, name: impl Into<String>, schema: Schema) -> Self {
-        self.fields.push(Field {
+        self.push_field(Field {
             name: name.into(),
             schema,
             required: true,
@@ -322,7 +330,7 @@ impl SchemaBuilder {
     /// Declare an optional field: absent configs pass, no default.
     #[must_use]
     pub fn opt(mut self, name: impl Into<String>, schema: Schema) -> Self {
-        self.fields.push(Field {
+        self.push_field(Field {
             name: name.into(),
             schema,
             required: false,
@@ -335,7 +343,7 @@ impl SchemaBuilder {
     /// [`Schema::resolve`].
     #[must_use]
     pub fn opt_default(mut self, name: impl Into<String>, schema: Schema, default: Value) -> Self {
-        self.fields.push(Field {
+        self.push_field(Field {
             name: name.into(),
             schema,
             required: false,
@@ -403,7 +411,7 @@ fn check(schema: &Schema, value: &Value, path: &str, out: &mut Vec<Diagnostic>) 
             format!("expected a number, found {kind}", kind = kind(other)),
         ),
         (Node::Integer(checks), Value::Number(n)) => {
-            if n.as_f64().map(|f| f.fract() != 0.0).unwrap_or(true) {
+            if !(n.is_i64() || n.is_u64()) {
                 report(out, format!("expected an integer, found {n}"));
             } else {
                 check_range(checks, n.as_f64(), path, out);
@@ -455,8 +463,18 @@ fn check(schema: &Schema, value: &Value, path: &str, out: &mut Vec<Diagnostic>) 
         ) => {
             for field in fields {
                 match map.get(&field.name) {
-                    Some(Value::Null) | None => {
+                    None => {
                         if field.required {
+                            report(out, format!("missing required field `{}`", field.name));
+                        }
+                    }
+                    Some(Value::Null) => {
+                        let allows_null = match field.schema.node.as_ref() {
+                            Node::Any => true,
+                            Node::Enum(values) => values.iter().any(Value::is_null),
+                            _ => false,
+                        };
+                        if !allows_null && field.required {
                             report(out, format!("missing required field `{}`", field.name));
                         }
                     }

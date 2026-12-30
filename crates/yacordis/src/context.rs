@@ -1680,6 +1680,39 @@ impl FiberHandle {
         self.upgrade().map(|f| f.is_ready()).unwrap_or(false)
     }
 
+    /// Snapshot the tree of live effects owned by this fiber
+    /// (Cordis v4 `fiber.getEffects()`).
+    #[must_use]
+    pub fn effects(&self) -> Vec<crate::effect::EffectMetadata> {
+        let Some(fiber) = self.upgrade() else {
+            return Vec::new();
+        };
+        let batches = fiber.inner.lock().unwrap().batches.clone();
+        batches.iter().filter_map(EffectHandle::metadata).collect()
+    }
+
+    /// Detach `effect` from this fiber's automatic teardown tree while
+    /// preserving manual [`EffectHandle::dispose`] (Cordis v4 `fiber.leak()`).
+    /// Returns `true` if the effect belonged to this fiber and was detached.
+    pub fn leak(&self, effect: &EffectHandle) -> bool {
+        let Some(fiber) = self.upgrade() else {
+            return false;
+        };
+        if !effect.belongs_to(&fiber) {
+            return false;
+        }
+        let target_id = effect.id();
+        let batches = {
+            let mut inner = fiber.lock_inner();
+            if let Some(pos) = inner.batches.iter().position(|b| b.id() == target_id) {
+                inner.batches.remove(pos);
+                return true;
+            }
+            inner.batches.clone()
+        };
+        batches.into_iter().any(|b| b.detach_child(target_id))
+    }
+
     /// Whether disposal has been requested, including while it still waits
     /// for the lifecycle gate or for teardown to finish.
     pub fn is_disposed(&self) -> bool {

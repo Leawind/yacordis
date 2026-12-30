@@ -153,6 +153,63 @@ impl<F: Future> Future for CatchUnwindPoll<F> {
     }
 }
 
+thread_local! {
+    /// Active effect disposals currently executing on this thread so re-entrant
+    /// `dispose()` / `dispose_async()` inside an async disposer never deadlocks.
+    static ACTIVE_EFFECT_DISPOSALS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ActiveDisposalGuard(u64);
+
+impl ActiveDisposalGuard {
+    fn enter(id: u64) -> Self {
+        ACTIVE_EFFECT_DISPOSALS.with(|stack| stack.borrow_mut().push(id));
+        Self(id)
+    }
+
+    fn contains(id: u64) -> bool {
+        ACTIVE_EFFECT_DISPOSALS.with(|stack| stack.borrow().contains(&id))
+    }
+}
+
+impl Drop for ActiveDisposalGuard {
+    fn drop(&mut self) {
+        ACTIVE_EFFECT_DISPOSALS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|entry| *entry == self.0) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+struct GuardedDisposalFuture<F> {
+    id: u64,
+    inner: F,
+}
+
+impl<F: Future> Future for GuardedDisposalFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: `inner` is projected without moving it.
+        let id = self.id;
+        let inner = unsafe { self.map_unchecked_mut(|this| &mut this.inner) };
+        let _guard = ActiveDisposalGuard::enter(id);
+        inner.poll(cx)
+    }
+}
+
+/// Diagnostic snapshot of a live effect and its nested children
+/// (Cordis v4 `fiber.getEffects()`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectMetadata {
+    /// The label this effect was registered with.
+    pub label: String,
+    /// Nested child effects still alive under this effect.
+    pub children: Vec<EffectMetadata>,
+}
+
 /// Run disposers in reverse order synchronously while possible, upgrading to a
 /// `BoxFuture` on the first asynchronous disposer (Cordis v4 `drain` parity).
 pub(crate) fn run_disposers_maybe_async(
@@ -389,6 +446,61 @@ impl EffectHandle {
         self.inner.finished.load(Ordering::Acquire)
     }
 
+    pub(crate) fn belongs_to(&self, fiber: &Arc<Fiber>) -> bool {
+        self.inner.fiber.as_ptr() == Arc::as_ptr(fiber)
+    }
+
+    pub(crate) fn metadata(&self) -> Option<EffectMetadata> {
+        if !self.is_alive() {
+            return None;
+        }
+        let children = {
+            let data = self.inner.data.lock().unwrap();
+            if data.started {
+                return None;
+            }
+            data.disposers
+                .iter()
+                .filter_map(|item| match item {
+                    DisposerKind::Child(child) => child.metadata(),
+                    _ => None,
+                })
+                .collect()
+        };
+        Some(EffectMetadata {
+            label: self.inner.label.to_string(),
+            children,
+        })
+    }
+
+    /// Detach a child effect with matching `target_id` from this effect's
+    /// disposer tree without disposing it (supports `FiberHandle::leak`).
+    pub(crate) fn detach_child(&self, target_id: u64) -> bool {
+        let mut data = self.inner.data.lock().unwrap();
+        if data.started {
+            return false;
+        }
+        if let Some(pos) = data.disposers.iter().position(|item| match item {
+            DisposerKind::Child(child) => child.id() == target_id,
+            _ => false,
+        }) {
+            data.disposers.remove(pos);
+            return true;
+        }
+        let children: Vec<EffectHandle> = data
+            .disposers
+            .iter()
+            .filter_map(|item| match item {
+                DisposerKind::Child(child) => Some(child.clone()),
+                _ => None,
+            })
+            .collect();
+        drop(data);
+        children
+            .into_iter()
+            .any(|child| child.detach_child(target_id))
+    }
+
     /// Dispose this effect synchronously if all disposers are synchronous, or
     /// return a `BoxFuture` if any disposer is asynchronous or another thread
     /// is currently disposing it.
@@ -408,7 +520,7 @@ impl EffectHandle {
                 data.owner = Some(me);
                 self.inner.started.store(true, Ordering::Release);
                 Some(std::mem::take(&mut data.disposers))
-            } else if data.owner == Some(me) {
+            } else if data.owner == Some(me) || ActiveDisposalGuard::contains(self.inner.id) {
                 return MaybeAsync::Ready(());
             } else {
                 None
@@ -426,7 +538,11 @@ impl EffectHandle {
         let finish = FinishGuard {
             inner: Arc::clone(&self.inner),
         };
-        match run_disposers_maybe_async(disposers) {
+        let run_result = {
+            let _active = ActiveDisposalGuard::enter(self.inner.id);
+            run_disposers_maybe_async(disposers)
+        };
+        match run_result {
             MaybeAsync::Ready(errors) => {
                 drop(finish);
                 report_disposer_errors(&self.inner, errors);
@@ -437,8 +553,9 @@ impl EffectHandle {
                 // thread-owner marker so other waiters do not misread it.
                 self.inner.data.lock().unwrap().owner = None;
                 let inner = Arc::clone(&self.inner);
+                let id = inner.id;
                 MaybeAsync::Pending(Box::pin(async move {
-                    let errors = fut.await;
+                    let errors = GuardedDisposalFuture { id, inner: fut }.await;
                     drop(finish);
                     report_disposer_errors(&inner, errors);
                 }))

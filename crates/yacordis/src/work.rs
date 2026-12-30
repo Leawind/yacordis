@@ -186,9 +186,16 @@ impl WorkUnit {
     fn finish_without_delivery(&self) {
         let effect = self.effect.lock().unwrap().take();
         drop(effect);
-        let mut done = self.done.lock().unwrap();
-        if *done == DoneState::Pending {
-            *done = DoneState::Done;
+        let notify = {
+            let mut done = self.done.lock().unwrap();
+            if *done == DoneState::Pending {
+                *done = DoneState::Done;
+                true
+            } else {
+                false
+            }
+        };
+        if notify {
             self.signal.notify_all();
         }
     }
@@ -297,8 +304,10 @@ fn deliver<T>(unit: &Arc<WorkUnit>, callback: CompletionCallback<T>, outcome: Wo
     {
         let mut done = unit.done.lock().unwrap();
         *done = DoneState::Done;
-        unit.signal.notify_all();
     }
+    // Wake outside `unit.done` so a waker that polls inline or checks
+    // `is_finished()` cannot self-deadlock.
+    unit.signal.notify_all();
     // Retire the finished unit and its scope effect so long-lived fibers
     // do not retain completed work entries or spent batches.
     fiber_remove_work(unit);
@@ -679,6 +688,11 @@ impl BlockingPool {
             signal: Condvar::new(),
             next_worker_id: AtomicU64::new(1),
         })
+    }
+
+    #[cfg(test)]
+    fn idle_count(&self) -> usize {
+        self.state.lock().unwrap().idle
     }
 
     fn spawn(self: &Arc<Self>, task: Box<dyn FnOnce() + Send>) -> Result<(), std::io::Error> {
@@ -1213,28 +1227,29 @@ mod tests {
 
     #[test]
     fn blocking_pool_reuses_idle_worker_threads() {
-        let ctx = Context::new();
+        let pool = BlockingPool::new();
         let mut threads = std::collections::HashSet::new();
         for _ in 0..8 {
             let (tx, rx) = mpsc::channel();
-            ctx.run_blocking_typed(
-                "reuse",
-                |_| Ok(thread::current().id()),
-                move |_, outcome| {
-                    if let WorkOutcome::Done(tid) = outcome {
-                        let _ = tx.send(tid);
-                    }
-                },
-            )
-            .expect("run_blocking_typed");
+            pool.spawn(Box::new(move || {
+                let _ = tx.send(thread::current().id());
+            }))
+            .expect("spawn");
             threads.insert(rx.recv_timeout(Duration::from_secs(2)).expect("tid"));
-            // Give the worker thread a brief window to return to the idle pool
-            // before submitting the next job on slower runners.
-            thread::sleep(Duration::from_millis(5));
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while pool.idle_count() == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                pool.idle_count() > 0,
+                "worker thread did not return to idle pool in time"
+            );
         }
-        assert!(
-            threads.len() <= 2,
-            "expected idle blocking pool threads to be reused, saw {}",
+        pool.shutdown();
+        assert_eq!(
+            threads.len(),
+            1,
+            "expected idle blocking pool thread to be reused, saw {}",
             threads.len()
         );
     }

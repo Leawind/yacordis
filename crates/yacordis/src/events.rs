@@ -55,6 +55,7 @@ enum PayloadSource<'a> {
         value: &'a dyn Any,
         to_json: fn(&dyn Any) -> Result<Value, serde_json::Error>,
         json: OnceCell<Option<Value>>,
+        shared_json: Option<&'a OnceLock<Option<Value>>>,
     },
     Native(&'a dyn Any),
 }
@@ -91,6 +92,7 @@ impl<'a> EventPayload<'a> {
                 value,
                 to_json: serialize::<T>,
                 json: OnceCell::new(),
+                shared_json: None,
             },
             decoded: RefCell::new(None),
         }
@@ -110,8 +112,24 @@ impl<'a> EventPayload<'a> {
                 value,
                 to_json,
                 json,
-            } => json
-                .get_or_init(|| match to_json(*value) {
+                shared_json,
+            } => {
+                if let Some(shared) = shared_json {
+                    return shared
+                        .get_or_init(|| match to_json(*value) {
+                            Ok(v) => Some(v),
+                            Err(_) => {
+                                crate::registry::report_context_error(
+                                    core,
+                                    ctx,
+                                    "failed to serialize event args",
+                                );
+                                None
+                            }
+                        })
+                        .as_ref();
+                }
+                json.get_or_init(|| match to_json(*value) {
                     Ok(v) => Some(v),
                     Err(_) => {
                         crate::registry::report_context_error(
@@ -122,7 +140,8 @@ impl<'a> EventPayload<'a> {
                         None
                     }
                 })
-                .as_ref(),
+                .as_ref()
+            }
             PayloadSource::Native(_) => None,
         }
     }
@@ -288,11 +307,16 @@ impl OwnedEventPayload {
     fn as_borrowed(&self) -> EventPayload<'_> {
         match self {
             Self::Json(value) => EventPayload::from_json(value),
-            Self::Typed { value, to_json, .. } => EventPayload {
+            Self::Typed {
+                value,
+                to_json,
+                json,
+            } => EventPayload {
                 source: PayloadSource::Typed {
                     value: value.as_ref(),
                     to_json: *to_json,
                     json: OnceCell::new(),
+                    shared_json: Some(json),
                 },
                 decoded: RefCell::new(None),
             },
@@ -446,6 +470,41 @@ pub type Middleware = Arc<
 type TypedMiddlewareFn<T> =
     Arc<dyn for<'a> Fn(&Context, T, Next<'a, T>) -> Result<T, CordisError> + Send + Sync>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum HookPayloadKind {
+    Any,
+    Json,
+    Native(TypeId),
+}
+
+impl HookPayloadKind {
+    fn accepts_borrowed(self, payload: &EventPayload<'_>) -> bool {
+        match (self, &payload.source) {
+            (Self::Any, _) => true,
+            (Self::Json, PayloadSource::Native(_)) => false,
+            (Self::Json, _) => true,
+            (Self::Native(tid), PayloadSource::Native(value)) => (**value).type_id() == tid,
+            (Self::Native(tid), PayloadSource::Typed { value, .. }) => (**value).type_id() == tid,
+            (Self::Native(_), PayloadSource::Json(_)) => false,
+        }
+    }
+
+    fn accepts_owned(self, payload: &OwnedEventPayload) -> bool {
+        match (self, payload) {
+            (Self::Any, _) => true,
+            (Self::Json, OwnedEventPayload::Native(_)) => false,
+            (Self::Json, _) => true,
+            (Self::Native(tid), OwnedEventPayload::Native(value)) => {
+                value.as_ref().type_id() == tid
+            }
+            (Self::Native(tid), OwnedEventPayload::Typed { value, .. }) => {
+                value.as_ref().type_id() == tid
+            }
+            (Self::Native(_), OwnedEventPayload::Json(_)) => false,
+        }
+    }
+}
+
 pub(crate) struct Hook {
     pub id: u64,
     /// Inline atomic state: `HOOK_LIVE`, `HOOK_ONCE_ARMED`, or `HOOK_DEAD`.
@@ -454,6 +513,7 @@ pub(crate) struct Hook {
     /// The subscription belongs to a publication rather than a direct
     /// listener registration on the fiber.
     rpc_endpoint: bool,
+    payload_kind: HookPayloadKind,
     pub listener: HookFn,
     /// The isolation map of the context that registered the listener.
     /// Service-event dispatches compare it against the touched service's
@@ -701,6 +761,13 @@ fn call_hook(
     ctx: &Context,
     args: &EventPayload<'_>,
 ) -> Option<EventReturn> {
+    if !hook.payload_kind.accepts_borrowed(args) {
+        return None;
+    }
+    if matches!(&hook.listener, HookFn::Async(_)) && matches!(args.source, PayloadSource::Native(_))
+    {
+        return None;
+    }
     if !claim_hook(bus, name, hook) {
         return None;
     }
@@ -755,6 +822,9 @@ async fn serial_bus(
 ) -> Option<EventReturn> {
     let hooks = bus.snapshot(name)?;
     for hook in hooks.iter() {
+        if !hook.payload_kind.accepts_owned(&payload) {
+            continue;
+        }
         if !claim_hook(bus, name, hook) {
             continue;
         }
@@ -776,6 +846,9 @@ async fn parallel_bus(
     };
     let mut pending: Vec<BoxFuture<'_, ()>> = Vec::new();
     for hook in hooks.iter() {
+        if !hook.payload_kind.accepts_owned(&payload) {
+            continue;
+        }
         if !claim_hook(bus, name, hook) {
             continue;
         }
@@ -1473,11 +1546,13 @@ pub(crate) fn rpc_subscription(
     event: &str,
     handler: HookFn,
 ) -> RpcEndpoint {
-    let (bus, routed) = route(&ctx.core, event);
+    // RPC subscriptions always attach to the global event source so a
+    // `$rpc.event` matching an internal alias cannot hook registry/service buses.
+    let bus = &ctx.core.events;
     let (subscription, hook) = insert_hook(
         bus,
         &ListenerOwner::from_ctx(fiber.clone(), ctx),
-        routed,
+        event,
         ctx.core.next_hook_id(),
         handler,
         HookMode::RpcEndpoint,
@@ -1512,6 +1587,18 @@ fn insert_hook(
     listener: HookFn,
     mode: HookMode,
 ) -> (Subscription, Arc<Hook>) {
+    insert_hook_with_kind(bus, owner, name, id, listener, mode, HookPayloadKind::Any)
+}
+
+fn insert_hook_with_kind(
+    bus: &Arc<EventBus>,
+    owner: &ListenerOwner,
+    name: &str,
+    id: u64,
+    listener: HookFn,
+    mode: HookMode,
+    payload_kind: HookPayloadKind,
+) -> (Subscription, Arc<Hook>) {
     let name_arc: Arc<str> = Arc::from(name);
     let initial_state = match mode {
         HookMode::Once => HOOK_ONCE_ARMED,
@@ -1523,6 +1610,7 @@ fn insert_hook(
         state: AtomicU8::new(initial_state),
         owner: Arc::downgrade(&owner.fiber),
         rpc_endpoint: matches!(mode, HookMode::RpcEndpoint),
+        payload_kind,
         listener,
         isolate: owner.isolate.clone(),
     });
@@ -1640,21 +1728,63 @@ pub(crate) fn on_dual(
     ))
 }
 
+pub(crate) fn once_bus_with_kind(
+    bus: &Arc<EventBus>,
+    core: &Arc<Core>,
+    owner: &ListenerOwner,
+    name: String,
+    label: &str,
+    listener: HookFn,
+    payload_kind: HookPayloadKind,
+) -> EffectHandle {
+    let id = core.next_hook_id();
+    let (subscription, _) = insert_hook_with_kind(
+        bus,
+        owner,
+        &name,
+        id,
+        listener,
+        HookMode::Once,
+        payload_kind,
+    );
+    let handle = EffectHandle::new(format!("{label}.on({name})"), &owner.fiber);
+    handle.push(Box::new(move || drop(subscription)));
+    attach_effect(owner.scope.as_ref(), &owner.fiber, handle.clone());
+    handle
+}
+
+pub(crate) fn once_with_kind(
+    core: &Arc<Core>,
+    owner: ListenerOwner,
+    name: String,
+    listener: HookFn,
+    payload_kind: HookPayloadKind,
+) -> Result<EffectHandle, CordisError> {
+    let (bus, routed) = route(core, &name);
+    Ok(once_bus_with_kind(
+        bus,
+        core,
+        &owner,
+        routed.to_owned(),
+        "ctx",
+        listener,
+        payload_kind,
+    ))
+}
+
 pub(crate) fn once(
     core: &Arc<Core>,
     owner: ListenerOwner,
     name: String,
     listener: Listener,
 ) -> Result<EffectHandle, CordisError> {
-    let (bus, routed) = route(core, &name);
-    Ok(once_bus(
-        bus,
+    once_with_kind(
         core,
-        &owner,
-        routed.to_owned(),
-        "ctx",
+        owner,
+        name,
         HookFn::Sync(listener),
-    ))
+        HookPayloadKind::Json,
+    )
 }
 
 pub(crate) fn once_async(
@@ -2141,13 +2271,14 @@ impl EventEmitter {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
         let owner = ListenerOwner::from_ctx(fiber, &ctx);
-        Ok(once_bus(
+        Ok(once_bus_with_kind(
             &self.bus,
             &ctx.core,
             &owner,
             name.into(),
             &self.label,
             HookFn::Sync(wrap_json_listener(listener)),
+            HookPayloadKind::Json,
         ))
     }
 
@@ -2344,13 +2475,14 @@ impl EventEmitter {
         let ctx = self.active_context("register a listener")?;
         let fiber = ctx.active_fiber("register a listener")?;
         let owner = ListenerOwner::from_ctx(fiber, &ctx);
-        Ok(once_bus(
+        Ok(once_bus_with_kind(
             &self.bus,
             &ctx.core,
             &owner,
             E::NAME.to_owned(),
             &self.label,
             HookFn::Sync(wrap_native_listener::<E>(listener)),
+            HookPayloadKind::Native(TypeId::of::<E::Args>()),
         ))
     }
 
@@ -2981,11 +3113,12 @@ impl Context {
         listener: impl Fn(&Context, &E::Args) -> Option<E::Ret> + Send + Sync + 'static,
     ) -> Result<EffectHandle, CordisError> {
         let fiber = self.active_fiber("register a listener")?;
-        once(
+        once_with_kind(
             &self.core,
             ListenerOwner::from_ctx(fiber, self),
             E::NAME.to_owned(),
-            wrap_native_listener::<E>(listener),
+            HookFn::Sync(wrap_native_listener::<E>(listener)),
+            HookPayloadKind::Native(TypeId::of::<E::Args>()),
         )
     }
 
@@ -3016,11 +3149,12 @@ impl Context {
         Fut: Future<Output = Option<E::Ret>> + Send + 'static,
     {
         let fiber = self.active_fiber("register a listener")?;
-        once_async(
+        once_with_kind(
             &self.core,
             ListenerOwner::from_ctx(fiber, self),
             E::NAME.to_owned(),
-            wrap_native_async_listener::<E, Fut>(listener),
+            HookFn::Async(wrap_native_async_listener::<E, Fut>(listener)),
+            HookPayloadKind::Native(TypeId::of::<E::Args>()),
         )
     }
 

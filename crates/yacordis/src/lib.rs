@@ -163,7 +163,7 @@ pub use component::{
     TypedAsyncAdapter, TypedAsyncComponent, TypedComponent, provider,
 };
 pub use context::{Context, FiberHandle};
-pub use effect::{AsyncDisposer, Disposer, EffectHandle, EffectOutcome};
+pub use effect::{AsyncDisposer, Disposer, EffectHandle, EffectMetadata, EffectOutcome};
 pub use error::{ComponentError, ComponentFrame, ComponentResult, CordisError};
 pub use events::{AsyncNext, Cascade, Event, EventEmitter, NativeEvent, Next};
 pub use fiber::{FiberSnapshot, FiberState, FiberTransition};
@@ -263,7 +263,7 @@ pub mod prelude {
         TypedAsyncAdapter, TypedAsyncComponent, TypedComponent, provider,
     };
     pub use crate::context::{Context, FiberHandle};
-    pub use crate::effect::{AsyncDisposer, Disposer, EffectHandle, EffectOutcome};
+    pub use crate::effect::{AsyncDisposer, Disposer, EffectHandle, EffectMetadata, EffectOutcome};
     pub use crate::error::{ComponentError, ComponentFrame, ComponentResult, CordisError};
     pub use crate::events::{AsyncNext, Cascade, Event, EventEmitter, NativeEvent, Next};
     pub use crate::executing_lifecycle_op;

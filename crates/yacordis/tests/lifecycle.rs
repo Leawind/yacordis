@@ -20,11 +20,6 @@ fn dispose_log(log: &Log, msg: &str) -> Disposer {
     Box::new(log_fn(log, msg))
 }
 
-#[allow(dead_code)]
-fn _keep_log_fn(f: impl FnOnce() + Send + 'static) -> Disposer {
-    Box::new(f)
-}
-
 fn logged(log: &Log) -> Vec<String> {
     log.lock().unwrap().clone()
 }
