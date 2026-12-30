@@ -451,6 +451,9 @@ pub(crate) struct Hook {
     /// Inline atomic state: `HOOK_LIVE`, `HOOK_ONCE_ARMED`, or `HOOK_DEAD`.
     pub state: AtomicU8,
     pub owner: Weak<Fiber>,
+    /// The subscription belongs to a publication rather than a direct
+    /// listener registration on the fiber.
+    rpc_endpoint: bool,
     pub listener: HookFn,
     /// The isolation map of the context that registered the listener.
     /// Service-event dispatches compare it against the touched service's
@@ -894,31 +897,30 @@ pub(crate) fn bail_on(
     // A FiberHandle survives restart. Its execution signal does not.
     let signal = {
         let inner = owner.inner.lock().unwrap();
-        if inner.effective_state() != crate::fiber::FiberState::Active
-            || inner.is_dispose_requested()
-        {
+        if !inner.is_ready() || inner.is_dispose_requested() {
             return None;
         }
         inner.signal.clone()?
     };
-    let (bus, name) = route(&ctx.core, event);
-    let hooks = bus.snapshot(name)?;
-    let label = ctx.isolate_label(event);
+    // A request to a fiber cannot select a registry's event source through
+    // its internal alias, or an endpoint owned by another publication.
+    let bus = &ctx.core.events;
+    let hooks = bus.snapshot(event)?;
     let payload = EventPayload::from_json(args);
     for hook in hooks.iter() {
         // Filter before claim_hook so unrelated once listeners are not consumed.
         if !hook.owner.ptr_eq(target)
-            || hook.isolate.label(event) != label
+            || hook.rpc_endpoint
             || matches!(hook.listener, HookFn::Async(_))
         {
             continue;
         }
         // Check after snapshotting and again between re-entrant callbacks.
-        if signal.is_cancelled() || !owner.is_ready() {
+        if signal.is_cancelled() || !owner.is_ready() || owner.is_disposed() {
             return None;
         }
         if accepts(&hook.isolate) {
-            if let Some(value) = call_hook(bus, name, hook, ctx, &payload) {
+            if let Some(value) = call_hook(bus, event, hook, ctx, &payload) {
                 return Some(value.into_json());
             }
         }
@@ -1415,6 +1417,7 @@ enum HookMode {
     Append,
     Prepend,
     Once,
+    RpcEndpoint,
 }
 
 struct Subscription {
@@ -1477,7 +1480,7 @@ pub(crate) fn rpc_subscription(
         routed,
         ctx.core.next_hook_id(),
         handler,
-        HookMode::Append,
+        HookMode::RpcEndpoint,
     );
     RpcEndpoint {
         _subscription: subscription,
@@ -1512,13 +1515,14 @@ fn insert_hook(
     let name_arc: Arc<str> = Arc::from(name);
     let initial_state = match mode {
         HookMode::Once => HOOK_ONCE_ARMED,
-        HookMode::Append | HookMode::Prepend => HOOK_LIVE,
+        HookMode::Append | HookMode::Prepend | HookMode::RpcEndpoint => HOOK_LIVE,
     };
     let prepend = matches!(mode, HookMode::Prepend);
     let hook = Arc::new(Hook {
         id,
         state: AtomicU8::new(initial_state),
         owner: Arc::downgrade(&owner.fiber),
+        rpc_endpoint: matches!(mode, HookMode::RpcEndpoint),
         listener,
         isolate: owner.isolate.clone(),
     });

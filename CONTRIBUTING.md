@@ -68,7 +68,9 @@ Cordis couples `service` to dependency re-evaluation. An ordinary same-type assi
 
 Both events preserve the notifying fiber's identity, intercepts and effect scope. Their dispatch context reads ready registry entries, keeping loading and cleanup values private. The `service` payload carries the raw JSON value. Refresh caches by reading the current binding because another listener can replace the value during dispatch. Bind through the host's own context if the host will be the caller.
 
-For an event-only component, `ctx.bail_on(&fiber, event, &args)` selects the active execution at the start of that call. Both targeted forms pass the original caller, check the listener's isolation label for the event name, and skip async-only listeners. A service binding also checks the service label and publication before each invocation. Within the selected fiber, regular listener order and one-shot behavior apply. A callback already entered can finish. A stale or unanswered request returns `None` without broadcasting.
+For an event-only component, `ctx.bail_on(&fiber, event, &args)` selects the ready execution and explicitly filters listeners by the isolation label for the event name. A service binding uses the service name as its filter key, following Cordis's service filter, and checks the publication before each invocation. An unrelated service named after the event cannot change the bound service's visibility.
+
+Both targeted forms pass the original caller to direct synchronous or dual listeners on the global event source. Registry hooks and RPC subscriptions belong to separate resources. Within the selected fiber, regular listener order and one-shot behavior apply. A handled update leaves an execution ready. A callback already entered can finish. A stale or unanswered request returns `None` without broadcasting.
 
 Use `binding.rpc()` for a real RPC endpoint on that same publication. On an ordinary host thread `client.call_blocking(method, args)` drives the same future as `client.call(method, args).await`. Use the async method on an executor thread.
 

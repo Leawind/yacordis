@@ -387,15 +387,15 @@ impl ServiceBinding {
         })
     }
 
-    /// Synchronously ask the service's active owner, preserving this caller.
-    /// Only matching service and event isolation labels participate. As in
+    /// Synchronously ask the service's ready owner, preserving this caller.
+    /// The service name determines the isolation group. As in
     /// [`Context::bail_on`], synchronous listeners run in dispatch order.
     /// Returns `None` if stale or unanswered, with no broadcast fallback.
     pub fn bail(&self, event: &str, args: &Value) -> Option<Value> {
         let caller = self.caller.upgrade()?;
+        let label = caller.isolate_label(&self.name);
         crate::events::bail_on(&caller, &self.owner, event, args, |isolate| {
-            isolate.label(&self.name) == caller.isolate_label(&self.name)
-                && self.resolve_in(&caller).is_some()
+            isolate.label(&self.name) == label && self.resolve_in(&caller).is_some()
         })
     }
 }

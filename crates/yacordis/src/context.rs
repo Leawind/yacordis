@@ -1126,16 +1126,21 @@ impl Context {
         events::bail(&self.core, self, name, args)
     }
 
-    /// Ask only `target`'s active execution, passing this context as caller.
-    /// The listener's isolation label for `event` must match this caller's.
+    /// Ask only `target`'s ready execution, passing this context as caller.
+    /// This explicit filter uses `event` as the key for comparing the
+    /// listener's isolation label with the caller's.
     /// A different runtime, an inactive target or no answer returns `None`.
     ///
-    /// Only synchronous and dual listeners participate. An async-only
-    /// listener (including a one-shot) is left untouched. The first `Some`
+    /// Only direct synchronous and dual listeners on [`Self::events`]
+    /// participate. Registry hooks, RPC subscriptions and an async-only
+    /// listener (including a one-shot) are left untouched. The first `Some`
     /// ends the dispatch. For a particular service publication use
     /// [`ServiceBinding::bail`](crate::ServiceBinding::bail).
     pub fn bail_on(&self, target: &FiberHandle, event: &str, args: &Value) -> Option<Value> {
-        events::bail_on(self, &target.fiber, event, args, |_| true)
+        let label = self.isolate_label(event);
+        events::bail_on(self, &target.fiber, event, args, |isolate| {
+            isolate.label(event) == label
+        })
     }
 
     /// Asynchronously dispatch an event sequentially to all listeners (sync

@@ -318,6 +318,75 @@ fn fiber_target_checks_runtime_activity_and_event_label_before_claiming_once() {
 }
 
 #[test]
+fn targeted_events_leave_registry_hooks_and_rpc_subscriptions_alone() {
+    let root = Context::new();
+    let owner = root
+        .provide(&["api", "definition"], |ctx| {
+            ctx.set_rpc_event(
+                "api",
+                json!({"$rpc":{"event":"request"}}),
+                |_, _| Some(json!("rpc")),
+                |_, _| async { Some(json!({"ok":true, "value":"rpc"})) },
+            )?;
+            ctx.set("definition", Arc::new(json!({})))?;
+            ctx.on("request", |_, _| Some(json!("listener")))?;
+            ctx.service_events()
+                .on("service", |_, _| Some(json!("registry")))?;
+            Ok(())
+        })
+        .unwrap();
+    let definition = root.bind_service("definition").unwrap();
+    assert_eq!(
+        definition.bail("request", &Value::Null),
+        Some(json!("listener"))
+    );
+    assert_eq!(
+        root.bail_on(&owner, "request", &Value::Null),
+        Some(json!("listener"))
+    );
+    assert_eq!(root.bail_on(&owner, "internal/service", &Value::Null), None);
+    assert_eq!(definition.bail("internal/service", &Value::Null), None);
+    assert_eq!(
+        root.bind_rpc("api")
+            .unwrap()
+            .call_blocking("get", Value::Null)
+            .unwrap(),
+        "rpc"
+    );
+    owner.dispose();
+}
+
+#[test]
+fn a_ready_execution_can_answer_during_a_handled_update() {
+    let root = Context::new();
+    let (send, seen) = mpsc::channel();
+    let owner = root
+        .provide(&["api"], move |ctx| {
+            ctx.set("api", Arc::new(42u32))?;
+            ctx.on("query", |_, _| Some(json!("ready")))?;
+            let send = send.clone();
+            ctx.fiber_events().middleware("update", move |ctx, _, _| {
+                let caller = ctx.root();
+                let bound = caller.isolate("query").bind_service("api").unwrap();
+                send.send((
+                    caller.bail_on(&ctx.fiber(), "query", &Value::Null),
+                    bound.bail("query", &Value::Null),
+                ))
+                .unwrap();
+                Ok(Value::Null)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    owner.update(json!({"updated": true})).unwrap();
+    assert_eq!(
+        seen.try_recv().unwrap(),
+        (Some(json!("ready")), Some(json!("ready")))
+    );
+    owner.dispose();
+}
+
+#[test]
 fn blocking_rpc_refuses_the_executor_and_never_rebinds() {
     let root = Context::new();
     let owner = root
