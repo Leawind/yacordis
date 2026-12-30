@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -41,7 +41,8 @@ pub(crate) struct Core {
     pub(crate) registry: Mutex<Registry>,
     pub(crate) events: Arc<events::EventBus>,
     pub(crate) registry_events: Arc<events::EventBus>,
-    pub(crate) service_events: Arc<events::EventBus>,
+    /// An unobserved publication needs no event bus or hook lookup.
+    pub(crate) service_events: OnceLock<Arc<events::EventBus>>,
     /// Ownership survives the execution-specific publications in `store`.
     pub(crate) claims: Mutex<crate::provision::Table>,
     pub(crate) store: CowMap<ServiceKey, Arc<ServiceImpl>>,
@@ -98,7 +99,7 @@ impl Core {
             registry: Mutex::new(Registry::default()),
             events: events::EventBus::new(),
             registry_events: events::EventBus::new(),
-            service_events: events::EventBus::new(),
+            service_events: OnceLock::new(),
             claims: Mutex::default(),
             store: CowMap::new(),
             reported_cycles: Mutex::new(HashSet::new()),
@@ -115,6 +116,10 @@ impl Core {
         });
         let _ = root.core.set(Arc::downgrade(&core));
         core
+    }
+
+    pub(crate) fn service_events(&self) -> &Arc<events::EventBus> {
+        self.service_events.get_or_init(events::EventBus::new)
     }
 
     pub(crate) fn must_yield(&self) -> bool {
@@ -903,7 +908,7 @@ impl Context {
     /// during loading and teardown. Bind through the host's own context
     /// when future calls should carry the host's identity.
     pub fn service_events(&self) -> events::EventEmitter {
-        events::EventEmitter::from_bus(self, self.core.service_events.clone(), "ctx[services]")
+        events::EventEmitter::from_bus(self, self.core.service_events().clone(), "ctx[services]")
     }
 
     /// The event source for this fiber's `update` middleware chain. Each

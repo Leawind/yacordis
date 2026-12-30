@@ -618,7 +618,7 @@ pub(crate) fn route<'a>(core: &'a Arc<Core>, name: &'a str) -> (&'a Arc<EventBus
         INTERNAL_FIBER => (&core.registry_events, HOST_FIBER),
         INTERNAL_REPLACE => (&core.registry_events, HOST_REPLACE),
         INTERNAL_STATUS => (&core.registry_events, HOST_STATUS),
-        INTERNAL_SERVICE => (&core.service_events, HOST_SERVICE),
+        INTERNAL_SERVICE => (core.service_events(), HOST_SERVICE),
         _ => (&core.events, name),
     }
 }
@@ -2833,7 +2833,9 @@ fn emit_service_event(
     event: &str,
     args: impl FnOnce(&Context) -> Value,
 ) {
-    let bus = &emitter.core.service_events;
+    let Some(bus) = emitter.core.service_events.get() else {
+        return;
+    };
     let Some(hooks) = bus.snapshot(event) else {
         return;
     };
