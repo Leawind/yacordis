@@ -604,6 +604,7 @@ pub(crate) const INTERNAL_REPLACE: &str = "internal/replace";
 const HOST_FIBER: &str = "fiber";
 const HOST_STATUS: &str = "status";
 const HOST_SERVICE: &str = "service";
+const HOST_PUBLICATION: &str = "publication";
 const HOST_REPLACE: &str = "replace";
 const FIBER_UPDATE: &str = "update";
 
@@ -2807,28 +2808,43 @@ pub(crate) fn emit_status(core: &Arc<Core>, fiber: &Fiber, old: crate::fiber::Fi
 /// observe the event — the same per-group visibility as resolution
 /// itself (upstream dispatches with an equivalent filter).
 pub(crate) fn emit_service(core: &Arc<Core>, isolate: &IsolateMap, name: &str) {
-    let Some(hooks) = core.service_events.snapshot(HOST_SERVICE) else {
+    emit_service_event(core, isolate, name, HOST_SERVICE, |ctx| {
+        let value = crate::reflect::resolve(core, ctx, name)
+            .and_then(|slot| slot.get_value())
+            .and_then(|value| value.downcast::<Value>().ok());
+        json!([name, value.as_deref()])
+    });
+}
+
+/// Invalidate cached publications without retaining their values or
+/// endpoints. Observers re-read the current binding even on nested emits.
+pub(crate) fn emit_publication(core: &Arc<Core>, isolate: &IsolateMap, name: &str) {
+    emit_service_event(core, isolate, name, HOST_PUBLICATION, |_| json!([name]));
+}
+
+fn emit_service_event(
+    core: &Arc<Core>,
+    isolate: &IsolateMap,
+    name: &str,
+    event: &str,
+    args: impl FnOnce(&Context) -> Value,
+) {
+    let Some(hooks) = core.service_events.snapshot(event) else {
         return;
     };
     let label = isolate.label(name);
     if !hooks.iter().any(|hook| hook.isolate.label(name) == label) {
         return;
     }
-    // Only JSON services surface on the event bus; clone only when at least
-    // one listener in this isolation group exists.
     let ctx = Context {
         isolate: isolate.clone(),
         ..root_ctx(core)
     };
-    let value = crate::reflect::resolve(core, &ctx, name)
-        .and_then(|impl_| impl_.get_value())
-        .and_then(|v| v.downcast::<Value>().ok())
-        .map(|boxed| (*boxed).clone());
-    let args = json!([name, value]);
+    let args = args(&ctx);
     let payload = EventPayload::from_json(&args);
     for hook in hooks.iter() {
         if hook.isolate.label(name) == label {
-            let _ = call_hook(&core.service_events, HOST_SERVICE, hook, &ctx, &payload);
+            let _ = call_hook(&core.service_events, event, hook, &ctx, &payload);
         }
     }
 }

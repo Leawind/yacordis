@@ -1,4 +1,4 @@
-//! Targeted dispatch must not fall through to another component or execution.
+//! Service observers and targeted calls must follow the selected publication.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -7,6 +7,149 @@ use serde_json::{Value, json};
 use yacordis::prelude::*;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn active_rewrites_invalidate_only_local_bindings_without_notifying_injectors() {
+    let root = Context::new();
+    let group = root.isolate("tool");
+    let (publish, publisher) = mpsc::channel();
+    let owner = group
+        .provide(&["tool"], move |ctx| {
+            ctx.set("tool", Arc::new(json!({"event": "run"})))?;
+            publish.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let writer = publisher.try_recv().unwrap();
+    let consumer = group
+        .inject(Inject::required(&["tool"]), |_| Ok(()))
+        .unwrap();
+    let signal = consumer.signal();
+    let (send, observed) = mpsc::channel();
+    group
+        .service_events()
+        .on("publication", move |ctx, args| {
+            let current = ctx.bind_service(args[0].as_str().unwrap());
+            send.send((args.clone(), current)).unwrap();
+            None
+        })
+        .unwrap();
+    let (other, global) = mpsc::channel();
+    root.service_events()
+        .on("publication", move |_, _| {
+            other.send(()).unwrap();
+            None
+        })
+        .unwrap();
+    let (notify, notifications) = mpsc::channel();
+    group
+        .service_events()
+        .on("service", move |_, args| {
+            notify.send(args.clone()).unwrap();
+            None
+        })
+        .unwrap();
+
+    for next in [
+        json!({"event": "run"}),
+        json!({"event": "new"}),
+        json!(null),
+    ] {
+        let before = group.bind_service("tool").unwrap();
+        writer.set("tool", Arc::new(next.clone())).unwrap();
+        assert!(!before.is_current());
+        let (args, bound) = observed.try_recv().unwrap();
+        assert_eq!(args, json!(["tool"]));
+        assert_eq!(bound.unwrap().get::<Value>().as_deref(), Some(&next));
+        assert!(observed.try_recv().is_err());
+        assert!(notifications.try_recv().is_err());
+        assert!(global.try_recv().is_err());
+        assert!(consumer.is_active() && !signal.is_cancelled());
+    }
+    group.notify_service("tool");
+    assert_eq!(notifications.try_recv().unwrap(), json!(["tool", null]));
+    assert!(observed.try_recv().is_err());
+    consumer.dispose();
+    owner.dispose();
+    assert!(observed.try_recv().unwrap().1.is_none());
+    assert!(global.try_recv().is_err());
+}
+
+#[test]
+fn publication_observers_follow_native_values_and_their_own_lifetime() {
+    let root = Context::new();
+    let (send, observed) = mpsc::channel();
+    let watcher = root
+        .inject(Inject::none(), move |ctx| {
+            let send = send.clone();
+            ctx.service_events().on("publication", move |ctx, args| {
+                let name = args[0].as_str().unwrap();
+                send.send(ctx.get::<u32>(name).as_deref().copied()).unwrap();
+                None
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let (publish, publisher) = mpsc::channel();
+    let owner = root
+        .provide(&["count"], move |ctx| {
+            ctx.set("count", Arc::new(1u32))?;
+            ctx.set("count", Arc::new(2u32))?;
+            publish.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    // Loading assignments are private until activation.
+    assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Some(2)]);
+    let writer = publisher.try_recv().unwrap();
+    writer.set("count", Arc::new(3u32)).unwrap();
+    assert_eq!(observed.try_recv().unwrap(), Some(3));
+    owner.restart().unwrap();
+    assert_eq!(observed.try_iter().collect::<Vec<_>>(), [None, Some(2)]);
+    watcher.dispose();
+    owner.dispose();
+    assert!(matches!(
+        observed.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+}
+
+#[test]
+fn reentrant_service_write_cannot_restore_obsolete_metadata_for_later_observers() {
+    let root = Context::new();
+    let (publish, publisher) = mpsc::channel();
+    let owner = root
+        .provide(&["tool"], move |ctx| {
+            ctx.set("tool", Arc::new(json!("initial")))?;
+            publish.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let writer = publisher.try_recv().unwrap();
+    let nested = writer.clone();
+    root.service_events()
+        .once("publication", move |_, _| {
+            nested.set("tool", Arc::new(json!(null))).unwrap();
+            None
+        })
+        .unwrap();
+    let (send, observed) = mpsc::channel();
+    root.service_events()
+        .on("publication", move |ctx, args| {
+            let value = ctx.get::<Value>(args[0].as_str().unwrap());
+            send.send(value.as_deref().cloned()).unwrap();
+            None
+        })
+        .unwrap();
+
+    writer.set("tool", Arc::new(json!("intermediate"))).unwrap();
+    assert_eq!(
+        observed.try_iter().collect::<Vec<_>>(),
+        [Some(Value::Null), Some(Value::Null)]
+    );
+    assert_eq!(*root.get::<Value>("tool").unwrap(), Value::Null);
+    owner.dispose();
+}
 
 #[test]
 fn definition_and_dispatch_follow_the_same_publication_and_caller() {

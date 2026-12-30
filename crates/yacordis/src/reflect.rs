@@ -116,7 +116,8 @@ pub(crate) fn set(
         data: value,
         endpoint,
     })));
-    let recheck = inner.is_ready()
+    let ready = inner.is_ready();
+    let recheck = ready
         && (binding.check.get().is_some()
             || previous
                 .as_ref()
@@ -126,6 +127,9 @@ pub(crate) fn set(
     drop(previous);
     if recheck {
         ctx.notify_service(name);
+    }
+    if ready {
+        events::emit_publication(core, &ctx.isolate, name);
     }
     Ok(())
 }
@@ -464,6 +468,20 @@ fn apply_intercepts(
         };
     }
     Some(Arc::new(merged))
+}
+
+/// Activation and withdrawal affect both dependency readiness and the
+/// publication visible to observers. A manual readiness check only affects
+/// the former.
+pub(crate) fn notify_publications(
+    core: &Arc<Core>,
+    isolate: &IsolateMap,
+    touched: &[(String, IsolateLabel)],
+) {
+    notify(core, isolate, touched);
+    for (name, _) in touched {
+        events::emit_publication(core, isolate, name);
+    }
 }
 
 /// Recompute dependencies of every fiber injecting any of the touched

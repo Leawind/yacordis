@@ -891,9 +891,19 @@ impl Context {
         events::EventEmitter::from_bus(self, self.core.registry_events.clone(), "ctx[components]")
     }
 
-    /// The event source for service events (`service`). Its listeners are
-    /// effects of this context's fiber and keep the registering context's
-    /// isolation group.
+    /// Service registry events. Listeners belong to this context's fiber
+    /// and see changes only in their isolation group for the service name.
+    ///
+    /// - `service` delivers `[name, value]` after dependency re-evaluation,
+    ///   including explicit [`Self::notify_service`] calls. The value is
+    ///   null for absent or non-JSON services.
+    /// - `publication` delivers `[name]` on provider activation, withdrawal
+    ///   and each assignment by a ready provider, including equal values
+    ///   of any type. It does not trigger dependency re-evaluation.
+    ///
+    /// Treat `publication` as an invalidation. A listener can itself
+    /// replace a value. Use [`Self::bind_service`] on the dispatch context
+    /// to read the current publication, or detect its absence.
     pub fn service_events(&self) -> events::EventEmitter {
         events::EventEmitter::from_bus(self, self.core.service_events.clone(), "ctx[services]")
     }
