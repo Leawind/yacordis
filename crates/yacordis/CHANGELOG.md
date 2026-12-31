@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/Leawind/yacordis/compare/yacordis-v0.5.0...yacordis-v0.5.1) - 2026-12-31
+
+### Added
+
+- *(core)* separate publication invalidation from dependency notifications
+- *(core)* bind service reads and targeted calls to their owner
+- *(core)* bind RPC calls to one service publication
+
+### Fixed
+
+- *(core)* harden async lifecycle, effects, events, schema, and add parity tests
+- *(timer,logger,macros)* resolve deadlocks, leaks, macro edge cases, and expand tests
+- *(rpc)* encode positional arguments against the selected publication
+- *(core)* respect service filters and ownership during targeted dispatch
+- *(core)* preserve the notifying context for service registry events
+- *(rpc)* resolve service calls through the published endpoint
+
+### Other
+
+- *(core)* initialize the service event bus on demand
+- *(core)* measure observed and unobserved publication rewrites
+- *(core)* verify independent pending dependency and service conflicts
+
 ## [0.5.0](https://github.com/Leawind/yacordis/compare/yacordis-v0.4.1...yacordis-v0.5.0) - 2026-12-29
 
 ### Added

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/Leawind/yacordis/compare/yacordis-node-v0.2.0...yacordis-node-v0.2.1) - 2026-12-31
+
+### Added
+
+- *(core)* bind service reads and targeted calls to their owner
+- *(core)* bind RPC calls to one service publication
+
+### Fixed
+
+- *(ipc,node)* fix async blob leaks, handshake/disconnect races, Windows read timeout, SDK bugs, and add tests
+- *(rpc)* encode positional arguments against the selected publication
+- *(rpc)* resolve service calls through the published endpoint
+
+### Other
+
+- *(sdk)* prepare @yacordis/sdk 0.5.0
+
 ## [0.2.0](https://github.com/Leawind/yacordis/compare/yacordis-node-v0.1.1...yacordis-node-v0.2.0) - 2026-12-29
 
 ### Added

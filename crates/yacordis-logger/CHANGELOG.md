@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/Leawind/yacordis/compare/yacordis-logger-v0.4.0...yacordis-logger-v0.4.1) - 2026-12-31
+
+### Fixed
+
+- *(timer,logger,macros)* resolve deadlocks, leaks, macro edge cases, and expand tests
+
 ## [0.4.0](https://github.com/Leawind/yacordis/compare/yacordis-logger-v0.3.1...yacordis-logger-v0.4.0) - 2026-12-29
 
 ### Added
