@@ -16,14 +16,7 @@ fn ast_grep_available() -> bool {
             .map(|status| status.success())
             .unwrap_or(false)
     };
-    if check("ast-grep") {
-        return true;
-    }
-    #[cfg(windows)]
-    if check("ast-grep.cmd") {
-        return true;
-    }
-    false
+    check("ast-grep") || (cfg!(windows) && check("ast-grep.cmd"))
 }
 
 fn scratch_dir(name: &str) -> PathBuf {
