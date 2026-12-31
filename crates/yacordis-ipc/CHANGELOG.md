@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/Leawind/yacordis/compare/yacordis-ipc-v0.3.0...yacordis-ipc-v0.3.1) - 2026-12-31
+
+### Fixed
+
+- *(ipc,node)* fix async blob leaks, handshake/disconnect races, Windows read timeout, SDK bugs, and add tests
+- *(rpc)* encode positional arguments against the selected publication
+
+### Other
+
+- *(ipc)* wait for nonblocking accept readiness on macOS
+
 ## [0.3.0](https://github.com/Leawind/yacordis/compare/yacordis-ipc-v0.2.0...yacordis-ipc-v0.3.0) - 2026-12-29
 
 ### Added

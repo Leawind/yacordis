@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/Leawind/yacordis/compare/yacordis-loader-v0.5.0...yacordis-loader-v0.5.1) - 2026-12-31
+
+### Fixed
+
+- *(loader)* eliminate lease deadlock, waker UAF, async scope/blob leaks, and harden tests
+
+### Other
+
+- *(loader)* use the platform library extension in prune fixtures
+- *(loader)* simplify cross-platform ast-grep detection
+- *(loader)* isolate blob lifecycle assertions from concurrent callback frames
+
 ## [0.5.0](https://github.com/Leawind/yacordis/compare/yacordis-loader-v0.4.1...yacordis-loader-v0.5.0) - 2026-12-29
 
 ### Added
