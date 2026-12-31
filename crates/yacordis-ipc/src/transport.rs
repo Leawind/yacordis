@@ -271,7 +271,15 @@ mod tests {
         let endpoint = listener.endpoint().to_owned();
         let addr = endpoint.strip_prefix("tcp://").expect("tcp scheme");
         let client = TcpStream::connect(addr).expect("connect tcp");
-        let mut server = listener.try_accept().expect("accept").expect("stream");
+        // A completed client connect can precede server-side readiness.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut server = loop {
+            if let Some(stream) = listener.try_accept().expect("accept") {
+                break stream;
+            }
+            assert!(Instant::now() < deadline, "timed out accepting client");
+            std::thread::sleep(Duration::from_millis(5));
+        };
         server
             .set_read_timeout(Some(Duration::from_millis(50)))
             .expect("set timeout");
