@@ -249,21 +249,23 @@ fn prune_removes_unkept_copies_and_stale_temps_leaving_the_rest() {
     let cache = scratch("prune");
     let _ = std::fs::remove_dir_all(&cache);
     std::fs::create_dir_all(&cache).expect("create cache");
+    let extension = std::env::consts::DLL_EXTENSION;
     let kept = format!("{:064x}", 1);
     let dropped = format!("{:064x}", 2);
-    std::fs::write(cache.join(format!("{kept}.dll")), b"kept").expect("write kept copy");
-    std::fs::write(cache.join(format!("{dropped}.dll")), b"dropped").expect("write dropped copy");
+    std::fs::write(cache.join(format!("{kept}.{extension}")), b"kept").expect("write kept copy");
+    std::fs::write(cache.join(format!("{dropped}.{extension}")), b"dropped")
+        .expect("write dropped copy");
     std::fs::write(cache.join("README"), b"not a copy").expect("write foreign file");
     std::fs::write(cache.join(".123-0.tmp"), b"in progress").expect("write temporary file");
 
     Loader::prune_materialized(&cache, &[&kept]).expect("prune the cache");
 
     assert!(
-        cache.join(format!("{kept}.dll")).is_file(),
+        cache.join(format!("{kept}.{extension}")).is_file(),
         "kept copy survives"
     );
     assert!(
-        !cache.join(format!("{dropped}.dll")).exists(),
+        !cache.join(format!("{dropped}.{extension}")).exists(),
         "unkept copy is removed"
     );
     assert!(
