@@ -107,13 +107,23 @@ impl Registry {
     }
 
     /// Called once per new fiber, after all user metadata callbacks return.
-    pub fn install(&mut self, key: ComponentKey, fiber: &Arc<Fiber>) {
+    pub fn install(
+        &mut self,
+        key: ComponentKey,
+        fiber: &Arc<Fiber>,
+        owner: Option<crate::ComponentOwner>,
+    ) -> Result<(), crate::CordisError> {
+        let mut inner = fiber.inner.lock().unwrap();
+        if let Some(owner) = owner {
+            owner.bind(fiber, inner.component_generation)?;
+            inner.owner = Some(owner);
+        }
         self.link(key, &fiber.name, fiber);
-        let inner = fiber.inner.lock().unwrap();
         self.index_cycle_candidate(fiber, &inner);
         for (name, _) in inner.deps.inject.iter() {
             self.subscribe(fiber, name);
         }
+        Ok(())
     }
 
     fn index_cycle_candidate(&mut self, fiber: &Arc<Fiber>, inner: &FiberInner) {
@@ -197,18 +207,23 @@ impl Registry {
             .collect()
     }
 
-    /// Snapshot of the fibers installed from one component identity.
-    pub fn fibers_of(&self, key: &ComponentKey) -> Option<Vec<Arc<Fiber>>> {
+    /// Capture the binding, not just the component key. While an earlier
+    /// member awaits apply, a later one may move away and back to this key.
+    pub fn fibers_of(&self, key: &ComponentKey) -> Option<Vec<(Arc<Fiber>, u64)>> {
+        let capture = |fiber: &Arc<Fiber>| {
+            let generation = fiber.inner.lock().unwrap().component_generation;
+            (fiber.clone(), generation)
+        };
         let mut members = self
             .map
             .get(key)
-            .map(|members| members.fibers.clone())
+            .map(|members| members.fibers.iter().map(capture).collect::<Vec<_>>())
             .unwrap_or_default();
         let me = thread::current().id();
         for proposal in self.proposals.iter().filter(|p| p.thread == me) {
-            members.retain(|f| proposal.fiber.as_ptr() != Arc::as_ptr(f));
+            members.retain(|(f, _)| proposal.fiber.as_ptr() != Arc::as_ptr(f));
             if &proposal.key == key {
-                members.extend(proposal.fiber.upgrade());
+                members.extend(proposal.fiber.upgrade().as_ref().map(capture));
             }
         }
         (!members.is_empty()).then_some(members)

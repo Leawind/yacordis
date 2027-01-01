@@ -9,6 +9,92 @@ use yacordis::prelude::*;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
+fn revoking_an_rpc_rechecks_the_exact_publication_after_reentrant_writes() {
+    let root = Context::new();
+    let (send, recv) = mpsc::channel();
+    let owner = root
+        .provide(&["tool"], move |ctx| {
+            send.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let writer = recv.recv_timeout(TIMEOUT).unwrap();
+    let endpoint = |ctx: &Context| {
+        let mut revoke = None;
+        ctx.set_revocable_rpc_event(
+            "tool",
+            json!({"$rpc": {"event": "run"}}),
+            |_, _| Some(json!(1)),
+            |_, _| async { Some(json!(1)) },
+            |disposer| revoke = Some(disposer),
+        )
+        .unwrap();
+        revoke.unwrap()
+    };
+
+    let nested = writer.clone();
+    root.service_events()
+        .once("publication", move |_, _| {
+            // Reuse the very same metadata allocation, not just the same bytes.
+            nested
+                .set("tool", nested.get::<Value>("tool").unwrap())
+                .unwrap();
+            None
+        })
+        .unwrap();
+    let revoke = endpoint(&writer);
+    assert!(root.bind_rpc("tool").is_none());
+    revoke();
+    assert!(root.has("tool"));
+
+    let first = endpoint(&writer);
+    let current = endpoint(&writer);
+    let binding = root.bind_rpc("tool").unwrap();
+    // Death before the new write commits must retain the old publication.
+    assert!(
+        writer
+            .set_revocable_rpc_event(
+                "tool",
+                json!({"$rpc": {"event": "run"}}),
+                |_, _| None,
+                |_, _| async { None },
+                |disposer| disposer(),
+            )
+            .is_err()
+    );
+    assert!(binding.is_current());
+    let (events, seen) = mpsc::channel();
+    root.service_events()
+        .on("publication", move |ctx, _| {
+            events.send(ctx.has("tool")).unwrap();
+            None
+        })
+        .unwrap();
+    first();
+    assert!(binding.is_current());
+    assert!(seen.try_recv().is_err());
+    current();
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [false]);
+    assert!(!binding.is_current());
+    assert!(owner.is_active());
+    writer.set("tool", Arc::new(json!("available"))).unwrap();
+    assert!(seen.try_recv().unwrap());
+
+    // A notification during withdrawal may publish a replacement itself.
+    let revoke = endpoint(&writer);
+    let restore = writer.clone();
+    root.service_events()
+        .once("publication", move |_, _| {
+            restore.set("tool", Arc::new(json!("restored"))).unwrap();
+            None
+        })
+        .unwrap();
+    revoke();
+    assert_eq!(*root.get::<Value>("tool").unwrap(), "restored");
+    owner.dispose();
+}
+
+#[test]
 fn active_rewrites_invalidate_only_local_bindings_without_notifying_injectors() {
     let root = Context::new();
     let group = root.isolate("tool");

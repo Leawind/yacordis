@@ -150,6 +150,7 @@ mod events;
 mod fiber;
 mod isolate;
 mod lifecycle;
+mod owner;
 mod provision;
 mod reflect;
 mod registry;
@@ -168,6 +169,7 @@ pub use error::{ComponentError, ComponentFrame, ComponentResult, CordisError};
 pub use events::{AsyncNext, Cascade, Event, EventEmitter, NativeEvent, Next};
 pub use fiber::{FiberSnapshot, FiberState, FiberTransition};
 pub use isolate::{IsolateLabel, IsolateNamespace};
+pub use owner::{ComponentOwner, OwnedFiber};
 pub use schema::{Diagnostic, Schema, SchemaBuilder, merge_config};
 pub use serde_json;
 pub use service::{

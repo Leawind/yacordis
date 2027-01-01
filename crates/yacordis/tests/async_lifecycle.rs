@@ -134,6 +134,99 @@ fn poll_once<F: Future + ?Sized>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
 }
 
 #[test]
+fn pure_rust_disposal_while_awaiting_replace_should_report_supersession() {
+    struct Pending;
+    impl AsyncComponent for Pending {
+        fn apply(&self, _: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let ctx = Context::new();
+    let old: Arc<dyn Component> = Arc::new(|_: &Context, _: &Value| Ok(()));
+    let fiber = ctx.component_dyn(old.clone(), Value::Null).unwrap();
+    let mut op = Box::pin(ctx.replace_component_async(old, Arc::new(AsyncAdapter::new(Pending))));
+    assert!(poll_once(op.as_mut()).is_pending());
+    assert!(block_on(fiber.dispose_async()));
+    let err = block_on(op).expect_err("a disposed target cannot complete replacement");
+    assert!(err.to_string().contains("superseded"), "{err}");
+    assert_eq!(fiber.state(), FiberState::Disposed);
+}
+
+#[test]
+fn suspended_batch_cannot_replace_a_later_member_that_changed_away_and_back() {
+    struct Delayed(Gate);
+    impl AsyncComponent for Delayed {
+        fn apply(&self, _: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            let gate = self.0.clone();
+            Box::pin(async move {
+                gate.wait().await;
+                Ok(())
+            })
+        }
+    }
+    let ctx = Context::new();
+    let source: Arc<dyn Component> = Arc::new(|_: &Context, _: &Value| Ok(()));
+    let other: Arc<dyn Component> = Arc::new(|_: &Context, _: &Value| Ok(()));
+    let first = ctx.component_dyn(source.clone(), json!(1)).unwrap();
+    let second = ctx.component_dyn(source.clone(), json!(2)).unwrap();
+    let gate = Gate::new();
+    let target = Arc::new(AsyncAdapter::new(Delayed(gate.clone())));
+    let mut op = Box::pin(ctx.replace_component_async(source.clone(), target));
+    assert!(poll_once(op.as_mut()).is_pending());
+    let moved = ctx
+        .replace_component(source.clone(), other.clone())
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].id(), second.id());
+    ctx.replace_component(other.clone(), source.clone())
+        .unwrap();
+    gate.open();
+    assert!(
+        block_on(op).is_err(),
+        "stale batch replaced a later generation"
+    );
+    assert!(first.is_active());
+    let remaining = ctx.replace_component(source, other).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id(), second.id());
+}
+
+#[test]
+fn replacing_a_batch_rechecks_members_that_settled_before_the_last_one() {
+    struct Delayed(Gate);
+    impl AsyncComponent for Delayed {
+        fn apply(&self, _: Context, config: Value) -> BoxFuture<'static, ComponentResult> {
+            let gate = self.0.clone();
+            Box::pin(async move {
+                if config == json!(2) {
+                    gate.wait().await;
+                }
+                Ok(())
+            })
+        }
+    }
+    let ctx = Context::new();
+    let old: Arc<dyn Component> = Arc::new(|_: &Context, _: &Value| Ok(()));
+    let first = ctx.component_dyn(old.clone(), json!(1)).unwrap();
+    let second = ctx.component_dyn(old.clone(), json!(2)).unwrap();
+    let gate = Gate::new();
+    let target = Arc::new(AsyncAdapter::new(Delayed(gate.clone())));
+    let mut op = Box::pin(ctx.replace_component_async(old, target));
+    assert!(poll_once(op.as_mut()).is_pending());
+    // A build that schedules even the immediately-ready apply may suspend
+    // the first poll before advancing to the second member.
+    assert_eq!(
+        first.settle(Duration::from_secs(3)).state,
+        FiberState::Active
+    );
+    assert!(poll_once(op.as_mut()).is_pending());
+    assert!(block_on(first.dispose_async()));
+    gate.open();
+    assert!(block_on(op).is_err());
+    assert_eq!(second.state(), FiberState::Active);
+}
+
+#[test]
 fn updating_during_load_never_publishes_stale_config() {
     struct Loader(Gate, Gate);
     impl AsyncComponent for Loader {

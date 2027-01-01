@@ -298,6 +298,9 @@ pub(crate) struct FiberInner {
     /// The component this fiber runs. Held under the inner lock so
     /// `replace_component` can swap it against concurrent `reload` reads.
     pub component: Option<Arc<dyn Component>>,
+    // Unlike config_revision this changes only when the component changes.
+    pub(crate) component_generation: u64,
+    pub(crate) owner: Option<crate::ComponentOwner>,
     /// Declared dependencies and the staged/committed service views.
     pub deps: DependencyState,
     /// Declared names and their reservation across executions.
@@ -1298,6 +1301,8 @@ fn fresh_inner(
         },
         error: None,
         component,
+        component_generation: 0,
+        owner: None,
         deps: DependencyState::new(inject, fiber_id),
         claims: crate::provision::Claims::new(!provides.is_empty()),
         provides,
@@ -1372,8 +1377,12 @@ pub(crate) static LIVE_FIBERS: AtomicUsize = AtomicUsize::new(0);
 impl Drop for Fiber {
     fn drop(&mut self) {
         self.committed.store(None);
+        // A whole context can go away without an explicit dispose.
+        let inner = self.inner.get_mut().unwrap();
+        if let Some(owner) = inner.owner.take() {
+            owner.unbind(self.id, inner.component_generation);
+        }
         if let Some(core) = self.core.get().and_then(Weak::upgrade) {
-            let inner = self.inner.get_mut().unwrap();
             if inner.counted_pending_req {
                 core.pending_required_fibers.fetch_sub(1, Ordering::AcqRel);
             }
@@ -1647,6 +1656,14 @@ impl Fiber {
     /// already settled. Called from this fiber's own lifecycle thread or an
     /// executor thread, it returns the current snapshot instead of deadlocking.
     pub(crate) fn settle(&self, timeout: Duration) -> FiberSnapshot {
+        self.settle_generation(None, timeout)
+    }
+
+    pub(crate) fn settle_generation(
+        &self,
+        generation: Option<u64>,
+        timeout: Duration,
+    ) -> FiberSnapshot {
         if self.lifecycle.owner_is_current()
             || crate::work::in_completion_callback_of(self.id)
             || self
@@ -1661,7 +1678,9 @@ impl Fiber {
             .wait_sync_until(
                 || {
                     let inner = self.inner.lock().unwrap();
-                    inner.is_settled().then(|| inner.snapshot(self))
+                    (inner.is_settled()
+                        || generation.is_some_and(|g| g != inner.component_generation))
+                    .then(|| inner.snapshot(self))
                 },
                 timeout,
             )
@@ -1670,13 +1689,22 @@ impl Fiber {
 
     /// Non-blocking async counterpart of [`Fiber::settle`].
     pub(crate) fn settled(self: &Arc<Fiber>) -> BoxFuture<'static, FiberSnapshot> {
+        self.settled_generation(None)
+    }
+
+    pub(crate) fn settled_generation(
+        self: &Arc<Fiber>,
+        generation: Option<u64>,
+    ) -> BoxFuture<'static, FiberSnapshot> {
         let fiber = Arc::clone(self);
         Box::pin(async move {
             fiber
                 .settle_signal
                 .wait_async_until(|| {
                     let inner = fiber.inner.lock().unwrap();
-                    inner.is_settled().then(|| inner.snapshot(&fiber))
+                    (inner.is_settled()
+                        || generation.is_some_and(|g| g != inner.component_generation))
+                    .then(|| inner.snapshot(&fiber))
                 })
                 .await
         })
@@ -2092,6 +2120,9 @@ impl Fiber {
     /// stage deps, and activate when possible. The fiber must already be
     /// registered in its runtime.
     pub(crate) fn run_install_effect(&self, core: &Arc<Core>) {
+        if self.is_disposed() {
+            return;
+        }
         crate::provision::reconcile(core, self);
         events::emit_fiber(core, self);
         let (revision, component, raw) = {
@@ -2696,6 +2727,9 @@ impl Fiber {
                 };
                 if new_state == FiberState::Disposed || inner.disposed {
                     inner.epoch = None;
+                    if let Some(owner) = inner.owner.take() {
+                        owner.unbind(self.id, inner.component_generation);
+                    }
                     deferred_component = inner.component.take();
                     deferred_parsed = inner.parsed_config.take();
                 }
@@ -2728,10 +2762,12 @@ impl Fiber {
 
     /// Exactly one caller claims disposal. An open load batch, an unload, or
     /// an active update middleware chain owns the handoff to final teardown.
-    fn request_dispose(&self) -> Option<bool> {
+    fn request_dispose(&self, generation: Option<u64>) -> Option<bool> {
         let (deferred, validation, load) = {
             let mut inner = self.lock_inner();
-            if inner.is_dispose_requested() {
+            if inner.is_dispose_requested()
+                || generation.is_some_and(|g| g != inner.component_generation)
+            {
                 return None;
             }
             inner.dispose_requested = true;
@@ -2756,8 +2792,19 @@ impl Fiber {
     }
 
     pub(crate) fn dispose(self: &Arc<Fiber>, core: &Arc<Core>) -> bool {
+        self.dispose_if_current(core, None)
+    }
+
+    pub(crate) fn dispose_generation(self: &Arc<Fiber>, generation: u64) -> bool {
+        let Some(core) = self.core.get().and_then(Weak::upgrade) else {
+            return false;
+        };
+        self.dispose_if_current(&core, Some(generation))
+    }
+
+    fn dispose_if_current(self: &Arc<Fiber>, core: &Arc<Core>, generation: Option<u64>) -> bool {
         let _pending = PendingOp::direct(core);
-        let Some(deferred) = self.request_dispose() else {
+        let Some(deferred) = self.request_dispose(generation) else {
             return false;
         };
         if deferred {
@@ -2786,7 +2833,7 @@ impl Fiber {
             crate::lifecycle::drive(
                 Some(&core_ref),
                 Box::pin(async move {
-                    match fiber.request_dispose() {
+                    match fiber.request_dispose(None) {
                         Some(false) => fiber.finalize_dispose_async(&owner, &inherited).await,
                         request => {
                             fiber.settled().await;
@@ -3397,19 +3444,14 @@ impl Fiber {
         })
     }
 
-    pub(crate) fn replace_component_async(
-        self: &Arc<Fiber>,
-        core: &Arc<Core>,
-        old_key: crate::registry::ComponentKey,
-        new: Arc<dyn Component>,
-    ) -> BoxFuture<'static, Result<(), CordisError>> {
-        let fiber = Arc::clone(self);
-        let core = Arc::clone(core);
-        Box::pin(async move {
-            fiber.replace_component(&core, &old_key, new)?;
-            let _ = fiber.settled().await;
-            fiber.check_failed()
-        })
+    pub(crate) fn check_replacement(&self, generation: u64) -> Result<(), CordisError> {
+        let inner = self.inner.lock().unwrap();
+        if inner.component_generation != generation || inner.is_dispose_requested() {
+            return Err(CordisError::ComponentError(ComponentError::new(
+                "component replacement superseded or disposed before completion",
+            )));
+        }
+        self.check_failed_inner(&inner)
     }
 
     /// Swap the component in place (upstream `registry.replace` /
@@ -3423,13 +3465,19 @@ impl Fiber {
         self: &Arc<Fiber>,
         core: &Arc<Core>,
         old_key: &crate::registry::ComponentKey,
+        expected_generation: u64,
         new: Arc<dyn Component>,
-    ) -> Result<(), CordisError> {
+    ) -> Result<u64, CordisError> {
         let _pending = PendingOp::direct(core);
         let _lifecycle = self.lifecycle.enter();
         let _activity = FiberActivityGuard::enter(self.id);
         let (before_component, before_revision) = {
             let inner = self.inner.lock().unwrap();
+            if inner.component_generation != expected_generation {
+                return Err(CordisError::ComponentError(ComponentError::new(
+                    "replace_component: source binding superseded before replacement",
+                )));
+            }
             if inner.is_disposing() {
                 return Err(CordisError::InactiveContext {
                     action: "replace a disposed fiber",
@@ -3465,18 +3513,21 @@ impl Fiber {
         }
         // Component metadata callbacks run outside every lock; a callback may
         // dispose or replace this fiber, which the recheck below detects.
-        let declarations = catch_unwind(AssertUnwindSafe(|| (new.inject(), new.provides())))
-            .map_err(|payload| {
-                CordisError::ComponentError(ComponentError::new(format!(
-                    "replacement metadata panicked: {}",
-                    panic_message(&payload)
-                )))
-            })
-            .and_then(|(inject, provides)| {
-                crate::provision::validate(&inject, &provides)?;
-                Ok((inject, provides))
-            });
+        let declarations = catch_unwind(AssertUnwindSafe(|| {
+            (new.inject(), new.provides(), new.fiber_owner())
+        }))
+        .map_err(|payload| {
+            CordisError::ComponentError(ComponentError::new(format!(
+                "replacement metadata panicked: {}",
+                panic_message(&payload)
+            )))
+        })
+        .and_then(|(inject, provides, owner)| {
+            crate::provision::validate(&inject, &provides)?;
+            Ok((inject, provides, owner))
+        });
         let mut deferred_staged = Vec::new();
+        let generation;
         let (new_names, old_component, old_parsed, old_errors, validation, revision) = {
             let mut registry = core.registry.lock().unwrap();
             registry.finish_proposal(self);
@@ -3497,7 +3548,19 @@ impl Fiber {
                     "replace_component: fiber changed during component callbacks",
                 )));
             }
-            let (new_inject, new_provides) = declarations?;
+            let (new_inject, new_provides, owner) = declarations?;
+            // Admission is the last fallible step. The same critical section
+            // changes the registry identity and invalidates prior snapshots.
+            // No caller or future owns a deferred transfer after this point.
+            generation = inner.component_generation.wrapping_add(1);
+            if let Some(target) = &owner {
+                target.bind(self, generation)?;
+            }
+            if let Some(previous) = inner.owner.take() {
+                previous.unbind(self.id, inner.component_generation);
+            }
+            inner.owner = owner;
+            inner.component_generation = generation;
             registry.move_fiber(self, new_key, &new_name);
             let old_names = inner.deps.inject_names();
             let old_component = inner.component.replace(new.clone());
@@ -3522,6 +3585,7 @@ impl Fiber {
                 inner.config_revision,
             )
         };
+        self.settle_signal.notify_all();
         if let Some(task) = validation {
             task.abort();
         }
@@ -3576,11 +3640,12 @@ impl Fiber {
                     fiber.resolve_replacement(&owner, revision)
                 }),
             ) {
-                MaybeAsync::Ready(result) => result,
-                MaybeAsync::Pending(_) => Ok(()),
+                MaybeAsync::Ready(result) => result.map(|()| generation),
+                MaybeAsync::Pending(_) => Ok(generation),
             };
         }
         self.resolve_replacement(core, revision)
+            .map(|()| generation)
     }
 
     fn resolve_replacement(&self, core: &Arc<Core>, revision: u64) -> Result<(), CordisError> {
@@ -3640,6 +3705,10 @@ impl Fiber {
 
     pub(crate) fn check_failed(&self) -> Result<(), CordisError> {
         let inner = self.inner.lock().unwrap();
+        self.check_failed_inner(&inner)
+    }
+
+    fn check_failed_inner(&self, inner: &FiberInner) -> Result<(), CordisError> {
         match inner.error.as_ref().or(inner.config_error.as_ref()) {
             Some(e) => Err(CordisError::ComponentError(ComponentError(
                 format!("fiber `{}` failed: {}", self.name, e).into(),

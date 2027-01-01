@@ -3,7 +3,96 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use yacordis::ComponentOwner;
 use yacordis::prelude::*;
+
+struct External(ComponentOwner);
+
+impl Component for External {
+    fn fiber_owner(&self) -> Option<ComponentOwner> {
+        Some(self.0.clone())
+    }
+
+    fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_snapshot_cannot_dispose_an_in_domain_replacement_or_a_returning_component() {
+    let ctx = Context::new();
+    let owner = ComponentOwner::default();
+    let a = Arc::new(External(owner.clone()));
+    let b = Arc::new(External(owner.clone()));
+    let fiber = ctx.component_dyn(a.clone(), Value::Null).unwrap();
+    let first_a = owner.snapshot().pop().unwrap();
+    ctx.replace_component(a.clone(), b.clone()).unwrap();
+    assert!(!first_a.dispose());
+    let old_b = owner.snapshot().pop().unwrap();
+    ctx.replace_component(b, a).unwrap();
+    assert!(!first_a.dispose());
+    assert!(!old_b.dispose());
+    assert!(fiber.is_active());
+    assert_eq!(owner.snapshot().len(), 1);
+    assert!(owner.snapshot()[0].dispose());
+    assert_eq!(fiber.state(), FiberState::Disposed);
+    assert!(owner.seal_if_empty());
+}
+
+#[test]
+fn refused_close_leaves_admission_open_and_sealed_targets_leave_the_source_untouched() {
+    let owner = ComponentOwner::default();
+    let other = ComponentOwner::default();
+    let source = Arc::new(External(owner.clone()));
+    let sealed = Arc::new(External(other.clone()));
+    let ctx = Context::new();
+    let fiber = ctx.component_dyn(source.clone(), Value::Null).unwrap();
+    assert!(!owner.seal_if_empty());
+    assert!(!owner.is_sealed());
+    {
+        let peer = Context::new();
+        peer.component_dyn(source.clone(), Value::Null).unwrap();
+        assert_eq!(owner.snapshot().len(), 2);
+    }
+    assert_eq!(
+        owner.snapshot().len(),
+        1,
+        "dropped context retained a binding"
+    );
+    assert!(other.seal_if_empty());
+    assert!(ctx.component_dyn(sealed.clone(), Value::Null).is_err());
+    assert!(ctx.replace_component(source, sealed).is_err());
+    assert!(other.snapshot().is_empty());
+    assert!(fiber.is_active());
+    assert!(owner.snapshot()[0].dispose());
+    assert_eq!(fiber.state(), FiberState::Disposed);
+}
+
+#[test]
+fn a_replacement_disposed_by_its_own_apply_cannot_report_success() {
+    let ctx = Context::new();
+    let old = svc_provider("before");
+    let fiber = ctx.component_dyn(old.clone(), Value::Null).unwrap();
+    let new = Arc::new(|ctx: &Context, _: &Value| {
+        ctx.fiber().dispose();
+        Ok(())
+    });
+    assert!(ctx.replace_component(old, new).is_err());
+    assert_eq!(fiber.state(), FiberState::Disposed);
+    assert!(!ctx.has("svc"));
+}
+
+#[test]
+fn updating_a_component_does_not_invalidate_its_binding() {
+    let ctx = Context::new();
+    let owner = ComponentOwner::default();
+    let fiber = ctx.component(External(owner.clone()), json!(1)).unwrap();
+    let original = owner.snapshot().pop().unwrap();
+    fiber.update(json!(2)).unwrap();
+    assert!(original.dispose());
+    assert!(!original.dispose());
+    assert!(owner.snapshot().is_empty());
+}
 
 /// Distinct closures are distinct component identities, hence one closure
 /// per value.

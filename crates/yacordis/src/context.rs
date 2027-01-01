@@ -507,6 +507,7 @@ impl Context {
         let name = component.name().unwrap_or("anonymous").to_owned();
 
         let key = component_key(&component);
+        let owner = component.fiber_owner();
         let fiber = Fiber::install(
             &self.core,
             self.isolate.clone(),
@@ -529,7 +530,11 @@ impl Context {
         fiber.lock_inner().disposal = Some(handle.clone());
         // Publish the membership, backlink and subscriptions together. Metadata
         // callbacks above may re-enter the registry, even to remove its last member.
-        self.core.registry.lock().unwrap().install(key, &fiber);
+        self.core
+            .registry
+            .lock()
+            .unwrap()
+            .install(key, &fiber, owner)?;
         attach_effect_ctx(self, &parent, handle);
 
         fiber.run_install_effect(&self.core);
@@ -605,77 +610,133 @@ impl Context {
     /// (v4 `registry.replace`). Fibers keep their identity — id, parent,
     /// config — and re-run the new body through the normal unload/reload
     /// cascade, so dependents observe the service change. A failed fiber
-    /// recovers. After the call, `old` is no longer a registered component
-    /// identity: installing it again starts a fresh runtime.
+    /// recovers. Each member commits separately. Rejected metadata leaves
+    /// the old binding in place. A failed new body retains the new binding.
     ///
-    /// Returns handles to the affected fibers. Body failures land on the
-    /// fiber ([`FiberState::Failed`]); the first such error is returned.
+    /// Returns handles to the affected fibers. Asynchronous bodies may still
+    /// be loading. Use [`Self::replace_component_async`] to await them.
     pub fn replace_component(
         &self,
         old: Arc<dyn Component>,
         new: Arc<dyn Component>,
     ) -> Result<Vec<FiberHandle>, CordisError> {
+        self.replace_sync(old, new, false)
+    }
+
+    /// Replace the entire group before waiting for activation. On a host
+    /// thread, allow up to 30 seconds for the replaced fibers to settle, then
+    /// drain dependent lifecycle work. A superseded or disposed target, a
+    /// timeout, or a failed body returns an error. Pending dependencies are
+    /// valid. In lifecycle callbacks and on executors, waiting would deadlock
+    /// and this behaves like [`Self::replace_component`].
+    pub fn replace_component_and_wait(
+        &self,
+        old: Arc<dyn Component>,
+        new: Arc<dyn Component>,
+    ) -> Result<Vec<FiberHandle>, CordisError> {
+        self.replace_sync(old, new, self.core.can_wait_for_quiescence())
+    }
+
+    fn replacement_members(
+        &self,
+        key: &crate::registry::ComponentKey,
+    ) -> Result<Vec<(Arc<Fiber>, u64)>, CordisError> {
+        self.core
+            .registry
+            .lock()
+            .unwrap()
+            .fibers_of(key)
+            .ok_or_else(|| {
+                CordisError::ComponentError(ComponentError::new(
+                    "replace_component: component is not installed",
+                ))
+            })
+    }
+
+    fn replace_sync(
+        &self,
+        old: Arc<dyn Component>,
+        new: Arc<dyn Component>,
+        wait: bool,
+    ) -> Result<Vec<FiberHandle>, CordisError> {
         let key = component_key(&old);
-        let fibers = {
-            let registry = self.core.registry.lock().unwrap();
-            registry.fibers_of(&key)
-        }
-        .ok_or_else(|| {
-            CordisError::ComponentError(ComponentError(
-                "replace_component: component is not installed".into(),
-            ))
-        })?;
-        let mut handles = Vec::new();
+        let mut members = self.replacement_members(&key)?;
         let mut first_error = None;
-        for fiber in fibers {
-            if let Err(err) = fiber.replace_component(&self.core, &key, new.clone()) {
-                first_error.get_or_insert(err);
+        for (fiber, binding) in &mut members {
+            match fiber.replace_component(&self.core, &key, *binding, new.clone()) {
+                Ok(generation) => *binding = generation,
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
             }
-            handles.push(FiberHandle {
-                fiber: Arc::downgrade(&fiber),
-                id: fiber.id,
-            });
         }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(handles),
+        if let Some(err) = first_error {
+            return Err(err);
         }
+        if wait {
+            let deadline = Instant::now() + crate::fiber::QUIESCE_TIMEOUT;
+            for (fiber, generation) in &members {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !fiber
+                    .settle_generation(Some(*generation), remaining)
+                    .is_settled()
+                {
+                    return Err(CordisError::ComponentError(ComponentError::new(
+                        "component replacement did not settle before timeout",
+                    )));
+                }
+            }
+            self.quiesce();
+        }
+        Self::replacement_handles(members)
     }
 
     /// Non-blocking async counterpart of [`Context::replace_component`].
+    /// Each fiber commits its new identity independently. Dropping the
+    /// future leaves committed replacements intact. A superseded or disposed
+    /// target before settlement reports an error, as does a failed body.
     pub async fn replace_component_async(
         &self,
         old: Arc<dyn Component>,
         new: Arc<dyn Component>,
     ) -> Result<Vec<FiberHandle>, CordisError> {
         let key = component_key(&old);
-        let fibers = {
-            let registry = self.core.registry.lock().unwrap();
-            registry.fibers_of(&key)
-        }
-        .ok_or_else(|| {
-            CordisError::ComponentError(ComponentError(
-                "replace_component: component is not installed".into(),
-            ))
-        })?;
-        let mut handles = Vec::new();
+        let mut members = self.replacement_members(&key)?;
         let mut first_error = None;
-        for fiber in fibers {
-            if let Err(err) = fiber
-                .replace_component_async(&self.core, key.clone(), new.clone())
-                .await
-            {
-                first_error.get_or_insert(err);
+        for (fiber, binding) in &mut members {
+            match fiber.replace_component(&self.core, &key, *binding, new.clone()) {
+                Ok(generation) => {
+                    *binding = generation;
+                    fiber.settled_generation(Some(generation)).await;
+                    if let Err(err) = fiber.check_replacement(generation) {
+                        first_error.get_or_insert(err);
+                    }
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
             }
-            handles.push(FiberHandle {
-                fiber: Arc::downgrade(&fiber),
-                id: fiber.id,
-            });
         }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(handles),
+        if let Some(err) = first_error {
+            return Err(err);
         }
+        Self::replacement_handles(members)
+    }
+
+    fn replacement_handles(
+        committed: Vec<(Arc<Fiber>, u64)>,
+    ) -> Result<Vec<FiberHandle>, CordisError> {
+        // Another member can be superseded while waiting for the last one.
+        committed
+            .into_iter()
+            .map(|(fiber, generation)| {
+                fiber.check_replacement(generation)?;
+                Ok(FiberHandle {
+                    fiber: Arc::downgrade(&fiber),
+                    id: fiber.id,
+                })
+            })
+            .collect()
     }
 
     // -----------------------------------------------------------------
@@ -816,6 +877,61 @@ impl Context {
         FA: Fn(Context, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<Value>> + Send + 'static,
     {
+        self.publish_rpc_event(name, metadata, sync_listener, async_listener, None)
+    }
+
+    /// Publish an RPC endpoint whose implementation can disappear before the
+    /// owning context ends. The bridge registers the disposer before the
+    /// write, so even a withdrawal during a notification can clear the value.
+    /// Calling it earlier cancels the write. Later replacements and the
+    /// owner's reservation survive. Dropping it leaves the value intact.
+    pub fn set_revocable_rpc_event<FS, FA, Fut>(
+        &self,
+        name: &str,
+        metadata: Value,
+        sync_listener: FS,
+        async_listener: FA,
+        register: impl FnOnce(crate::Disposer),
+    ) -> Result<(), CordisError>
+    where
+        FS: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+        FA: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        let receipt = Arc::new(crate::reflect::PublicationReceipt::new());
+        let revoke = Arc::clone(&receipt);
+        let ctx = self.downgrade();
+        let service = name.to_owned();
+        register(Box::new(move || {
+            let Some(current) = revoke.get_or_init(|| None) else {
+                return;
+            };
+            if let Some(ctx) = ctx.upgrade() {
+                crate::reflect::revoke(&ctx, &service, current);
+            }
+        }));
+        self.publish_rpc_event(
+            name,
+            metadata,
+            sync_listener,
+            async_listener,
+            Some(&receipt),
+        )
+    }
+
+    fn publish_rpc_event<FS, FA, Fut>(
+        &self,
+        name: &str,
+        metadata: Value,
+        sync_listener: FS,
+        async_listener: FA,
+        receipt: Option<&crate::reflect::PublicationReceipt>,
+    ) -> Result<(), CordisError>
+    where
+        FS: Fn(&Context, &Value) -> Option<Value> + Send + Sync + 'static,
+        FA: Fn(Context, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
         let event = metadata["$rpc"]["event"]
             .as_str()
             .filter(|event| !event.is_empty())
@@ -823,11 +939,12 @@ impl Context {
             .to_owned();
         let key = ServiceKey::new(name, self.isolate_label(name));
         let handler = events::rpc_handler(key, sync_listener, async_listener);
-        crate::reflect::set(
+        crate::reflect::publish(
             self,
             name,
             Arc::new(metadata),
             crate::reflect::Write::Rpc(event, handler),
+            receipt,
         )
     }
 

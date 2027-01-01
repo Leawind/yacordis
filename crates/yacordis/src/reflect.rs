@@ -7,7 +7,7 @@
 
 use std::any::Any;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arc_swap::ArcSwapOption;
 use serde_json::Value;
@@ -27,6 +27,10 @@ pub(crate) struct Publication {
     // retire with that value, including when replaced by an ordinary write.
     pub(crate) endpoint: Option<Box<events::RpcEndpoint>>,
 }
+
+/// Whichever happens first wins. Withdrawal before the write stores None,
+/// otherwise the write stores a weak reference to its exact publication.
+pub(crate) type PublicationReceipt = OnceLock<Option<Weak<Publication>>>;
 
 pub(crate) enum Write {
     Plain,
@@ -76,6 +80,16 @@ pub(crate) fn set(
     name: &str,
     value: Arc<dyn Any + Send + Sync>,
     write: Write,
+) -> Result<(), CordisError> {
+    publish(ctx, name, value, write, None)
+}
+
+pub(crate) fn publish(
+    ctx: &Context,
+    name: &str,
+    value: Arc<dyn Any + Send + Sync>,
+    write: Write,
+    receipt: Option<&PublicationReceipt>,
 ) -> Result<(), CordisError> {
     let core = &ctx.core;
     let label = ctx.isolate_label(name);
@@ -132,10 +146,17 @@ pub(crate) fn set(
         ))),
     };
     let ty = value.as_ref().type_id();
-    let previous = binding.value.swap(Some(Arc::new(Publication {
+    let publication = Arc::new(Publication {
         data: value,
         endpoint,
-    })));
+    });
+    if receipt.is_some_and(|receipt| receipt.set(Some(Arc::downgrade(&publication))).is_err()) {
+        // The registration was cancelled before publication. Drop the RPC
+        // subscription after releasing the owner lock.
+        drop(inner);
+        return Err(crate::error::ComponentError::new("RPC publication revoked").into());
+    }
+    let previous = binding.value.swap(Some(publication));
     let ready = inner.is_ready();
     let recheck = ready
         && (binding.check.get().is_some()
@@ -152,6 +173,35 @@ pub(crate) fn set(
         events::emit_publication(ctx, name);
     }
     Ok(())
+}
+
+/// Revoke one writer's value without releasing the caller's reservation.
+/// The weak receipt prevents address reuse, including for identical metadata.
+pub(crate) fn revoke(ctx: &Context, name: &str, receipt: &Weak<Publication>) {
+    let Some(fiber) = ctx.current_fiber() else {
+        return;
+    };
+    let inner = fiber.lock_inner();
+    let label = ctx.isolate_label(name);
+    let Some(slot) = ctx.core.store_impl(name, label) else {
+        return;
+    };
+    if slot.owner_id != fiber.id {
+        drop(inner);
+        return;
+    }
+    // All writes to this slot take the same owner lock. Do not drop the
+    // subscription or invoke dependency callbacks while holding it.
+    let replaced = slot.value.compare_and_swap(receipt.as_ptr(), None);
+    let removed = replaced
+        .as_ref()
+        .is_some_and(|p| std::ptr::eq(Arc::as_ptr(p), receipt.as_ptr()));
+    let ready = inner.is_ready();
+    drop(inner);
+    drop(replaced);
+    if removed && ready {
+        notify_publications(ctx, &[(name.to_owned(), label)]);
+    }
 }
 
 /// Remove the given provisions of one fiber from the store and return the

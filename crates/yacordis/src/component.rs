@@ -128,6 +128,14 @@ pub type ResolvedConfig = (Value, Option<Arc<dyn Any + Send + Sync>>);
 /// The unified component form. Both closures and dynamically loaded components
 /// are normalized into `Arc<dyn Component>`.
 pub trait Component: Send + Sync + 'static {
+    /// External runtime responsible for this installation, if any. All
+    /// components in a shared runtime return clones of the same owner.
+    /// The registry binds the owner before the first lifecycle event, even
+    /// if dependencies prevent the component from ever entering `apply`.
+    fn fiber_owner(&self) -> Option<crate::ComponentOwner> {
+        None
+    }
+
     /// Human-readable name used in logs and error messages.
     fn name(&self) -> Option<&str> {
         None
