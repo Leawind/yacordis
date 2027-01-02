@@ -298,6 +298,8 @@ pub(crate) struct FiberInner {
     /// Changes whenever `config` or the component is replaced, so a
     /// validation result can detect that it went stale before committing.
     pub config_revision: u64,
+    /// Newest validated update waiting for the current load to publish.
+    pending_update: Option<Box<PendingUpdate>>,
     /// Sorted required binding identities, or `None` if one is missing.
     pub epoch: Option<Epoch>,
     pub error: Option<ComponentError>,
@@ -417,6 +419,7 @@ impl FiberInner {
         !self.validating
             && !self.loading
             && !self.publication.pending()
+            && self.pending_update.is_none()
             && !self.unloading
             && self.updating == 0
             && !(self.dispose_requested && !self.disposed)
@@ -444,7 +447,7 @@ impl FiberInner {
             Some(FiberTransition::Unloading)
         } else if self.loading || self.publication.pending() {
             Some(FiberTransition::Loading)
-        } else if self.updating > 0 {
+        } else if self.updating > 0 || self.pending_update.is_some() {
             Some(FiberTransition::Updating)
         } else if (self.dispose_requested && !self.disposed)
             || (self.rechecking && self.state == FiberState::Pending)
@@ -789,6 +792,7 @@ const BIT_LIVE: u32 = 1 << 4;
 const BIT_DISPOSE_REQUESTED: u32 = 1 << 5;
 const BIT_HAS_PROVISIONS: u32 = 1 << 6;
 const BIT_HAS_COMMITTED: u32 = 1 << 7;
+const BIT_PENDING_UPDATE: u32 = 1 << 8;
 
 fn pack_state_bits(inner: &FiberInner) -> u32 {
     let state = match inner.effective_state() {
@@ -804,6 +808,9 @@ fn pack_state_bits(inner: &FiberInner) -> u32 {
     let mut bits = state;
     if inner.is_ready() {
         bits |= BIT_READY;
+    }
+    if inner.pending_update.is_some() {
+        bits |= BIT_PENDING_UPDATE;
     }
     if inner.is_live() {
         bits |= BIT_LIVE;
@@ -1087,8 +1094,34 @@ impl Drop for LifecycleGuard<'_> {
 
 enum AcceptedUpdate {
     Restart,
-    SupersedeLoad(Option<InFlightTask>),
+    Queued(Arc<UpdateResult>),
     Notify(u64),
+}
+
+struct PendingUpdate {
+    revision: u64,
+    config: Value,
+    resolved: crate::component::ResolvedConfig,
+    result: Arc<UpdateResult>,
+}
+
+#[derive(Default)]
+struct UpdateResult {
+    result: Mutex<Option<Result<(), CordisError>>>,
+    signal: AsyncSignal,
+}
+
+impl UpdateResult {
+    fn complete(&self, result: Result<(), CordisError>) {
+        *self.result.lock().unwrap() = Some(result);
+        self.signal.notify_all();
+    }
+
+    async fn wait(&self) -> Result<(), CordisError> {
+        self.signal
+            .wait_async_until(|| self.result.lock().unwrap().take())
+            .await
+    }
 }
 
 enum RestartAction {
@@ -1121,7 +1154,7 @@ impl UpdateGuard {
 
 impl Drop for UpdateGuard {
     fn drop(&mut self) {
-        let dispose = {
+        let (dispose, resume) = {
             let mut inner = self.fiber.lock_inner();
             inner.updating = inner.updating.saturating_sub(1);
             let idle = inner.updating == 0 && !inner.loading && !inner.unloading && !inner.disposed;
@@ -1131,12 +1164,15 @@ impl Drop for UpdateGuard {
                 // `begin_dispose` without emitting a premature wakeup.
                 inner.rechecking = true;
             }
-            dispose
+            (dispose, idle && inner.pending_update.is_some())
         };
-        if dispose {
+        if dispose || resume {
             if let Some(core) = self.fiber.core.get().and_then(Weak::upgrade) {
-                self.fiber.finalize_dispose(&core);
-                return;
+                if dispose {
+                    self.fiber.finalize_dispose(&core);
+                    return;
+                }
+                self.fiber.resume_pending_update(&core);
             }
         }
         self.fiber.notify_waiters();
@@ -1256,6 +1292,7 @@ fn fresh_inner(
         parsed_config: None,
         config_error: None,
         config_revision: 0,
+        pending_update: None,
         epoch: if matches!(state, FiberState::Active) {
             Some(Vec::new())
         } else {
@@ -2591,6 +2628,7 @@ impl Fiber {
         }
         self.notify_waiters();
         drive_ops(self.refresh());
+        self.resume_pending_update(core);
     }
 
     fn after_load_rollback(&self, core: &Arc<Core>, error: Option<ComponentError>) {
@@ -2842,7 +2880,9 @@ impl Fiber {
         if old_state != new_state {
             events::emit_status(core, self, old_state);
         }
-        if !keep_alive {
+        if keep_alive {
+            self.resume_pending_update(core);
+        } else {
             crate::diagnose::report_cycles(core);
         }
     }
@@ -2850,7 +2890,7 @@ impl Fiber {
     /// Exactly one caller claims disposal. An open load batch, an unload, or
     /// an active update middleware chain owns the handoff to final teardown.
     fn request_dispose(&self, generation: Option<u64>) -> Option<bool> {
-        let (deferred, validation, load) = {
+        let (deferred, validation, load, pending) = {
             let mut inner = self.lock_inner();
             if inner.is_dispose_requested()
                 || generation.is_some_and(|g| g != inner.component_generation)
@@ -2866,8 +2906,19 @@ impl Fiber {
             } else {
                 None
             };
-            (inner.deferred_dispose, validation, load)
+            (
+                inner.deferred_dispose,
+                validation,
+                load,
+                inner.pending_update.take(),
+            )
         };
+        if let Some(pending) = pending {
+            pending.result.complete(Err(CordisError::InactiveContext {
+                action: "update a fiber",
+                fiber: Some(self.name.clone()),
+            }));
+        }
         if let Some(task) = validation {
             task.abort();
         }
@@ -3198,6 +3249,8 @@ impl Fiber {
         })
     }
 
+    /// Validate immediately, then let a loading execution publish its own
+    /// configuration before dispatching the newest successful request.
     fn accept_update(
         &self,
         revision: u64,
@@ -3210,6 +3263,20 @@ impl Fiber {
             if self.update_revision(&inner)? != revision {
                 return Err(update_superseded_error());
             }
+            if inner.loading || inner.publication.pending() || inner.pending_update.is_some() {
+                let result = Arc::new(UpdateResult::default());
+                let earlier = inner.pending_update.replace(Box::new(PendingUpdate {
+                    revision,
+                    config,
+                    resolved: (resolved.clone(), parsed),
+                    result: result.clone(),
+                }));
+                drop(inner);
+                if let Some(earlier) = earlier {
+                    earlier.result.complete(Err(update_superseded_error()));
+                }
+                return Ok(AcceptedUpdate::Queued(result));
+            }
             let validation = inner.in_flight_validation.take();
             let was_validating = std::mem::replace(&mut inner.validating, false);
             inner.config = config;
@@ -3217,9 +3284,7 @@ impl Fiber {
             let old = std::mem::replace(&mut inner.parsed_config, parsed);
             let errors = (inner.config_error.take(), inner.error.take());
             inner.config_revision = inner.config_revision.wrapping_add(1);
-            let action = if inner.loading {
-                AcceptedUpdate::SupersedeLoad(inner.invalidate_load())
-            } else if inner.state == FiberState::Active {
+            let action = if inner.state == FiberState::Active {
                 AcceptedUpdate::Notify(inner.config_revision)
             } else {
                 AcceptedUpdate::Restart
@@ -3282,12 +3347,7 @@ impl Fiber {
         .map_err(ComponentError::new)?;
         let accepted_revision = match self.accept_update(revision, config, &resolved, parsed)? {
             AcceptedUpdate::Restart => return self.restart(&ctx.core),
-            AcceptedUpdate::SupersedeLoad(task) => {
-                if let Some(task) = task {
-                    task.abort();
-                }
-                return Ok(());
-            }
+            AcceptedUpdate::Queued(_) => return Ok(()),
             AcceptedUpdate::Notify(revision) => revision,
         };
         let chain_result = events::accepted_update(&ctx, resolved);
@@ -3335,6 +3395,8 @@ impl Fiber {
         crate::lifecycle::owned(
             &ctx.core.clone(),
             Box::pin(async move {
+                // Detect the caller on the first poll, before entering this update.
+                let reentrant = fiber.active_here();
                 fiber
                     .with_activity(async {
                         let update = fiber.begin_update_async("update a fiber").await?;
@@ -3353,11 +3415,54 @@ impl Fiber {
                             .await
                             .map_err(ComponentError::new)?;
                         let action = fiber.accept_update(revision, config, &resolved, parsed)?;
+                        // An apply awaiting its own update must return to publish the
+                        // current execution before the queued request can run.
+                        if reentrant && matches!(action, AcceptedUpdate::Queued(_)) {
+                            return Ok(());
+                        }
                         fiber.dispatch_update(&ctx, update, action, resolved).await
                     })
                     .await
             }),
         )
+    }
+
+    fn resume_pending_update(&self, core: &Arc<Core>) {
+        if self.state_bits.load(Ordering::Acquire) & BIT_PENDING_UPDATE == 0 {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        // A newer validation may still replace the queued request. Its guard
+        // resumes the winner even when validation fails.
+        if inner.loading
+            || inner.publication.pending()
+            || inner.updating > 0
+            || inner.is_disposing()
+        {
+            return;
+        }
+        let Some(pending) = inner.pending_update.take() else {
+            return;
+        };
+        let guard = UpdateGuard::acquire(inner);
+        let PendingUpdate {
+            revision,
+            config,
+            resolved: (resolved, parsed),
+            result,
+        } = *pending;
+        let fiber = self.strong();
+        let ctx = self.ctx();
+        drop(crate::lifecycle::drive(
+            Some(core),
+            Box::pin(self.with_activity(async move {
+                let outcome = match fiber.accept_update(revision, config, &resolved, parsed) {
+                    Ok(action) => fiber.dispatch_update(&ctx, guard, action, resolved).await,
+                    Err(error) => Err(error),
+                };
+                result.complete(outcome);
+            })),
+        ));
     }
 
     async fn dispatch_update(
@@ -3371,13 +3476,9 @@ impl Fiber {
             AcceptedUpdate::Restart => {
                 return self.restart_async_with_guard(&ctx.core, update).await;
             }
-            AcceptedUpdate::SupersedeLoad(task) => {
-                if let Some(task) = task {
-                    task.abort();
-                }
+            AcceptedUpdate::Queued(result) => {
                 drop(update);
-                self.settled().await;
-                return self.check_failed();
+                return result.wait().await;
             }
             AcceptedUpdate::Notify(revision) => revision,
         };
@@ -3537,7 +3638,7 @@ impl Fiber {
         });
         let old_staged;
         let generation;
-        let (new_names, old_component, old_parsed, old_errors, validation, revision) = {
+        let (new_names, old_component, old_parsed, old_errors, validation, revision, pending) = {
             let mut registry = core.registry.lock().unwrap();
             registry.finish_proposal(self);
             let mut inner = self.lock_inner();
@@ -3591,8 +3692,12 @@ impl Fiber {
                 old_errors,
                 inner.in_flight_validation.take(),
                 inner.config_revision,
+                inner.pending_update.take(),
             )
         };
+        if let Some(pending) = pending {
+            pending.result.complete(Err(update_superseded_error()));
+        }
         self.notify_waiters();
         if let Some(task) = validation {
             task.abort();

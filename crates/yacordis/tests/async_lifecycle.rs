@@ -350,41 +350,287 @@ fn replacing_a_batch_rechecks_members_that_settled_before_the_last_one() {
 }
 
 #[test]
-fn updating_during_load_never_publishes_stale_config() {
-    struct Loader(Gate, Gate);
+fn updates_during_apply_publish_complete_executions_in_order() {
+    struct Loader(Gate, Gate, bool);
     impl AsyncComponent for Loader {
         fn provides(&self) -> Vec<String> {
             vec!["partial".into(), "seen".into()]
         }
         fn apply(&self, ctx: Context, config: Value) -> BoxFuture<'static, ComponentResult> {
-            let (entered, release) = (self.0.clone(), self.1.clone());
+            let (entered, release, fail_first) = (self.0.clone(), self.1.clone(), self.2);
             Box::pin(async move {
                 ctx.set("partial", Arc::new(config.clone()))?;
                 if config == json!(1) {
                     entered.open();
                     release.wait().await;
+                    if fail_first {
+                        return Err(ComponentError::new("initial load failed"));
+                    }
                 }
                 ctx.set("seen", Arc::new(config))?;
                 Ok(())
             })
         }
     }
-    let ctx = Context::new();
-    let (entered, release) = (Gate::new(), Gate::new());
-    let h = ctx
-        .component_async_impl(Loader(entered.clone(), release.clone()), json!(1))
+    for (asynchronous, fail_first) in [(false, false), (true, false), (true, true)] {
+        let ctx = Context::new();
+        let (entered, release) = (Gate::new(), Gate::new());
+        let (send, values) = std::sync::mpsc::channel();
+        ctx.inject(Inject::required(&["partial", "seen"]), move |ctx| {
+            send.send(["partial", "seen"].map(|name| ctx.get::<Value>(name).map(|v| (*v).clone())))
+                .unwrap();
+            Ok(())
+        })
         .unwrap();
-    block_on(entered.wait());
-    let previous = h.signal();
-    h.update(json!(2)).unwrap();
-    release.open();
-    assert_eq!(h.settle(Duration::from_secs(3)).state, FiberState::Active);
-    assert_eq!(h.config(), Some(json!(2)));
-    for name in ["partial", "seen"] {
-        assert_eq!(*ctx.get::<Value>(name).unwrap(), json!(2));
+        let h = ctx
+            .component_async_impl(
+                Loader(entered.clone(), release.clone(), fail_first),
+                json!(1),
+            )
+            .unwrap();
+        finish_transition(async move { entered.wait().await });
+        let previous = h.signal();
+        let mut update = h.update_async(json!(2));
+        if asynchronous {
+            assert!(poll_once(update.as_mut()).is_pending());
+        } else {
+            h.update(json!(2)).unwrap();
+        }
+        let during = (
+            h.state(),
+            h.config(),
+            previous.is_cancelled(),
+            ctx.has("partial"),
+        );
+        release.open();
+        if asynchronous {
+            finish_transition(update).unwrap();
+        }
+        assert_eq!(during, (FiberState::Loading, Some(json!(1)), false, false));
+        assert_eq!(h.settle(Duration::from_secs(3)).state, FiberState::Active);
+        assert_eq!(h.config(), Some(json!(2)));
+        for name in ["partial", "seen"] {
+            assert_eq!(*ctx.get::<Value>(name).unwrap(), json!(2));
+        }
+        let expected = [1, 2].map(|n| [Some(json!(n)), Some(json!(n))]);
+        assert_eq!(
+            values.try_iter().collect::<Vec<_>>(),
+            &expected[usize::from(fail_first)..]
+        );
+        assert!(previous.is_cancelled());
+        h.dispose();
     }
-    assert!(previous.is_cancelled());
-    h.dispose();
+}
+
+#[test]
+fn async_apply_can_queue_its_own_update_without_waiting_for_publication() {
+    struct Loader(std::sync::mpsc::Sender<Value>);
+    impl AsyncComponent for Loader {
+        fn apply(&self, ctx: Context, config: Value) -> BoxFuture<'static, ComponentResult> {
+            let applied = self.0.clone();
+            Box::pin(async move {
+                if config == json!(1) {
+                    ctx.fiber().update_async(json!(2)).await?;
+                }
+                applied.send(config).unwrap();
+                Ok(())
+            })
+        }
+    }
+
+    let ctx = Context::new();
+    let (send, applied) = std::sync::mpsc::channel();
+    let item = ctx.component_async_impl(Loader(send), json!(1)).unwrap();
+    let state = item.settle(Duration::from_secs(3)).state;
+    let config = item.config();
+    item.dispose();
+    assert_eq!(state, FiberState::Active);
+    assert_eq!(applied.try_iter().collect::<Vec<_>>(), [json!(1), json!(2)]);
+    assert_eq!(config, Some(json!(2)));
+}
+
+#[test]
+fn queued_updates_keep_the_latest_valid_request_and_settle_on_disposal() {
+    use std::sync::mpsc;
+
+    struct Config;
+    impl Component for Config {
+        fn provides(&self) -> Vec<String> {
+            vec!["data".into()]
+        }
+        fn schema(&self) -> Option<Schema> {
+            Some(Schema::string())
+        }
+        fn apply(&self, ctx: &Context, value: &Value) -> ComponentResult {
+            ctx.set("data", Arc::new(value.clone()))?;
+            Ok(())
+        }
+    }
+    for dispose in [false, true] {
+        let root = Context::new();
+        let (log, changes) = mpsc::channel();
+        root.on("internal/service", move |_, args| {
+            if args[0] == "data" {
+                log.send(args[1].clone()).unwrap();
+            }
+            None
+        })
+        .unwrap();
+        let (send, recv) = mpsc::channel();
+        let host = root.clone();
+        root.inject(Inject::required(&["start"]), move |_| {
+            let item = host.component(Config, json!("initial"))?;
+            let mut first = item.update_async(json!("earlier"));
+            let mut last = item.update_async(json!("latest"));
+            let queued =
+                poll_once(first.as_mut()).is_pending() && poll_once(last.as_mut()).is_pending();
+            let rejected = item.update(json!(0)).is_err();
+            let before = (item.state(), item.config());
+            if dispose {
+                item.dispose();
+            }
+            send.send((item, queued, rejected, before, first, last))
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        root.provide(&["start"], |_| Ok(())).unwrap();
+        let (item, queued, rejected, before, first, last) = recv.try_recv().unwrap();
+        assert!(queued && rejected);
+        assert_eq!(before, (FiberState::Loading, Some(json!("initial"))));
+        assert!(
+            finish_transition(first)
+                .unwrap_err()
+                .to_string()
+                .contains("superseded")
+        );
+        let result = finish_transition(last);
+        if dispose {
+            assert!(matches!(result, Err(CordisError::InactiveContext { .. })));
+            assert_eq!(item.state(), FiberState::Disposed);
+            assert!(changes.try_recv().is_err());
+        } else {
+            result.unwrap();
+            assert_eq!(item.config(), Some(json!("latest")));
+            assert_eq!(
+                changes.try_iter().collect::<Vec<_>>(),
+                [json!("initial"), Value::Null, json!("latest")]
+            );
+        }
+        root.dispose_all();
+    }
+}
+
+#[test]
+fn queued_update_waits_for_newer_validation_across_initial_publication() {
+    type Resolved = (Value, Option<Arc<dyn std::any::Any + Send + Sync>>);
+    struct Config(Gate, bool);
+    impl Component for Config {
+        fn resolve_config_async(
+            &self,
+            raw: &Value,
+        ) -> MaybeAsync<'static, Result<Resolved, String>> {
+            if raw != &json!(3) {
+                return MaybeAsync::Ready(Ok((raw.clone(), None)));
+            }
+            let (release, valid) = (self.0.wait(), self.1);
+            MaybeAsync::Pending(Box::pin(async move {
+                release.await;
+                valid
+                    .then(|| (json!(3), None))
+                    .ok_or_else(|| "rejected".into())
+            }))
+        }
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            Ok(())
+        }
+    }
+
+    for valid in [true, false] {
+        let root = Context::new();
+        let gate = Gate::new();
+        let release = gate.clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        let host = root.clone();
+        root.inject(Inject::required(&["start"]), move |_| {
+            let item = host.component(Config(release.clone(), valid), json!(1))?;
+            let mut first = item.update_async(json!(2));
+            let mut last = item.update_async(json!(3));
+            assert!(poll_once(first.as_mut()).is_pending());
+            assert!(poll_once(last.as_mut()).is_pending());
+            send.send((item, first, last)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        root.provide(&["start"], |_| Ok(())).unwrap();
+        let (item, first, last) = recv.try_recv().unwrap();
+        let during = (item.state(), item.config());
+        gate.open();
+        let first = finish_transition(first);
+        let last = finish_transition(last);
+        assert_eq!(during, (FiberState::Updating, Some(json!(1))));
+        if valid {
+            assert!(first.unwrap_err().to_string().contains("superseded"));
+            last.unwrap();
+            assert_eq!(item.config(), Some(json!(3)));
+        } else {
+            first.unwrap();
+            assert!(last.unwrap_err().to_string().contains("rejected"));
+            assert_eq!(item.config(), Some(json!(2)));
+        }
+        assert_eq!(finish_transition(item.settled()).state, FiberState::Active);
+        root.dispose_all();
+    }
+}
+
+#[test]
+fn asynchronous_update_middleware_runs_after_initial_consumers() {
+    use std::sync::mpsc;
+
+    let root = Context::new();
+    let (record, log) = mpsc::channel();
+    let consumer = record.clone();
+    root.inject(Inject::required(&["data"]), move |_| {
+        consumer.send("consumer").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let gate = Gate::new();
+    let release = gate.clone();
+    let (send, recv) = mpsc::channel();
+    let host = root.clone();
+    root.inject(Inject::required(&["start"]), move |_| {
+        let release = release.clone();
+        let record = record.clone();
+        let item = host.provide(&["data"], move |ctx| {
+            let release = release.clone();
+            let record = record.clone();
+            ctx.fiber_events()
+                .middleware_async("update", move |_, value, _| {
+                    let wait = release.wait();
+                    let record = record.clone();
+                    async move {
+                        record.send("update").unwrap();
+                        wait.await;
+                        Ok(value)
+                    }
+                })?;
+            Ok(())
+        })?;
+        item.update(json!("updated"))?;
+        send.send(item).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let start = root.clone();
+    finish_transition(async move { start.provide(&["start"], |_| Ok(())) }).unwrap();
+    let item = recv.try_recv().unwrap();
+    let during = item.state();
+    gate.open();
+    assert_eq!(during, FiberState::Updating);
+    assert_eq!(finish_transition(item.settled()).state, FiberState::Active);
+    assert_eq!(log.try_iter().collect::<Vec<_>>(), ["consumer", "update"]);
+    root.dispose_all();
 }
 
 #[test]
@@ -600,9 +846,18 @@ fn replacement_retires_a_suspended_validator_or_load() {
             Arc::new(AsyncAdapter::new(Waiting(entered.clone(), validating)));
         let h = ctx.component_dyn(old.clone(), json!(1)).unwrap();
         block_on(entered.wait());
+        let mut queued = h.update_async(json!(2));
+        if !validating {
+            assert!(poll_once(queued.as_mut()).is_pending());
+        }
         let new = Arc::new(AsyncAdapter::new(Replacement(async_replacement)));
         ctx.replace_component(old, new).unwrap();
+        if !validating {
+            let error = finish_transition(queued).unwrap_err();
+            assert!(error.to_string().contains("superseded"), "{error}");
+        }
         assert_eq!(h.settle(Duration::from_secs(3)).state, FiberState::Active);
+        assert_eq!(h.config(), Some(json!(1)));
         assert!(ctx.get::<Value>("new").is_some());
         h.dispose();
         block_on(ctx.quiesce_async());

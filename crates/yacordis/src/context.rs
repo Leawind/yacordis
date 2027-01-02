@@ -1920,8 +1920,10 @@ impl FiberHandle {
     /// Clears a previous failure. Listeners on `internal/update` may
     /// transform the config through the middleware chain. When the
     /// component declares a schema, the (waterfall-transformed) config is
-    /// validated and resolved first; a rejected config is an error and
-    /// the fiber keeps its previous config and state.
+    /// validated first. A rejected config leaves the current execution intact.
+    /// During loading, success queues the validated config. After publication
+    /// the fiber applies the newest valid request. Use [`Self::update_async`]
+    /// to observe completion, supersession or disposal.
     pub fn update(&self, config: impl Into<Value>) -> Result<(), CordisError> {
         let (fiber, _core) = self.require("update a fiber")?;
         fiber.update_config(config.into())
@@ -1947,6 +1949,8 @@ impl FiberHandle {
     }
 
     /// Non-blocking async counterpart of [`FiberHandle::update`].
+    /// When awaited from the fiber's own loading execution, a queued update
+    /// returns after validation so that execution can finish publishing.
     pub fn update_async(
         &self,
         config: impl Into<Value>,

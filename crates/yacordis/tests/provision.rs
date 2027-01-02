@@ -857,6 +857,102 @@ fn cross_thread_handoff_claims_each_previous_batch_once_and_leaves_later_entries
 }
 
 #[test]
+fn cross_thread_replacement_retires_the_old_publication_queue_entry() {
+    let timeout = Duration::from_secs(5);
+    for restart in [false, true] {
+        let root = Context::new();
+        let events = observe_data(&root);
+        let expect_announcement = |value: Value| {
+            assert_eq!(events.try_recv().unwrap(), ("service", value.clone()));
+            assert_eq!(events.try_recv().unwrap(), ("publication", value));
+        };
+        let (bind, values) = mpsc::channel();
+        let consumer = root
+            .inject(Inject::required(&["data"]), move |ctx| {
+                bind.send((*ctx.get::<Value>("data").unwrap()).clone())
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        let old = provider(&["data"]);
+        let active = restart.then(|| root.component_dyn(old.clone(), json!("initial")).unwrap());
+        let (queued, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let host = root.clone();
+        let source = old.clone();
+        root.inject(Inject::required(&["start"]), move |_| {
+            let item = if let Some(active) = &active {
+                active.restart()?;
+                active.clone()
+            } else {
+                host.component_dyn(source.clone(), json!("initial"))?
+            };
+            item.update(json!("stale"))?;
+            queued.send((item.clone(), item.signal())).unwrap();
+            wait.lock().unwrap().recv_timeout(timeout * 2).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let host = root.clone();
+        let (finished, drained) = mpsc::channel();
+        std::thread::spawn(move || {
+            finished.send(host.provide(&["start"], |_| Ok(()))).unwrap();
+        });
+        let (item, old_signal) = paused.recv_timeout(timeout).unwrap();
+        assert_eq!(item.state(), FiberState::Loading);
+        assert_eq!(consumer.state(), FiberState::Pending);
+        assert!(!root.has("data"));
+        if restart {
+            assert_eq!(values.try_recv().unwrap(), json!("initial"));
+            expect_announcement(json!("initial"));
+        }
+        assert!(events.try_recv().is_err());
+        let replacement = Arc::new(yacordis::provider(
+            &["data"],
+            |ctx: &Context, config: &Value| {
+                ctx.set("data", Arc::new(json!(["new", config])))?;
+                Ok(())
+            },
+        ));
+        let host = root.clone();
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            done.send(host.replace_component(old, replacement)).unwrap();
+        });
+        let updated = result
+            .recv_timeout(timeout)
+            .expect("replacement waited for the old batch")
+            .unwrap();
+        assert_eq!(updated[0].id(), item.id());
+        assert!(item.is_active() && consumer.is_active());
+        let current = root.bind_service("data").unwrap();
+        let new = json!(["new", "initial"]);
+        if restart {
+            expect_announcement(Value::Null);
+        }
+        assert_eq!(values.try_recv().unwrap(), new);
+        expect_announcement(new.clone());
+        let new_signal = item.signal();
+        resume.send(()).unwrap();
+        drained.recv_timeout(timeout).unwrap().unwrap();
+        assert!(old_signal.is_cancelled() && !new_signal.is_cancelled());
+        assert_eq!(item.config(), Some(json!("initial")));
+        assert_eq!(*current.get::<Value>().unwrap(), new);
+        assert!(consumer.is_active());
+        assert!(events.try_recv().is_err() && values.try_recv().is_err());
+        item.dispose();
+        assert!(!current.is_current());
+        assert_eq!(consumer.state(), FiberState::Pending);
+        expect_announcement(Value::Null);
+        assert!(events.try_recv().is_err());
+        root.dispose_all();
+    }
+}
+
+#[test]
 fn queued_publication_can_be_invalidated_before_it_becomes_visible() {
     for dispose_self in [false, true] {
         let root = Context::new();
