@@ -146,8 +146,10 @@ export class BlobWriter {
   #uploadId: number
   #chunkLimit: number
   #written = 0
-  #finished = false
-  #aborted = false
+  #state: 'open' | 'draining' | 'submitted' | 'aborted' = 'open'
+  #tail: Promise<void> | undefined
+  #cancelChunk: (() => void) | undefined
+  #cleanup: Promise<void> | undefined
 
   /** @internal */
   constructor(runtime: RuntimeBridge, ctxId: number, uploadId: number, chunkLimit: number) {
@@ -157,53 +159,106 @@ export class BlobWriter {
     this.#chunkLimit = chunkLimit
   }
 
-  /** Number of bytes written to the host upload buffer so far. */
+  /** Number of bytes acknowledged by the host before completion or abort. */
   get bytesWritten(): number {
     return this.#written
   }
 
-  /** Append a chunk to the in-progress blob upload. */
+  #checkAborted(): void {
+    if (this.#state === 'aborted') {
+      throw new Error('BlobWriter has been aborted')
+    }
+  }
+
+  #checkOpen(): void {
+    this.#checkAborted()
+    if (this.#state !== 'open') {
+      throw new Error('BlobWriter is already finished')
+    }
+  }
+
+  /**
+   * Append bytes in call order, including all chunks of each concurrent write.
+   * Keep the input unchanged until the promise settles. A failed chunk aborts
+   * the upload and rejects queued writes.
+   */
   async write(bytes: BlobInput): Promise<void> {
-    if (this.#finished) {
-      throw new Error('BlobWriter is already finished')
-    }
-    if (this.#aborted) {
-      throw new Error('BlobWriter has been aborted')
-    }
-    const view = toUint8Array(bytes)
-    if (view.byteLength === 0) {
-      return
-    }
-    for (let offset = 0; offset < view.byteLength; offset += this.#chunkLimit) {
-      const end = Math.min(offset + this.#chunkLimit, view.byteLength)
-      const slice = view.subarray(offset, end)
-      await this.#runtime.call('blob_write_chunk', { upload_id: this.#uploadId }, this.#ctxId, slice)
-      this.#written += slice.byteLength
+    this.#checkOpen()
+    const current = this.#append(toUint8Array(bytes), this.#tail)
+    this.#tail = current
+    try {
+      await current
+    } finally {
+      if (this.#tail === current) this.#tail = undefined
     }
   }
 
-  /** Finalize the upload and return the host-owned {@link BlobRef}. */
+  async #append(view: Uint8Array, previous: Promise<void> | undefined): Promise<void> {
+    if (previous) await previous
+    this.#checkAborted()
+    try {
+      for (let offset = 0; offset < view.byteLength; offset += this.#chunkLimit) {
+        const slice = view.subarray(offset, offset + this.#chunkLimit)
+        // A fresh cancellation promise bounds the number of retained reactions
+        // to one chunk, even for a long-lived upload.
+        const cancelled = new Promise<void>(resolve => {
+          this.#cancelChunk = resolve
+        })
+        await Promise.race([
+          this.#runtime.call('blob_write_chunk', { upload_id: this.#uploadId }, this.#ctxId, slice),
+          cancelled,
+        ])
+        this.#checkAborted()
+        this.#written += slice.byteLength
+      }
+    } catch (err) {
+      if (this.#state !== 'aborted') await this.abort()
+      throw err
+    } finally {
+      this.#cancelChunk = undefined
+    }
+  }
+
+  /**
+   * Stop accepting writes, wait for earlier writes, then publish the blob.
+   * On failure, request staging cleanup and propagate the original error.
+   */
   async finish(): Promise<BlobRef> {
-    if (this.#finished) {
-      throw new Error('BlobWriter is already finished')
+    this.#checkOpen()
+    this.#state = 'draining'
+    if (this.#tail) await this.#tail
+    this.#checkAborted()
+    this.#state = 'submitted'
+    try {
+      return await this.#runtime.call(
+        'blob_write_finish',
+        { upload_id: this.#uploadId },
+        this.#ctxId,
+      ) as BlobRef
+    } catch (err) {
+      await this.#discard()
+      throw err
     }
-    if (this.#aborted) {
-      throw new Error('BlobWriter has been aborted')
-    }
-    this.#finished = true
-    return await this.#runtime.call(
-      'blob_write_finish',
-      { upload_id: this.#uploadId },
-      this.#ctxId,
-    ) as BlobRef
   }
 
-  /** Abort the upload and release the host-side staging buffer. */
-  async abort(): Promise<void> {
-    if (this.#finished || this.#aborted) {
-      return
-    }
-    this.#aborted = true
+  /**
+   * Cancel pending writes and release staging. Aborting a waiting finish is
+   * possible until the finalization request has been sent to the host.
+   */
+  abort(): Promise<void> {
+    if (this.#state === 'submitted') return Promise.resolve()
+    return this.#discard()
+  }
+
+  #discard(): Promise<void> {
+    if (this.#cleanup) return this.#cleanup
+    this.#state = 'aborted'
+    this.#cancelChunk?.()
+    this.#cleanup = this.#abortUpload()
+    return this.#cleanup
+  }
+
+  async #abortUpload(): Promise<void> {
     try {
       await this.#runtime.call('blob_write_abort', { upload_id: this.#uploadId }, this.#ctxId)
     } catch {
@@ -226,6 +281,8 @@ export class BlobReader implements AsyncIterable<Uint8Array> {
   #offset = 0
   #done = false
   #closed = false
+  #tail: Promise<void> | undefined
+  #cancelRead: (() => void) | undefined
 
   /** @internal */
   constructor(
@@ -258,7 +315,7 @@ export class BlobReader implements AsyncIterable<Uint8Array> {
 
   /**
    * Read the next chunk of bytes, or `undefined` when EOF is reached or the
-   * reader has been closed.
+   * reader has been closed. Concurrent reads consume bytes in call order.
    */
   async read(maxLen?: number): Promise<Uint8Array | undefined> {
     if (this.#closed || this.#done) {
@@ -289,34 +346,62 @@ export class BlobReader implements AsyncIterable<Uint8Array> {
       this.#done = true
       return undefined
     }
-    const requested = maxLen !== undefined && Number.isInteger(maxLen) && maxLen > 0
-      ? Math.min(maxLen, this.#chunkLimit)
-      : this.#chunkLimit
-    const next = await this.#runtime.callRaw(
-      'blob_read_chunk',
-      { read_id: this.#readId, offset: this.#offset, max_len: requested },
-      this.#ctxId,
-    )
-    const chunk = new Uint8Array(
-      next.binary.buffer,
-      next.binary.byteOffset,
-      next.binary.byteLength,
-    )
-    this.#offset += chunk.byteLength
-    const meta = next.header?.value as { complete?: boolean } | undefined
-    if (meta?.complete || chunk.byteLength === 0 || this.#offset >= this.#totalLen) {
-      this.#done = true
+    // Reserve a turn before awaiting. The next offset depends on the actual
+    // reply length, and a failed request must leave that offset available.
+    const previous = this.#tail
+    let finish!: () => void
+    const finished = new Promise<void>(resolve => {
+      finish = resolve
+    })
+    this.#tail = finished
+    try {
+      if (previous) await previous
+      if (this.#closed || this.#done) return undefined
+
+      const requested = maxLen !== undefined && Number.isInteger(maxLen) && maxLen > 0
+        ? Math.min(maxLen, this.#chunkLimit)
+        : this.#chunkLimit
+      // close() can end this turn and unblock its successors even if the
+      // host never replies to the outstanding chunk request.
+      this.#cancelRead = finish
+      const next = await Promise.race([
+        this.#runtime.callRaw(
+          'blob_read_chunk',
+          { read_id: this.#readId, offset: this.#offset, max_len: requested },
+          this.#ctxId,
+        ),
+        finished,
+      ])
+      if (this.#closed || next === undefined) return undefined
+      const chunk = new Uint8Array(
+        next.binary.buffer,
+        next.binary.byteOffset,
+        next.binary.byteLength,
+      )
+      this.#offset += chunk.byteLength
+      const meta = next.header?.value as { complete?: boolean } | undefined
+      if (meta?.complete || chunk.byteLength === 0 || this.#offset >= this.#totalLen) {
+        this.#done = true
+      }
+      return chunk.byteLength > 0 ? chunk : undefined
+    } catch (err) {
+      if (this.#closed) return undefined
+      throw err
+    } finally {
+      this.#cancelRead = undefined
+      if (this.#tail === finished) this.#tail = undefined
+      finish()
     }
-    return chunk.byteLength > 0 ? chunk : undefined
   }
 
-  /** Release any remaining host-side streaming read state early. */
+  /** End pending reads with `undefined` and release the host-side read state. */
   async close(): Promise<void> {
     if (this.#closed) {
       return
     }
     this.#closed = true
     this.#initialChunk = undefined
+    this.#cancelRead?.()
     if (!this.#done && this.#readId !== undefined) {
       const readId = this.#readId
       this.#done = true

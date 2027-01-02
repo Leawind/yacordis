@@ -567,3 +567,237 @@ test('BlobWriter and BlobReader support chunking, slicing, early abort/close, an
   assert.ok(calls.includes('blob_read_abort'))
   assert.equal(await earlyReader.read(), undefined)
 })
+
+function pauseReply() {
+  let enter!: () => void
+  let release!: () => void
+  let fail!: (error: Error) => void
+  const started = new Promise<void>(resolve => {
+    enter = resolve
+  })
+  const gate = new Promise<void>((resolve, reject) => {
+    release = resolve
+    fail = reject
+  })
+  const wait = () => {
+    enter()
+    return gate
+  }
+  return { wait, started, release, fail }
+}
+
+async function pausedBlobWriter(blockAt: number | 'finish' = 1) {
+  const runtime = Object.assign(new MockRuntime(), { maxFrameBytes: () => 2048 })
+  const { wait, ...gate } = pauseReply()
+  const host = {
+    staging: true,
+    chunks: [] as Uint8Array[],
+    finishes: 0,
+    aborts: 0,
+    blob: new Uint8Array(0),
+  }
+  runtime.call = async (op, params, _ctxId, binary) => {
+    if (op === 'blob_write_begin') return { upload_id: 55 }
+    assert.equal(params.upload_id, 55)
+    if (op === 'blob_write_abort') {
+      host.aborts++
+      host.staging = false
+      return
+    }
+    assert.ok(host.staging, 'upload already retired')
+    if (op === 'blob_write_chunk') {
+      assert.ok(binary && binary.byteLength <= 1024)
+      host.chunks.push(binary.slice())
+      if (host.chunks.length === blockAt) await wait()
+      return
+    }
+    assert.equal(op, 'blob_write_finish')
+    host.finishes++
+    if (blockAt === 'finish') await wait()
+    host.staging = false
+    host.blob = new Uint8Array(Buffer.concat(host.chunks))
+    return { $blob: 1, len: host.blob.length }
+  }
+  const writer = await makeTestContext(runtime).openBlobWriter()
+  return { writer, host, ...gate }
+}
+
+test('BlobWriter appends complete writes in call order across chunk boundaries', async () => {
+  const { writer, host, started, release } = await pausedBlobWriter()
+  const a = new Uint8Array(2300).fill(1)
+  const b = new Uint8Array(1500).fill(2)
+  const writes = Promise.all([writer.write(a), writer.write(b)])
+  await started
+  assert.equal(host.chunks.length, 1)
+  assert.equal(writer.bytesWritten, 0)
+  release()
+  await writes
+  const ref = await writer.finish()
+  assert.deepEqual(host.chunks.map(chunk => chunk[0]), [1, 1, 1, 2, 2])
+  assert.deepEqual(host.blob, new Uint8Array([...a, ...b]))
+  assert.equal(ref.len, a.length + b.length)
+  assert.equal(writer.bytesWritten, ref.len)
+})
+
+test('BlobWriter.finish waits for accepted writes and rejects later submissions', async () => {
+  const { writer, host, started, release } = await pausedBlobWriter()
+  const writes = Promise.allSettled([writer.write(new Uint8Array(2049)), writer.write(Uint8Array.of(3))])
+  const finished = writer.finish()
+  await started
+  assert.equal(host.finishes, 0)
+  await assert.rejects(writer.write(Uint8Array.of(4)), /already finished/)
+  await assert.rejects(writer.finish(), /already finished/)
+  release()
+  const ref = await finished
+  assert.deepEqual((await writes).map(w => w.status), ['fulfilled', 'fulfilled'])
+  assert.equal(ref.len, 2050)
+  assert.equal(host.blob.at(-1), 3)
+  assert.equal(writer.bytesWritten, ref.len)
+  await writer.abort()
+  assert.equal(host.finishes, 1)
+  assert.equal(host.aborts, 0)
+})
+
+test('BlobWriter.abort cancels active and queued writes and a waiting finish before the chunk reply', async () => {
+  const { writer, host, started, release } = await pausedBlobWriter(2)
+  const write = writer.write(new Uint8Array(2500))
+  await started
+  assert.equal(writer.bytesWritten, 1024)
+  const pending = [write, writer.write(Uint8Array.of(3)), writer.finish()]
+  const stopped = Promise.all(pending.map(op => assert.rejects(op, /aborted/)))
+  await Promise.all([writer.abort(), writer.abort()])
+  await stopped
+  release()
+  await assert.rejects(writer.finish(), /aborted/)
+  assert.equal(writer.bytesWritten, 1024)
+  assert.equal(host.chunks.length, 2)
+  assert.equal(host.finishes, 0)
+  assert.equal(host.aborts, 1)
+  assert.equal(host.staging, false)
+})
+
+test('BlobWriter propagates a failed chunk instead of publishing a partial blob', async () => {
+  const { writer, host, started, fail } = await pausedBlobWriter(2)
+  const error = new Error('chunk unavailable')
+  const pending = [writer.write(new Uint8Array(2500)), writer.write(Uint8Array.of(3)), writer.finish()]
+  const rejected = Promise.all(pending.map(op => assert.rejects(op, err => err === error)))
+  await started
+  fail(error)
+  await rejected
+  assert.equal(writer.bytesWritten, 1024)
+  assert.equal(host.chunks.length, 2)
+  assert.equal(host.finishes, 0)
+  assert.equal(host.aborts, 1)
+  assert.equal(host.staging, false)
+})
+
+test('BlobWriter releases staging when finish fails before consuming the upload', async () => {
+  const error = new Error('finish unavailable')
+  const { writer, host, started, fail } = await pausedBlobWriter('finish')
+  await writer.write(Uint8Array.of(1, 2))
+  const finished = writer.finish()
+  await started
+  fail(error)
+  await assert.rejects(finished, err => err === error)
+  assert.equal(host.staging, false)
+  await writer.abort()
+  assert.equal(host.aborts, 1)
+  await assert.rejects(writer.write(Uint8Array.of(3)), /aborted/)
+})
+
+test('BlobWriter.abort does not revoke a submitted finish', async () => {
+  const { writer, host, started, release } = await pausedBlobWriter('finish')
+  await writer.write(Uint8Array.of(5))
+  const finished = writer.finish()
+  await started
+  await writer.abort()
+  release()
+  assert.deepEqual(await finished, { $blob: 1, len: 1 })
+  assert.equal(host.aborts, 0)
+})
+
+async function pausedBlobReader() {
+  const runtime = new MockRuntime()
+  const data = Uint8Array.of(0, 1, 2, 3, 4, 5, 6, 7, 8)
+  const offsets: number[] = []
+  const aborts: number[] = []
+  const reads = new Set([77])
+  const { wait, ...gate } = pauseReply()
+  runtime.callRaw = async (op, params) => {
+    if (op === 'blob_read') {
+      return {
+        header: { value: { found: true, len: data.length, complete: false, read_id: 77 } },
+        binary: data.subarray(0, 2),
+      }
+    }
+    assert.equal(op, 'blob_read_chunk')
+    const id = Number(params.read_id)
+    assert.ok(reads.has(id))
+    const offset = Number(params.offset)
+    offsets.push(offset)
+    const binary = data.subarray(offset, offset + Number(params.max_len))
+    const complete = offset + binary.length === data.length
+    if (complete) reads.delete(id)
+    if (offsets.length === 1) await wait()
+    return { header: { value: { complete } }, binary }
+  }
+  runtime.call = async (op, params) => {
+    assert.equal(op, 'blob_read_abort')
+    const id = Number(params.read_id)
+    aborts.push(id)
+    reads.delete(id)
+  }
+  const reader = await makeTestContext(runtime).openBlobReader({ $blob: 1, len: data.length })
+  assert.ok(reader)
+  assert.deepEqual(await reader.read(), data.subarray(0, 2))
+  return { reader, ...gate, offsets, aborts, reads }
+}
+
+test('BlobReader assigns successive chunks to concurrent reads in call order', async () => {
+  const { reader, started, release, offsets, aborts, reads } = await pausedBlobReader()
+  const pair = Promise.all([reader.read(2), reader.read(3)])
+  await started
+  assert.deepEqual(offsets, [2])
+  assert.equal(reader.bytesRead, 2)
+  release()
+  const chunks = await pair
+  assert.deepEqual(offsets, [2, 4])
+  assert.deepEqual(chunks, [Uint8Array.of(2, 3), Uint8Array.of(4, 5, 6)])
+  assert.equal(reader.bytesRead, 7)
+  assert.deepEqual(await Promise.all([reader.read(3), reader.read(3)]), [Uint8Array.of(7, 8), undefined])
+  assert.deepEqual(offsets, [2, 4, 7])
+  assert.equal(reader.bytesRead, reader.totalLength)
+  await reader.close()
+  assert.deepEqual(aborts, [])
+  assert.equal(reads.size, 0)
+})
+
+test('BlobReader.close ends active and queued reads before the host replies', async () => {
+  const { reader, started, release, offsets, aborts, reads } = await pausedBlobReader()
+  const pending = Promise.all([reader.read(2), reader.read(3)])
+  await started
+  await reader.close()
+  assert.deepEqual(await pending, [undefined, undefined])
+  assert.equal(reads.size, 0)
+  release()
+  await reader.close()
+  assert.equal(await reader.read(), undefined)
+  assert.equal(reader.bytesRead, 2)
+  assert.deepEqual(offsets, [2])
+  assert.deepEqual(aborts, [77])
+})
+
+test('BlobReader retries the same offset on the next queued read after a failed request', async () => {
+  const { reader, started, fail, offsets, aborts, reads } = await pausedBlobReader()
+  const first = reader.read(2)
+  const second = reader.read(3)
+  await started
+  fail(new Error('chunk unavailable'))
+  await assert.rejects(first, /chunk unavailable/)
+  assert.deepEqual(await second, Uint8Array.of(2, 3, 4))
+  assert.deepEqual(offsets, [2, 2])
+  assert.equal(reader.bytesRead, 5)
+  await reader.close()
+  assert.deepEqual(aborts, [77])
+  assert.equal(reads.size, 0)
+})

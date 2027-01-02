@@ -2397,6 +2397,70 @@ export function apply(ctx) {
 }
 
 #[test]
+fn concurrent_blob_writes_preserve_all_bytes_even_with_an_immediate_finish() {
+    let _blob_guard = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempPluginDir::new("concurrent_blob_writes");
+    let entry = dir.write(
+        "write.mjs",
+        r#"
+export function apply(ctx) {
+  ctx.on('upload', async ({ first, second, immediate }) => {
+    const writer = await ctx.openBlobWriter()
+    const pending = Promise.allSettled([
+      writer.write(new Uint8Array(first).fill(11)),
+      writer.write(new Uint8Array(second).fill(22)),
+    ])
+    if (!immediate) await pending
+    const blob = await writer.finish()
+    const ok = (await pending).every(write => write.status === 'fulfilled')
+    return { blob, ok, written: writer.bytesWritten }
+  })
+  ctx.on('abort-upload', async () => {
+    const writer = await ctx.openBlobWriter()
+    await writer.write(Uint8Array.of(1))
+    const pending = Promise.allSettled([
+      writer.write(new Uint8Array(200 * 1024)),
+      writer.write(Uint8Array.of(2)),
+      writer.finish(),
+    ])
+    await writer.abort()
+    const stopped = (await pending).every(op => op.status === 'rejected')
+    return { stopped, written: writer.bytesWritten }
+  })
+}
+"#,
+    );
+    let mut opts = NodeOptions::default();
+    opts.ipc.max_frame_bytes = 128 * 1024;
+    let ctx = Context::new();
+    let host = NodeLoader::load_with_options(&entry, &opts).unwrap();
+    let fiber = host.install(&ctx, Value::Null).unwrap();
+    let first = 131_101;
+    let second = 70_003;
+    let mut expected = vec![11u8; first];
+    expected.resize(first + second, 22);
+    for immediate in [false, true] {
+        let args = json!({ "first": first, "second": second, "immediate": immediate });
+        let reply = block_on(ctx.serial("upload", &args)).expect("upload reply");
+        let blob = blobs::take(&reply["blob"]).expect("returned upload");
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(reply["written"], json!(expected.len()));
+        assert_eq!(blob.len(), expected.len());
+        assert!(
+            blob.as_slice() == expected.as_slice(),
+            "interleaved upload with immediate={immediate}"
+        );
+    }
+    assert_eq!(
+        block_on(ctx.serial("abort-upload", &Value::Null)),
+        Some(json!({ "stopped": true, "written": 1 }))
+    );
+    fiber.dispose();
+    host.unload().unwrap();
+    assert_eq!(yacordis_loader::live_blobs(), 0);
+}
+
+#[test]
 fn streaming_blob_reader_and_writer_with_early_close_zero_leak() {
     let _blob_guard = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempPluginDir::new("streaming_blob");
@@ -2410,7 +2474,7 @@ export function apply(ctx) {
     if (!reader) return { ok: false }
     const writer = await ctx.openBlobWriter()
     let chunks = 0
-    for await (const chunk of reader) {
+    const transform = async chunk => {
       chunks++
       const out = new Uint8Array(chunk.byteLength)
       for (let i = 0; i < chunk.byteLength; i++) {
@@ -2418,6 +2482,10 @@ export function apply(ctx) {
       }
       await writer.write(out)
     }
+    await transform(await reader.read())
+    const pair = await Promise.all([reader.read(2), reader.read(2)])
+    for (const chunk of pair) await transform(chunk)
+    for await (const chunk of reader) await transform(chunk)
     const ref = await writer.finish()
     return {
       ok: true,
@@ -2432,12 +2500,14 @@ export function apply(ctx) {
   ctx.on('stream/abort', async (args) => {
     const reader = await ctx.openBlobReader(args.blob)
     const first = await reader.read()
+    const pending = Promise.all([reader.read(2), reader.read(2)])
     await reader.close()
+    const stopped = (await pending).every(chunk => chunk === undefined)
 
     const writer = await ctx.openBlobWriter()
     await writer.write(new Uint8Array(200 * 1024))
     await writer.abort()
-    return { ok: true, firstLen: first ? first.byteLength : 0 }
+    return { ok: stopped, firstLen: first.byteLength, bytesRead: reader.bytesRead }
   })
 }
 "#,
@@ -2478,9 +2548,15 @@ export function apply(ctx) {
             .expect("stream/abort reply");
         assert_eq!(abort_reply["ok"], json!(true));
         assert!(abort_reply["firstLen"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(abort_reply["bytesRead"], abort_reply["firstLen"]);
 
         drop(returned);
         drop(host_blob);
+        assert_eq!(
+            yacordis_loader::live_blobs(),
+            0,
+            "read still pinned before disposal"
+        );
         fiber.dispose_async().await;
         host.unload_async().await.expect("unload streaming host");
         assert_eq!(yacordis_loader::live_blobs(), 0);
