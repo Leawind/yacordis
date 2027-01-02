@@ -17,6 +17,8 @@ use std::time::Duration;
 
 mod memory;
 pub use memory::{MemoryMonitor, NodeMemoryUsage};
+mod supervisor;
+pub use supervisor::{NodeSupervisor, RestartPolicy, SupervisedPlugin, SupervisorState};
 
 pub use yacordis_ipc::{
     DisconnectCallback, DisconnectInfo, IpcComponentHost, IpcError, IpcModuleComponent, IpcOptions,
