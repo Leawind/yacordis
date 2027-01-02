@@ -1,21 +1,20 @@
 # yacordis-component-api
 
-Stable C-ABI (v11) boundary for writing prebuilt `cdylib` components loaded by [`yacordis-loader`](https://crates.io/crates/yacordis-loader).
+Build a Rust `cdylib` for [yacordis-loader](https://crates.io/crates/yacordis-loader). The host and component must use the same ABI version. Rebuild older components for ABI v11.
 
-Rebuild older binaries for ABI v11. Declare every service name in `provides()` and publish its value with `ctx.set`. An undeclared write fails.
+## Export a component
 
-## Setup
+Add these entries to `Cargo.toml`.
 
 ```toml
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-yacordis-component-api = "0.3"
-serde_json = "1"
+yacordis-component-api = "0.4"
 ```
 
-## Usage
+In `src/lib.rs`, declare the services the component owns and publish their values in `apply`.
 
 ```rust
 use yacordis_component_api::prelude::*;
@@ -23,43 +22,24 @@ use yacordis_component_api::prelude::*;
 struct Greeter;
 
 impl Component for Greeter {
-    fn name(&self) -> Option<&str> {
-        Some("greeter")
-    }
-    fn inject(&self) -> Inject {
-        Inject::required(&["database"])
-    }
     fn provides(&self) -> Vec<String> {
-        vec!["greeter".to_owned()]
+        vec!["greeter".into()]
     }
+
     fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
-        let greeting = config["greeting"].as_str().unwrap_or("hello").to_owned();
+        let greeting = config["greeting"].as_str().unwrap_or("hello");
         ctx.set("greeter", json!({ "greeting": greeting }))
-            .map_err(ComponentError::new)?;
-        ctx.on("greet", move |_, args| {
-            Some(serde_json::json!({ "text": format!("{greeting}, {}!", args["who"]) }))
-        })
-        .map_err(ComponentError::new)?;
-        Ok(())
+            .map_err(ComponentError::new)
     }
 }
 
 register_component!(Greeter);
 ```
 
-For a child provider, use `ctx.provide(&["name"], body)` or `ctx.inject_provide(inject, &["name"], body)` and call `set` on the child's context. The host reserves all names together before running the body.
+Run `cargo build --release`. For an asynchronous component, implement `AsyncComponent` and export it with `register_async_component!`.
 
-For asynchronous components, implement `AsyncComponent` and export via `register_async_component!`.
+Use `inject()` for dependencies. To give a service an independent lifetime, create a child with `ctx.provide` or `ctx.inject_provide` and publish through the child's context.
 
 ## Event contexts
 
-In guest `on`, `once` and `on_async` listeners, `ctx` retains the registering component's services and effects. Use `ctx.caller()` to read services from the context that dispatched this particular event.
-
-```rust
-ctx.on("request", |ctx, _| {
-    let caller = ctx.caller()?;
-    Some(json!({ "local": ctx.get("config"), "remote": caller.get("config") }))
-}).map_err(ComponentError::new)?;
-```
-
-The caller view supports only `get` and `has`. It stays valid across awaits in the listener. After return or cancellation, saved copies read `None` or `false`. A nested listener gets a fresh caller on each dispatch. Work completion callbacks receive the registering context without a caller.
+Listeners receive the registering component's context. During `on`, `once` or `on_async`, use `ctx.caller()` to read the dispatcher's services with `get` or `has`. This view survives `await` and expires on return or cancellation. Effects registered inside the listener belong to the receiving component.

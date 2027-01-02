@@ -1,21 +1,15 @@
 # yacordis-logger
 
-Leveled logging service with pluggable sinks and fiber-scoped overrides for [`yacordis`](https://crates.io/crates/yacordis).
-
-## Install
-
-```bash
-cargo add yacordis-logger
-```
-
-## Usage
+Add leveled logging, custom sinks and per-fiber overrides with `cargo add yacordis yacordis-logger`.
 
 ```rust
-use serde_json::json;
-use yacordis::Context;
+use yacordis::{Context, CordisError, serde_json::Value};
 use yacordis_logger::{LoggerComponent, LoggerContextExt};
 
-let ctx = Context::new();
-ctx.component(LoggerComponent, json!(null))?;
-ctx.log_info("started");
+fn main() -> Result<(), CordisError> {
+    let ctx = Context::new();
+    ctx.component(LoggerComponent, Value::Null)?;
+    ctx.log_info("started");
+    Ok(())
+}
 ```

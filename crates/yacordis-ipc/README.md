@@ -1,29 +1,49 @@
 # yacordis-ipc
 
-Language-agnostic out-of-process component host and length-prefixed JSON + binary wire protocol for [`yacordis`](https://crates.io/crates/yacordis).
+Host [YACordis](https://crates.io/crates/yacordis) components in a subprocess with `IpcComponentHost::spawn`. For Node.js and TypeScript, use [yacordis-node](https://crates.io/crates/yacordis-node).
 
-This crate powers [`yacordis-node`](https://crates.io/crates/yacordis-node) and serves as the extension layer for integrating other external language runtimes with the same lifecycle, effect scoping, blob interop, and unload-verification contract as native components.
+## Timeouts
 
-## Protocol v2 service ownership
+| `IpcOptions` field | Applies to                        | Default |
+| ------------------ | --------------------------------- | ------- |
+| `startup_timeout`  | Connection and handshake together | 15 s    |
+| `call_timeout`     | Invocations and module imports    | `None`  |
+| `disposer_timeout` | Each guest disposer               | 5 s     |
+| `shutdown_timeout` | Waiting for `bye` or disconnect   | 5 s     |
 
-The manifest in `hello`, `load_module_reply` and each child `component` request declares a `provides` array of service names. The host reserves the entire list in the installation context's isolation group before calling `apply`. A conflicting component remains pending until the owner releases its reservation.
+With `call_timeout: None`, invocations have no deadline and imports time out after 30 seconds. Zero allows no waiting. A duration beyond the platform's monotonic clock range, including `Duration::MAX`, sets no deadline. Replies, cancellation and disconnection still end pending calls.
 
-Use the `set` host call with `{ "name": "cache", "value": { "limit": 64 } }` to publish or replace a value. For RPC, include `rpc_callback_id` in the same request and the event name in `value.$rpc.event`. The host registers the endpoint after checking ownership and retires it with the value. The host rejects writes outside the current fiber's declarations, including writes through a different isolation group. Install a child with its own manifest to publish a service in a derived context.
+## Protocol v2
 
-## RPC arguments
+Each frame starts with two big-endian `u32` lengths for the total payload and the UTF-8 JSON header. Optional binary data follows the header.
 
-Use `call_rpc_positional` for a method with positional arguments. Send the service name, method and an `args` array in one request. For example, `{ "service": "demo", "method": "capture", "args": [[1, 2]] }` passes one array. The host selects the current publication once. An event-backed endpoint receives the argument list intact. A native endpoint receives a single JSON payload, with zero arguments mapped to `null`, one to its value and multiple to an array.
+### Services and isolation
 
-Use `call_rpc` for an already encoded JSON payload. This operation forwards the payload unchanged. A host that lacks `call_rpc_positional` rejects the new operation. Do not retry it as a raw call because that can change the argument count.
+Declare `provides` in the manifest of `hello`, `load_module_reply` and child `component` requests. The host reserves all names together before `apply`. A conflict leaves the fiber pending.
 
-## Isolation groups
+Use `set` with `name` and `value`. For RPC, include `rpc_callback_id` and `value.$rpc.event` in the same request. Replacing the value retires the old endpoint. Only the owning fiber may publish in its isolation group.
 
-The `isolate` host call derives a context for one service. For example, `{ "name": "cache", "new_ctx_id": 2, "label_id": 0 }` selects group `0` for `cache` in this session. Omit `label_id` to create a fresh group on every call. Use a fresh, positive even `new_ctx_id` for each derived context.
+To create a provider in a different group, derive a context with `isolate` and install a child there. Supply the service `name` and a fresh positive even `new_ctx_id`. Omit `label_id` for a private group. Reuse a `u32` label for the same service to share it across modules and restarts within one session. Allocate new labels monotonically because derived contexts can outlive guest labels.
 
-An explicit `label_id` must be an unsigned 32-bit integer. The same service name and ID select the same group across modules and component restarts within one session. Each session has a disjoint range of host labels. Allocate IDs monotonically because a context can outlive its guest label. No registration or release message is needed.
+### RPC arguments
 
-## Callback contexts
+- `call_rpc_positional` takes `service`, `method` and an `args` array. For example, `[[1, 2]]` passes one array. Event-backed endpoints receive the full argument list. Native endpoints receive `null` for zero arguments, the value for one and an array for several.
+- `call_rpc` forwards a pre-encoded payload unchanged. Retrying a rejected positional call this way can change its argument count.
 
-For listeners, middleware and event-backed RPC, `invoke.ctx_id` identifies the registration context and `invoke.caller_ctx_id` identifies the dispatch context. Each dispatch gets its own caller ID. Keep that binding local to its invocation, including when awaiting nested calls.
+### Callback contexts
 
-The host releases caller IDs and derived contexts at the end of the invocation unless the guest registers callbacks through them. Those callbacks keep their registration context alive until disposal. The host refuses to unload while registrations on another fiber still need the worker, even after the registering component has stopped.
+For listeners, middleware and event-backed RPC, `invoke.ctx_id` identifies the registration context and `invoke.caller_ctx_id` identifies the dispatcher. Keep caller IDs local to each invocation across awaits. Registrations through a caller or its derived contexts retain that context until disposal and can block worker unload.
+
+`invoke_result` ends the frame. If a nested host call is still suspended, the host keeps the result and sends `cancel` for that frame. Reject any outstanding requests for its `frame_id`. Background calls use `frame_id: 0` and continue independently.
+
+Once the host flushes a `blob_write_begin` or chunked `blob_read` reply, its stream can be used across frames in the same execution. Cancelling the opening frame leaves that stream open. Finish or abort it when done.
+
+## Replacement and disconnects
+
+Each accepted replacement transfers one fiber to the new session, even if the new body fails. Rejected or untouched fibers stay with the source. Cancelling a batch preserves completed transfers. `replace_in_async` accepts pending dependencies and reports disposal or supersession as errors.
+
+A disconnect releases waiting calls and imports, revokes guest callbacks and requests disposal of fibers still owned by that session. Newer bindings, caller-owned JSON values and unrelated fibers survive.
+
+Before `on_disconnect` runs, `disconnect_info()` records the launcher PID, available exit status, reason, up to 64 KiB of stderr and a best-effort OOM hint. Treat guest output as untrusted and potentially sensitive. Intentional shutdown produces no crash report.
+
+Drop imported module handles and dispose caller registrations before `unload()` or `unload_async()`. If unload is refused, release the reported resources and retry.

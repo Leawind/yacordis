@@ -1,45 +1,40 @@
 # @yacordis/sdk
 
-TypeScript/Node.js SDK for [yacordis](https://github.com/Leawind/yacordis) out-of-process components.
-
-## Install
-
-[`yacordis-node`](https://crates.io/crates/yacordis-node) injects [`@yacordis/sdk`](https://www.npmjs.com/package/@yacordis/sdk) at runtime. Install the package for TypeScript types and autocomplete.
+Write components for [yacordis-node](https://crates.io/crates/yacordis-node). The runner supplies the SDK at runtime. Install it locally for TypeScript types and editor support.
 
 ```bash
 npm install -D @yacordis/sdk
 ```
 
-## Usage
+## Publish a service
+
+Save this component as `greeter.mts`.
 
 ```ts
 import { defineComponent } from '@yacordis/sdk'
 
 export default defineComponent({
   name: 'greeter',
-  inject: ['database'],
   provides: ['greeter'],
-  apply(ctx, config: { greeting?: string }) {
-    ctx.setRpc('greeter', {
-      async greet(user: string) {
-        return `${config.greeting ?? 'hello'}, ${user}`
+  async apply(ctx, config: { greeting?: string }) {
+    await ctx.setRpc('greeter', {
+      greet(user: string) {
+        return `${config.greeting ?? 'Hello'}, ${user}`
       },
     })
   },
 })
 ```
 
-Declare every service in `provides`. The host reserves all names in the component's isolation group before running `apply`. If another fiber owns a name, the component waits until that fiber releases it. A reservation survives a restart. An active provider satisfies a name-only injection even if it has not assigned the service yet. In that case `await ctx.get(name)` returns `undefined` and `await ctx.has(name)` returns `false`. To guarantee a value at startup, publish it with `ctx.set` or `ctx.setRpc` before `apply` completes.
+Declare every service in `provides`. The host reserves all names together in the component's isolation group. A conflict delays activation until the owner releases the name. Reservations survive restarts. The host checks ownership even for unawaited writes.
 
-`ctx.setRpc` publishes the handler and its metadata in a single write. Replacing the service with `ctx.setRpc` or `ctx.set` releases its previous RPC handler. Clients can keep the same `ctx.service('greeter')` proxy across RPC replacements.
+Use `ctx.set` for JSON and `ctx.setRpc` for methods. Publish before `apply` finishes if dependents need a value immediately. An active provider satisfies a name-only `inject` even when `get` still returns `undefined` and `has` returns `false`.
 
-`ctx.service(name)` sends each method's argument list in one `call_rpc_positional` request. A single array or `null` stays one argument when a service switches between Node and native implementations. Use the matching host and runner. For a pre-encoded payload, `ctx.callRpc(name, method, payload)` still uses `call_rpc`.
+A client can call `await ctx.service('greeter').greet('Ada')`. The proxy resolves the current endpoint on each call and preserves positional arguments, including a single array or `null`. Use `ctx.callRpc(name, method, payload)` for a pre-encoded payload. Reassigning the service retires the previous handler.
 
-The host rejects writes through an undeclared or differently isolated context. Even unawaited writes are checked before the enclosing callback completes.
+## Share an isolated service
 
-## Sharing an isolated service
-
-`ctx.isolate('cache')` creates a fresh group each time. To share just one service between branches, pass the same symbol in both places. Install a child component in the derived context to own the declaration. Disposing that child withdraws the value from both branches.
+Inside `apply`, pass the same symbol to share one service across branches. Omitting the symbol creates a fresh group.
 
 ```ts
 const group = Symbol('tenant')
@@ -55,11 +50,11 @@ const cache = await reader.get('cache') // { limit: 64 }
 await provider.dispose()
 ```
 
-Two calls to `Symbol('tenant')` create distinct groups. Keep the symbol at module scope to reuse it across component restarts. Modules in the same worker can import the same symbol or use `Symbol.for('tenant')`. Each worker has its own namespace, even for registered symbols. Prefer `Symbol()` for short-lived groups because the JavaScript registry keeps `Symbol.for` keys alive.
+Keep the symbol at module scope to reuse it after a component restart. Modules in one worker can share a symbol by import or via `Symbol.for`. Workers have separate namespaces.
 
 ## Event callers
 
-The context captured at registration keeps its service bindings. The listener's second argument and `ctx.caller` both refer to the context that dispatched the event. Middleware receives it as the third argument, and RPC methods receive it as `this.caller`.
+The captured `ctx` belongs to the listener. The second argument and `ctx.caller` identify the dispatcher. Middleware receives the caller as its third argument and RPC methods as `this.caller`.
 
 ```ts
 ctx.on('describe', async (_, caller) => ({
@@ -68,13 +63,13 @@ ctx.on('describe', async (_, caller) => ({
 }))
 ```
 
-`ctx.caller` follows the current invocation across `await`, including nested and concurrent calls. A background task running after the callback finishes sees `undefined`. Use middleware's `next` only within its original invocation.
+`ctx.caller` follows the invocation across `await` and becomes `undefined` when it ends. Use middleware's `next` only during its invocation. Registering an effect through `caller` or a context derived from it attaches the effect to the dispatcher's fiber. Dispose these registrations or their owner before unloading the worker.
 
-Registering a listener or effect through `caller` or `caller.isolate(...)` attaches it to the dispatcher's fiber. Its captured context remains usable for that registration's lifetime. Avoid saving a caller for unrelated later work. A caller-owned registration can outlive the component that created it. Dispose it or its owning fiber before unloading the worker.
+Await an RPC if the listener needs it to finish. Returning while the RPC is suspended cancels the call and rejects its promise. A timer that starts an RPC through `ctx` after the listener returns runs independently.
 
 ## Type declarations
 
-Augment `Services` and `Events` for end-to-end type inference.
+Augment `Services` and `Events` in a TypeScript module for typed clients and listeners.
 
 ```ts
 declare module '@yacordis/sdk' {

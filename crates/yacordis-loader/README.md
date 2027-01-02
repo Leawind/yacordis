@@ -1,38 +1,30 @@
 # yacordis-loader
 
-Dynamic `cdylib` component loader for [`yacordis`](https://crates.io/crates/yacordis) with hot replacement and verified unloading (ABI v11).
+Load trusted Rust `cdylib` components into a running [YACordis](https://crates.io/crates/yacordis) host. Build the library with [yacordis-component-api](https://crates.io/crates/yacordis-component-api) and a matching ABI.
 
-Rebuild older binaries against the matching component API. The loader checks the exported ABI version before reading a manifest. Root and child manifests must include `inject.required`, `inject.optional` and `provides` arrays. The host accepts `set` only for names reserved by the calling fiber.
-
-Guest event listeners keep their registration context. During each `on`, `once` or `on_async` invocation, `ctx.caller()` exposes the dispatcher's service view through `get` and `has`. The host revokes that view on return or cancellation. Effects and callbacks registered inside the listener belong to the receiving component and are tracked by its library's unload gate.
-
-## Install
-
-```bash
-cargo add yacordis-loader
-```
-
-Enable the optional `download` feature to load prebuilt component binaries from URLs.
-
-## Usage
+Run `cargo add yacordis yacordis-loader`. Pass the path to the compiled [Greeter example](../yacordis-component-api/README.md#export-a-component) as the first argument.
 
 ```rust
-use std::sync::Arc;
-use serde_json::json;
-use yacordis::Context;
+use yacordis::{Context, serde_json::json};
 use yacordis_loader::Loader;
 
-let ctx = Context::new();
-ctx.provide(&["database"], |c| {
-    c.set("database", Arc::new(json!({ "uri": "pg://host/test" })))?;
-    Ok(())
-})?;
-let component = Loader::load_file("./greeter.so")?;
-let handle = component.install(&ctx, json!({ "greeting": "hello" }))?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = Context::new();
+    let path = std::env::args_os().nth(1).expect("missing library path");
+    let library = Loader::load_file(path)?;
+    let fiber = library.install(&ctx, json!({ "greeting": "hello" }))?;
+    assert!(ctx.has("greeter"));
 
-handle.update(json!({ "greeting": "hola" }))?;
-handle.dispose();
-component.unload()?;
+    fiber.dispose();
+    library.unload()?;
+    Ok(())
+}
 ```
 
-Author `cdylib` components against [`yacordis-component-api`](https://crates.io/crates/yacordis-component-api).
+Use `Loader::load_materialized` to load a copy while rebuilding the original file. The `download` feature enables loading from URLs.
+
+## Replacement and unload
+
+`replace_in_async` transfers ownership one fiber at a time in the selected runtime. A rejected declaration leaves the fiber with the source. An accepted replacement belongs to the target even if its body fails. Cancellation preserves committed changes. Check both libraries with `audit().live_fibers`, which includes pending and failed fibers across all contexts.
+
+Dispose remaining fibers and release external adapters before calling `unload` or `unload_async`. Even with zero live fibers, a disposer, captured listener, call, future or waker can keep the source library mapped. On `UnloadError::InFlight`, let that work finish and retry. The target can continue serving its own fibers independently.
