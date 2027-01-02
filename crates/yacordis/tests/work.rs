@@ -2,6 +2,8 @@
 //! plumbing — registered as effects, drained (cancel + join) before
 //! rollback, completion delivered as framework-initiated calls.
 
+mod support;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context as TaskContext, Poll, Waker};
@@ -18,6 +20,126 @@ fn outcome_tag(outcome: &WorkOutcome) -> &'static str {
         WorkOutcome::Failed(_) => "failed",
         WorkOutcome::Panicked(_) => "panicked",
     }
+}
+
+#[test]
+fn expired_context_isolates_callback_capture_drop_panic() {
+    check_expired_completion(true, false);
+}
+
+#[test]
+fn expired_context_isolates_result_drop_panic() {
+    check_expired_completion(false, true);
+}
+
+#[test]
+fn expired_context_isolates_both_completion_drop_panics() {
+    if support::in_panic_subprocess("expired_context_isolates_both_completion_drop_panics") {
+        check_expired_completion(true, true);
+    }
+}
+
+fn check_expired_completion(callback_panics: bool, result_panics: bool) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::OnceLock;
+
+    // Hold both kinds of work until their context is gone. Run each task
+    // directly so the default executor cannot mask an escaping panic.
+    struct Host(mpsc::Sender<Box<dyn FnOnce() + Send>>);
+    impl WorkExecutor for Host {
+        fn spawn_blocking(&self, task: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+            self.0.send(task).unwrap();
+            Ok(())
+        }
+        fn spawn_future(
+            &self,
+            _: u64,
+            _: Arc<AtomicBool>,
+            mut task: BoxFuture<'static, ()>,
+        ) -> std::io::Result<()> {
+            self.spawn_blocking(Box::new(move || {
+                assert!(
+                    task.as_mut()
+                        .poll(&mut TaskContext::from_waker(Waker::noop()))
+                        .is_ready()
+                );
+            }))
+        }
+    }
+
+    struct Probe {
+        name: &'static str,
+        panics: bool,
+        handle: Arc<OnceLock<WorkHandle>>,
+        trace: mpsc::Sender<(&'static str, bool, bool)>,
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let finished = self.handle.get().unwrap().is_finished();
+            let _ = self.trace.send((self.name, finished, thread::panicking()));
+            if self.panics {
+                panic!("{} drop failed", self.name);
+            }
+        }
+    }
+
+    let (queue, tasks) = mpsc::channel();
+    let host = Arc::new(Host(queue));
+    for asynchronous in [true, false] {
+        let ctx = Context::with_executor(host.clone());
+        let owner = ctx.fiber();
+        let handle = Arc::new(OnceLock::new());
+        let (trace, steps) = mpsc::channel();
+        let probe = |name, panics| Probe {
+            name,
+            panics,
+            handle: handle.clone(),
+            trace: trace.clone(),
+        };
+        let capture = probe("callback", callback_panics);
+        let result = probe("result", result_panics);
+        let callback = move |_: &Context, _: WorkOutcome<Probe>| {
+            trace.send(("invoked", false, false)).unwrap();
+            drop(capture);
+        };
+        let work = if asynchronous {
+            ctx.spawn_future_typed("async", async move { Ok(result) }, callback)
+        } else {
+            ctx.run_blocking_typed("blocking", move |_| Ok(result), callback)
+        }
+        .unwrap();
+        assert!(handle.set(work).is_ok());
+        let task = tasks.try_recv().unwrap();
+        drop(ctx);
+        assert!(owner.is_disposed());
+        assert!(!handle.get().unwrap().is_finished());
+
+        let completion = catch_unwind(AssertUnwindSafe(task));
+        assert!(
+            handle.get().unwrap().is_finished(),
+            "unfinished work, async = {asynchronous}"
+        );
+        assert!(
+            completion.is_ok(),
+            "panic reached the executor, async = {asynchronous}"
+        );
+        assert_eq!(
+            steps.try_iter().collect::<Vec<_>>(),
+            [("callback", false, false), ("result", false, false)],
+            "discard each value once, before completion and outside unwinding"
+        );
+    }
+
+    let live = Context::with_executor(host);
+    let (send, delivered) = mpsc::channel();
+    let next = live
+        .spawn_future_typed("next", std::future::ready(Ok(7u32)), move |_, outcome| {
+            send.send(outcome).unwrap();
+        })
+        .unwrap();
+    tasks.try_recv().unwrap()();
+    assert!(matches!(delivered.try_recv(), Ok(WorkOutcome::Done(7))));
+    assert!(next.is_finished());
 }
 
 #[test]
@@ -426,6 +548,13 @@ fn double_wake_delivers_exactly_one_completion() {
     worker.dispose();
 }
 
+struct PanickingDrop;
+impl Drop for PanickingDrop {
+    fn drop(&mut self) {
+        panic!("task drop failed");
+    }
+}
+
 #[test]
 fn abort_before_first_poll_never_runs_the_future() {
     let ctx = Context::new();
@@ -445,7 +574,7 @@ fn abort_before_first_poll_never_runs_the_future() {
     .expect("occupy executor");
     entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-    let (tx, rx) = mpsc::channel::<&'static str>();
+    let (tx, rx) = mpsc::channel();
     let polls = Arc::new(AtomicUsize::new(0));
 
     let worker = ctx
@@ -455,12 +584,14 @@ fn abort_before_first_poll_never_runs_the_future() {
                 move |ctx: &Context, _: &Value| -> ComponentResult {
                     let polls_for_future = polls_body.clone();
                     let tx = tx.clone();
+                    let guard = PanickingDrop;
                     let fut = std::future::poll_fn(move |_: &mut TaskContext<'_>| {
+                        let _keep_alive = &guard;
                         polls_for_future.fetch_add(1, Ordering::SeqCst);
                         Poll::Pending::<Result<Value, ComponentError>>
                     });
                     let handle = ctx.spawn_future("never-polled", fut, move |_, outcome| {
-                        let _ = tx.send(outcome_tag(&outcome));
+                        let _ = tx.send((outcome_tag(&outcome), thread::panicking()));
                     })?;
                     handle.cancel();
                     Ok(())
@@ -471,13 +602,37 @@ fn abort_before_first_poll_never_runs_the_future() {
         .expect("install worker");
 
     release_tx.send(()).unwrap();
-    assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok("cancelled"));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)),
+        Ok(("cancelled", false))
+    );
     assert_eq!(
         polls.load(Ordering::SeqCst),
         0,
         "an aborted-before-first-poll future must never run"
     );
     worker.dispose();
+}
+
+#[test]
+fn spawn_isolates_a_task_that_panics_in_poll_and_drop() {
+    if !support::in_panic_subprocess("spawn_isolates_a_task_that_panics_in_poll_and_drop") {
+        return;
+    }
+
+    let ctx = Context::new();
+    let guard = PanickingDrop;
+    let task = std::future::poll_fn(move |_| {
+        let _keep_alive = &guard;
+        panic!("task poll failed");
+    });
+    let handle = ctx.spawn("broken task", task).unwrap();
+    // The default executor runs queued futures on one thread.
+    let (send, done) = mpsc::channel();
+    ctx.spawn("next task", async move { send.send(()).unwrap() })
+        .unwrap();
+    done.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(handle.is_finished());
 }
 
 #[test]

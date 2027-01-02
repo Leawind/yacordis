@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::async_rt::{AsyncSignal, MaybeAsync};
+use crate::async_rt::{AsyncSignal, MaybeAsync, catch_future_panic};
 use crate::context::{Context, WeakContext};
 use crate::effect::{EffectHandle, attach_effect_ctx};
 use crate::error::{ComponentError, CordisError};
@@ -299,7 +299,11 @@ fn deliver<T>(unit: &Arc<WorkUnit>, callback: CompletionCallback<T>, outcome: Wo
             );
         }
     } else {
-        drop(callback);
+        // No owner remains to receive completion. Both the captures and the
+        // result may run user destructors. Finish each unwind separately
+        // before marking the unit done or waking its joiners.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(callback)));
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(outcome)));
     }
     {
         let mut done = unit.done.lock().unwrap();
@@ -340,38 +344,22 @@ fn run_worker<T: Send + 'static>(
     deliver(&unit, on_done, outcome);
 }
 
-struct CatchUnwindFuture<F>(F);
-
-impl<F: Future> Future for CatchUnwindFuture<F> {
-    type Output = Result<F::Output, String>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        // SAFETY: `CatchUnwindFuture` has no `Drop` impl and never moves `self.0`.
-        let inner = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
-        match catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
-            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(payload) => Poll::Ready(Err(crate::effect::panic_message(&payload))),
-        }
-    }
-}
-
 struct FutureCancelGuard<T: Send + 'static> {
     unit: Arc<WorkUnit>,
     on_done: Option<CompletionCallback<T>>,
 }
 
 impl<T: Send + 'static> FutureCancelGuard<T> {
-    fn take_callback(&mut self) -> Option<CompletionCallback<T>> {
-        self.on_done.take()
+    fn finish(&mut self, outcome: WorkOutcome<T>) {
+        if let Some(on_done) = self.on_done.take() {
+            deliver(&self.unit, on_done, outcome);
+        }
     }
 }
 
 impl<T: Send + 'static> Drop for FutureCancelGuard<T> {
     fn drop(&mut self) {
-        if let Some(on_done) = self.on_done.take() {
-            deliver(&self.unit, on_done, WorkOutcome::Cancelled);
-        }
+        self.finish(WorkOutcome::Cancelled);
     }
 }
 
@@ -430,14 +418,8 @@ impl Context {
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.spawn_future_typed(
-            label,
-            async move {
-                future.await;
-                Ok(())
-            },
-            |_, _| {},
-        )
+        let fiber = self.active_fiber("spawn a future")?;
+        self.start_future(fiber, label.into(), future, WorkOutcome::Done, |_, _| {})
     }
 
     /// Spawn a future on the framework's [`WorkExecutor`]. The unit is an
@@ -471,7 +453,13 @@ impl Context {
         D: FnOnce(&Context, WorkOutcome<T>) + Send + 'static,
     {
         let fiber = self.active_fiber("spawn a future")?;
-        self.start_future(fiber, label.into(), future, on_done)
+        self.start_future(
+            fiber,
+            label.into(),
+            future,
+            |result| result.map_or_else(WorkOutcome::Failed, WorkOutcome::Done),
+            on_done,
+        )
     }
 
     fn start_blocking_work<T, W, D>(
@@ -509,37 +497,34 @@ impl Context {
         fiber: Arc<Fiber>,
         label: String,
         future: Fut,
+        map_output: impl FnOnce(Fut::Output) -> WorkOutcome<T> + Send + 'static,
         on_done: D,
     ) -> Result<WorkHandle, CordisError>
     where
         T: Send + 'static,
-        Fut: Future<Output = Result<T, ComponentError>> + Send + 'static,
+        Fut: Future + Send + 'static,
         D: FnOnce(&Context, WorkOutcome<T>) + Send + 'static,
     {
+        // Own the original task before adapting its output. Its destructor
+        // must finish before we decide between completion and cancellation.
+        let future = catch_future_panic(future);
         let exec = self.core.work.executor();
         let unit = self.new_work_unit(label, Some(Arc::downgrade(&exec)));
         self.register_work(&fiber, &unit, "spawn a future")?;
-        let task_unit = unit.clone();
         let cancelled = unit.cancelled.clone();
         let mut cancel_guard = FutureCancelGuard {
             unit: unit.clone(),
             on_done: Some(Box::new(on_done)),
         };
         let wrapped = async move {
-            let result = CatchUnwindFuture(future).await;
-            let Some(cb) = cancel_guard.take_callback() else {
-                return;
-            };
-            let outcome = if task_unit.cancelled.load(Ordering::Acquire) {
-                WorkOutcome::Cancelled
-            } else {
-                match result {
-                    Ok(Ok(value)) => WorkOutcome::Done(value),
-                    Ok(Err(err)) => WorkOutcome::Failed(err),
-                    Err(message) => WorkOutcome::Panicked(message),
+            let outcome = match future.await {
+                _ if cancel_guard.unit.cancelled.load(Ordering::Acquire) => WorkOutcome::Cancelled,
+                Ok(value) => map_output(value),
+                Err(failure) => {
+                    WorkOutcome::Panicked(crate::effect::panic_message(&failure.payload))
                 }
             };
-            deliver(&task_unit, cb, outcome);
+            cancel_guard.finish(outcome);
         };
         let spawned = exec.spawn_future(unit.id, cancelled, Box::pin(wrapped));
         if let Err(err) = spawned {
@@ -1160,8 +1145,8 @@ mod tests {
             "raced-future".into(),
             async move {
                 let _drop_guard = drop_guard;
-                Ok(json!(null))
             },
+            WorkOutcome::Done,
             |_, _| {},
         );
         assert!(matches!(result, Err(CordisError::InactiveContext { .. })));
@@ -1196,6 +1181,124 @@ mod tests {
         assert!(work_handle.is_finished());
         assert!(done_rx.try_recv().is_ok());
         handle.dispose();
+    }
+
+    #[test]
+    fn typed_future_drop_panics_preserve_completion_and_join_semantics() {
+        #[derive(Clone, Copy, Debug)]
+        enum Mode {
+            Ready,
+            Panic,
+            Cancel,
+            Failed,
+        }
+
+        struct FragileTask {
+            mode: Mode,
+            polled: mpsc::Sender<()>,
+            trace: mpsc::Sender<&'static str>,
+        }
+        impl Future for FragileTask {
+            type Output = Result<u32, ComponentError>;
+
+            fn poll(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<Self::Output> {
+                self.polled.send(()).unwrap();
+                match self.mode {
+                    Mode::Ready => Poll::Ready(Ok(42)),
+                    Mode::Panic => panic!("task poll failed"),
+                    Mode::Cancel => Poll::Pending,
+                    Mode::Failed => Poll::Ready(Err(ComponentError::new("task failed"))),
+                }
+            }
+        }
+        impl Drop for FragileTask {
+            fn drop(&mut self) {
+                let _ = self.trace.send("drop");
+                if !matches!(self.mode, Mode::Failed) {
+                    panic!("task drop failed");
+                }
+            }
+        }
+
+        for mode in [Mode::Ready, Mode::Panic, Mode::Cancel, Mode::Failed] {
+            let (_root, owner, slot) = active_context();
+            let ctx = slot.lock().unwrap().clone().unwrap();
+            let (trace, steps) = mpsc::channel();
+            let (polled, started) = mpsc::channel();
+            let (report, outcomes) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let timeout = Duration::from_secs(3);
+            let mut work = None;
+            let scope = ctx
+                .effect("work scope", |ctx| {
+                    let rollback = trace.clone();
+                    ctx.effect("resource", |_| {
+                        Ok(Box::new(move || rollback.send("rollback").unwrap()) as crate::Disposer)
+                    })?;
+                    let task = FragileTask {
+                        mode,
+                        polled,
+                        trace: trace.clone(),
+                    };
+                    work = Some(ctx.spawn_future_typed("typed", task, move |_, outcome| {
+                        report.send((outcome, thread::panicking())).unwrap();
+                        let _ = wait.recv_timeout(timeout);
+                        trace.send("callback finished").unwrap();
+                    })?);
+                    Ok(())
+                })
+                .unwrap();
+            let work = work.unwrap();
+            started.recv_timeout(timeout).unwrap();
+            if matches!(mode, Mode::Cancel) {
+                work.cancel();
+            }
+            let (outcome, unwinding) = outcomes.recv_timeout(timeout).unwrap();
+            assert!(!work.is_finished());
+            let mut disposal = scope.dispose_async();
+            assert!(
+                disposal
+                    .as_mut()
+                    .poll(&mut TaskContext::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            let (done, joined) = mpsc::channel();
+            let unit = work.unit.clone();
+            thread::spawn(move || {
+                unit.join();
+                let finished = unit.is_finished();
+                crate::async_rt::block_on_local(disposal);
+                owner.dispose();
+                done.send(finished).unwrap();
+            });
+            release.send(()).unwrap();
+            assert_eq!(
+                joined.recv_timeout(timeout),
+                Ok(true),
+                "join and teardown must complete"
+            );
+            assert!(work.is_finished());
+            assert_eq!(
+                steps.try_iter().collect::<Vec<_>>(),
+                ["drop", "callback finished", "rollback"]
+            );
+            assert!(outcomes.try_recv().is_err());
+            match (mode, outcome) {
+                (Mode::Ready, WorkOutcome::Panicked(message)) => {
+                    assert_eq!(message, "task drop failed")
+                }
+                (Mode::Panic, WorkOutcome::Panicked(message)) => {
+                    assert_eq!(message, "task poll failed")
+                }
+                (Mode::Cancel, WorkOutcome::Cancelled) => {}
+                (Mode::Failed, WorkOutcome::Failed(error)) => {
+                    assert_eq!(error.to_string(), "task failed")
+                }
+                (_, WorkOutcome::Cancelled) => panic!("{mode:?} misreported as Cancelled"),
+                _ => panic!("wrong outcome for {mode:?}"),
+            }
+            assert!(!unwinding, "{mode:?} delivered during unwind");
+        }
     }
 
     #[test]
