@@ -825,9 +825,25 @@ struct Transfers {
 }
 
 #[derive(Debug)]
+enum StreamId {
+    Upload(u64),
+    Read(u64),
+}
+
+#[derive(Debug)]
+struct PendingStream {
+    frame_id: u64,
+    transfers: Weak<Mutex<Transfers>>,
+    id: StreamId,
+}
+
+/// Until the reply is written, only the host knows how to retire a newly
+/// opened stream. A delivered stream belongs to the execution across frames.
+#[derive(Debug)]
 struct HostReply {
     value: Value,
     binary: Vec<u8>,
+    stream: Option<PendingStream>,
 }
 
 impl HostReply {
@@ -836,7 +852,42 @@ impl HostReply {
     }
 
     fn binary(value: Value, binary: Vec<u8>) -> Self {
-        Self { value, binary }
+        Self {
+            value,
+            binary,
+            stream: None,
+        }
+    }
+
+    fn opening(mut self, frame_id: u64, transfers: &Arc<Mutex<Transfers>>, id: StreamId) -> Self {
+        self.stream = Some(PendingStream {
+            frame_id,
+            transfers: Arc::downgrade(transfers),
+            id,
+        });
+        self
+    }
+}
+
+impl Drop for HostReply {
+    fn drop(&mut self) {
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
+        let Some(transfers) = stream.transfers.upgrade() else {
+            return;
+        };
+        match stream.id {
+            StreamId::Upload(id) => {
+                let upload = transfers.lock().unwrap().uploads.remove(&id);
+                drop(upload);
+            }
+            StreamId::Read(id) => {
+                // Dropping the read releases a blob pin outside the table lock.
+                let read = transfers.lock().unwrap().reads.remove(&id);
+                drop(read);
+            }
+        }
     }
 }
 
@@ -1159,7 +1210,35 @@ impl IpcSession {
             }
         };
         header["value"] = reply.value.take();
-        let _ = self.send_frame(&header, &reply.binary);
+        let Some(stream) = &reply.stream else {
+            let _ = self.send_frame(&header, &reply.binary);
+            return;
+        };
+
+        let channel = if stream.frame_id == 0 {
+            self.background.clone()
+        } else {
+            let Some(ch) = self
+                .active_frames
+                .lock()
+                .unwrap()
+                .get(&stream.frame_id)
+                .cloned()
+            else {
+                return;
+            };
+            ch
+        };
+        // Serialize handoff with cancellation. A timeout may have arrived
+        // while waiting for the writer. An ordinary result still allows
+        // preceding inline host calls to complete in wire order.
+        let mut writer = self.writer.lock().unwrap();
+        if expired() || (channel.closed.load(Ordering::Acquire) && !channel.has_result()) {
+            return;
+        }
+        if write_frame(&mut *writer, &header, &reply.binary).is_ok() {
+            reply.stream = None;
+        }
     }
 
     pub(crate) fn send_cancel_context(&self, ctx_id: u64) {
@@ -2497,7 +2576,11 @@ impl IpcSession {
                     .unwrap()
                     .uploads
                     .insert(upload_id, PendingBlobUpload { total_len, buf });
-                Ok(HostReply::json(json!({ "upload_id": upload_id })))
+                Ok(HostReply::json(json!({ "upload_id": upload_id })).opening(
+                    call.frame_id,
+                    &transfers,
+                    StreamId::Upload(upload_id),
+                ))
             }
             "blob_write_chunk" => {
                 let upload_id = call.params["upload_id"]
@@ -2583,6 +2666,11 @@ impl IpcSession {
                                     "read_id": read_id,
                                 }),
                                 first_chunk,
+                            )
+                            .opening(
+                                call.frame_id,
+                                &transfers,
+                                StreamId::Read(read_id),
                             ))
                         }
                     }
@@ -3129,6 +3217,9 @@ fn drain_output_stream<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // live_blobs counts handles across all sessions in this process.
+    static BLOB_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn block_on_sync<F: Future>(fut: F) -> F::Output {
         let mut fut = std::pin::pin!(fut);
@@ -3958,8 +4049,270 @@ mod tests {
         assert_eq!(retained, (0, 0));
     }
 
+    fn stream_call(frame_id: u64, ctx_id: u64, req_id: u64, op: &str, params: Value) -> HostCall {
+        HostCall {
+            req_id,
+            frame_id,
+            ctx_id,
+            op: op.into(),
+            params,
+            binary: Vec::new(),
+        }
+    }
+
+    fn start_stream_frame(
+        session: &Arc<IpcSession>,
+        guest: &mut std::net::TcpStream,
+        ctx_id: u64,
+    ) -> (u64, BoxFuture<'static, AsyncInvocation>) {
+        let mut invocation = session.invoke_async("listener", 1, ctx_id, None, Value::Null, None);
+        assert!(
+            invocation
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let frame_id = expect_request(guest, "invoke")["frame_id"]
+            .as_u64()
+            .unwrap();
+        (frame_id, invocation)
+    }
+
+    fn deliver_stream_call(
+        session: &IpcSession,
+        guest: &mut std::net::TcpStream,
+        invocation: &mut BoxFuture<'_, AsyncInvocation>,
+        call: HostCall,
+    ) -> Frame {
+        let req_id = call.req_id;
+        let channel = session.active_frames.lock().unwrap()[&call.frame_id].clone();
+        assert!(channel.send(FrameEvent::HostCall(call)));
+        // The first read chunk can exceed the socket buffer. Drain it while
+        // polling the invocation that owns this call and its blob tracker.
+        let reply = std::thread::scope(|scope| {
+            let rx = scope.spawn(|| read_frame(guest, session.max_frame_bytes).unwrap().unwrap());
+            assert!(
+                invocation
+                    .as_mut()
+                    .poll(&mut TaskContext::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            rx.join().unwrap()
+        });
+        assert_eq!(reply.header["type"], "host_reply");
+        assert_eq!(reply.header["req_id"], req_id);
+        assert_eq!(reply.header["ok"], true, "{reply:?}");
+        reply
+    }
+
+    #[test]
+    fn expired_stream_replies_release_only_undelivered_handles() {
+        let _blobs = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (session, guest) = mock_tcp_session(None);
+        let root = Context::new();
+        let ctx_id = session.register_execution_context(root.clone());
+        let source = blobs::HostBlob::new(
+            &root,
+            vec![7; blob_chunk_limit(session.max_frame_bytes) + 3],
+        )
+        .unwrap();
+        let baseline = yacordis_loader::live_blobs();
+        let transfers = session.transfers(ctx_id).unwrap();
+        let frame = session.open_frame();
+        let start = session.next_blob_transfer_id.load(Ordering::Relaxed);
+        for (id, op, params) in [
+            (1, "blob_write_begin", json!({"total_len": 4096})),
+            (2, "blob_read", json!({"reference": source.reference()})),
+        ] {
+            // Invoke the nested handler directly: the outer poll has already
+            // admitted it, but its post-execution deadline check must fail.
+            let call = stream_call(frame.frame_id, ctx_id, id, op, params);
+            block_on_sync(session.handle_host_call(call, Some(Instant::now())));
+        }
+        assert_eq!(
+            session.next_blob_transfer_id.load(Ordering::Relaxed),
+            start + 2
+        );
+        drop(frame);
+        let (uploads, reads) = {
+            let staged = transfers.lock().unwrap();
+            (staged.uploads.len(), staged.reads.len())
+        };
+        assert_eq!(
+            (uploads, reads, yacordis_loader::live_blobs()),
+            (0, 0, baseline)
+        );
+        assert!(session.context_entry(ctx_id).is_some());
+        let peer = std::thread::spawn(move || expect_shutdown(guest, true));
+        session.shutdown(Duration::from_secs(2));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn failed_stream_replies_release_background_transfers_on_flush_error() {
+        struct FailFlush(Arc<AtomicU64>);
+
+        impl Write for FailFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::other("simulated host_reply flush failure"))
+            }
+        }
+
+        let _blobs = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (session, guest) = mock_tcp_session(None);
+        let root = Context::new();
+        let ctx_id = session.register_execution_context(root.clone());
+        let source = blobs::HostBlob::new(
+            &root,
+            vec![1; blob_chunk_limit(session.max_frame_bytes) + 1],
+        )
+        .unwrap();
+        let baseline = yacordis_loader::live_blobs();
+        let transfers = session.transfers(ctx_id).unwrap();
+        let flushes = Arc::new(AtomicU64::new(0));
+        let writer = std::mem::replace(
+            &mut *session.writer.lock().unwrap(),
+            Box::new(FailFlush(flushes.clone())),
+        );
+        for call in [
+            stream_call(0, ctx_id, 1, "blob_write_begin", json!({"total_len": 2})),
+            stream_call(
+                0,
+                ctx_id,
+                2,
+                "blob_read",
+                json!({"reference": source.reference()}),
+            ),
+        ] {
+            let req_id = call.req_id;
+            let reply = block_on_sync(session.execute_host_call_with_ctx(call, None)).unwrap();
+            session.send_reply(req_id, Ok(reply), None);
+        }
+        *session.writer.lock().unwrap() = writer;
+        assert_eq!(flushes.load(Ordering::Relaxed), 2);
+        assert!(transfers.lock().unwrap().uploads.is_empty());
+        assert!(transfers.lock().unwrap().reads.is_empty());
+        assert_eq!(yacordis_loader::live_blobs(), baseline);
+        let peer = std::thread::spawn(move || expect_shutdown(guest, true));
+        session.shutdown(Duration::from_secs(2));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_stream_replies_preserve_delivered_streams_across_frames() {
+        let _blobs = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (session, mut guest) = mock_tcp_session_with_timeout(None, Duration::MAX);
+        let root = Context::new();
+        let ctx_id = session.register_execution_context(root.clone());
+        let limit = blob_chunk_limit(session.max_frame_bytes);
+        let source = blobs::HostBlob::new(&root, vec![7; limit + 3]).unwrap();
+        let baseline = yacordis_loader::live_blobs();
+        let transfers = session.transfers(ctx_id).unwrap();
+        let (other_id, mut other) = start_stream_frame(&session, &mut guest, ctx_id);
+        let (frame_id, mut invocation) = start_stream_frame(&session, &mut guest, ctx_id);
+        let begin = |frame, req| {
+            stream_call(
+                frame,
+                ctx_id,
+                req,
+                "blob_write_begin",
+                json!({"total_len": 3}),
+            )
+        };
+        let read = |frame, req| {
+            stream_call(
+                frame,
+                ctx_id,
+                req,
+                "blob_read",
+                json!({"reference": source.reference()}),
+            )
+        };
+
+        let writer = deliver_stream_call(&session, &mut guest, &mut invocation, begin(frame_id, 1));
+        let reader = deliver_stream_call(&session, &mut guest, &mut invocation, read(frame_id, 2));
+        let upload_id = writer.header["value"]["upload_id"].as_u64().unwrap();
+        let read_id = reader.header["value"]["read_id"].as_u64().unwrap();
+        assert_eq!(reader.binary, vec![7; limit]);
+        assert_eq!(yacordis_loader::live_blobs(), baseline + 1);
+
+        // Stop between registration and sending host_reply. Cancellation
+        // wins the wire while the third handle is still known only to us.
+        let pending =
+            block_on_sync(session.execute_host_call_async(read(frame_id, 3), None)).unwrap();
+        assert_eq!(transfers.lock().unwrap().reads.len(), 2);
+        assert_eq!(yacordis_loader::live_blobs(), baseline + 2);
+        drop(invocation);
+        assert_eq!(expect_request(&mut guest, "cancel")["frame_id"], frame_id);
+        session.send_reply(3, Ok(pending), None);
+        assert_eq!(transfers.lock().unwrap().reads.len(), 1);
+        assert_eq!(yacordis_loader::live_blobs(), baseline + 1);
+
+        // A timeout can also arrive before the invocation consumes the
+        // terminal event, while the channel is still in active_frames.
+        let (timed_id, timed) = start_stream_frame(&session, &mut guest, ctx_id);
+        let pending =
+            block_on_sync(session.execute_host_call_async(begin(timed_id, 4), None)).unwrap();
+        assert_eq!(transfers.lock().unwrap().uploads.len(), 2);
+        let channel = session.active_frames.lock().unwrap()[&timed_id].clone();
+        assert!(channel.send(FrameEvent::TimedOut));
+        session.send_reply(4, Ok(pending), None);
+        assert_eq!(transfers.lock().unwrap().uploads.len(), 1);
+        assert!(
+            matches!(block_on_sync(timed), AsyncInvocation::Failed(err) if err.contains("timed out"))
+        );
+        assert_eq!(expect_request(&mut guest, "cancel")["frame_id"], timed_id);
+
+        // The sibling invocation can finish both previously delivered streams.
+        let call = |req, op: &str, params| stream_call(other_id, ctx_id, req, op, params);
+        let tail = call(
+            5,
+            "blob_read_chunk",
+            json!({"read_id":read_id,"offset":limit}),
+        );
+        let tail = deliver_stream_call(&session, &mut guest, &mut other, tail);
+        assert_eq!(tail.header["value"]["complete"], true);
+        assert_eq!(tail.binary, [7; 3]);
+        let mut chunk = call(6, "blob_write_chunk", json!({"upload_id":upload_id}));
+        chunk.binary = b"abc".to_vec();
+        deliver_stream_call(&session, &mut guest, &mut other, chunk);
+        let finish = call(7, "blob_write_finish", json!({"upload_id":upload_id}));
+        let blob = deliver_stream_call(&session, &mut guest, &mut other, finish);
+        write_frame(
+            &mut guest,
+            &json!({
+                "type": "invoke_result", "frame_id": other_id,
+                "ok": true, "bailed": true, "value": blob.header["value"],
+            }),
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(
+            block_on_sync(other),
+            AsyncInvocation::Ok { bailed: true, .. }
+        ));
+        assert_eq!(
+            blobs::take(&blob.header["value"]).unwrap().as_slice(),
+            b"abc"
+        );
+        assert_eq!(yacordis_loader::live_blobs(), baseline);
+        assert!(transfers.lock().unwrap().uploads.is_empty());
+        assert!(transfers.lock().unwrap().reads.is_empty());
+        assert!(session.context_entry(ctx_id).is_some());
+        assert!(session.is_alive());
+        let peer = std::thread::spawn(move || expect_shutdown(guest, true));
+        session.shutdown(Duration::from_secs(2));
+        peer.join().unwrap();
+    }
+
     #[test]
     fn mock_tcp_session_covers_ended_frame_zero_cb_and_async_blob_settlement() {
+        let _blobs = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (session, mut guest) = mock_tcp_session(None);
         let mut guest_reader = BufReader::new(guest.try_clone().unwrap());
 
