@@ -9,14 +9,18 @@
 #![deny(missing_docs)]
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+mod memory;
+pub use memory::{MemoryMonitor, NodeMemoryUsage};
+
 pub use yacordis_ipc::{
-    DisconnectCallback, IpcComponentHost, IpcError, IpcModuleComponent, IpcOptions, LogSink,
-    TransportKind, log_level,
+    DisconnectCallback, DisconnectInfo, IpcComponentHost, IpcError, IpcModuleComponent, IpcOptions,
+    LogSink, TransportKind, log_level,
 };
 pub use yacordis_loader::{ComponentManifest, UnloadError};
 
@@ -53,6 +57,8 @@ pub struct NodeOptions {
     pub env: Vec<(String, String)>,
     /// Extra CLI flags passed to `node` before the runner script path.
     pub node_args: Vec<String>,
+    /// Optional per-process memory samples. Disabled by default.
+    pub memory_monitor: Option<MemoryMonitor>,
     /// Underlying IPC transport, timeout, frame limit, and logging options.
     pub ipc: IpcOptions,
 }
@@ -65,6 +71,7 @@ impl Default for NodeOptions {
             cwd: None,
             env: Vec::new(),
             node_args: Vec::new(),
+            memory_monitor: None,
             ipc: IpcOptions::default(),
         }
     }
@@ -134,6 +141,25 @@ impl NodeOptions {
     #[must_use]
     pub fn with_node_arg(mut self, arg: impl Into<String>) -> Self {
         self.node_args.push(arg.into());
+        self
+    }
+
+    /// Limit V8's old generation in MiB. This does not cap process RSS,
+    /// native allocations or ArrayBuffers. A shared worker shares the budget.
+    #[must_use]
+    pub fn with_max_old_space_size_mib(self, mib: NonZeroU32) -> Self {
+        self.with_node_arg(format!("--max-old-space-size={mib}"))
+    }
+
+    /// Sample the guest process's memory on its event loop. Samples may be
+    /// delayed or missing if the guest blocks, crashes or suppresses them.
+    #[must_use]
+    pub fn with_memory_monitor(
+        mut self,
+        interval: Duration,
+        observe: impl Fn(NodeMemoryUsage) + Send + Sync + 'static,
+    ) -> Self {
+        self.memory_monitor = Some(MemoryMonitor::new(interval, observe));
         self
     }
 
@@ -211,7 +237,7 @@ impl NodeLoader {
         let mut command = build_node_command(options, &runner_path);
         command.arg(&entry_abs);
 
-        let ipc = build_ipc_options(options);
+        let ipc = build_ipc_options(options, &mut command);
         IpcComponentHost::spawn(&mut command, &ipc)
     }
 }
@@ -242,7 +268,7 @@ impl NodeWorker {
         let mut command = build_node_command(options, &runner_path);
         command.arg("--worker");
 
-        let ipc = build_ipc_options(options);
+        let ipc = build_ipc_options(options, &mut command);
         let host = IpcComponentHost::spawn(&mut command, &ipc)?;
         Ok(Self { host })
     }
@@ -260,6 +286,12 @@ impl NodeWorker {
     #[must_use]
     pub fn is_alive(&self) -> bool {
         self.host.is_alive()
+    }
+
+    /// Termination evidence for an unexpected disconnect, if any.
+    #[must_use]
+    pub fn disconnect_info(&self) -> Option<DisconnectInfo> {
+        self.host.disconnect_info()
     }
 
     /// Whether this worker has already been unloaded.
@@ -302,13 +334,16 @@ fn build_node_command(options: &NodeOptions, runner_path: &Path) -> Command {
     command
 }
 
-fn build_ipc_options(options: &NodeOptions) -> IpcOptions {
+fn build_ipc_options(options: &NodeOptions, command: &mut Command) -> IpcOptions {
     let mut ipc = options.ipc.clone();
     if let Some(cwd) = &options.cwd {
         ipc.cwd = Some(cwd.clone());
     }
     if !options.env.is_empty() {
         ipc.env.extend(options.env.iter().cloned());
+    }
+    if let Some(monitor) = &options.memory_monitor {
+        monitor.attach(command, &mut ipc);
     }
     ipc
 }

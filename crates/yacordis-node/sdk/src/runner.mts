@@ -577,6 +577,11 @@ class GuestRuntime {
 
 async function main(): Promise<void> {
   const entryPath = process.argv[2]
+  const interval = Number(process.argv[3])
+  const target = process.argv[4]
+  const monitor = target?.startsWith('yacordis/node/memory/')
+    && Number.isInteger(interval) && interval >= 100 && interval <= 2_147_483_647
+  if (monitor) process.argv.splice(3, 2)
   if (!entryPath) {
     throw new Error('missing component entry path argument')
   }
@@ -671,6 +676,23 @@ async function main(): Promise<void> {
   })
 
   await welcomePromise
+  if (monitor) {
+    // No component context or pending invocation owns these samples. Schedule
+    // the next one only once the host has consumed the previous one.
+    const sample = async () => {
+      try {
+        await runtime.call('log', {
+          level: -2_147_483_648,
+          target,
+          message: JSON.stringify({ pid: process.pid, ...process.memoryUsage() }),
+        }, 0)
+      } catch {
+        return
+      }
+      setTimeout(sample, interval).unref()
+    }
+    setTimeout(sample, interval).unref()
+  }
 }
 
 main().catch((err) => {
