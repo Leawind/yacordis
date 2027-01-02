@@ -1,6 +1,6 @@
 {
   "name": "@yacordis/sdk",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Node.js and TypeScript SDK for out-of-process yacordis components",
   "keywords": [
     "yacordis",

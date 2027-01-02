@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2](https://github.com/Leawind/yacordis/compare/yacordis-ipc-v0.3.1...yacordis-ipc-v0.3.2) - 2027-01-02
+
+### Fixed
+
+- *(ipc)* release blob streams when handle delivery fails
+- *(ipc)* retire guest handles when once listeners fire
+- *(ipc)* let frame completion interrupt suspended nested calls
+- *(ipc)* handle timeouts beyond the platform clock range
+- *(ipc)* interrupt nested host calls and reclaim abandoned replies
+- *(ipc)* retire only current guest bindings on disconnect
+
+### Other
+
+- streamline the project and integration guides
+
 ## [0.3.1](https://github.com/Leawind/yacordis/compare/yacordis-ipc-v0.3.0...yacordis-ipc-v0.3.1) - 2026-12-31
 
 ### Fixed

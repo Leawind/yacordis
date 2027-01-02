@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/Leawind/yacordis/compare/yacordis-loader-v0.5.1...yacordis-loader-v0.5.2) - 2027-01-02
+
+### Fixed
+
+- *(loader)* remove cancelled ABI sleeps from the deadline queue
+- *(component-api)* roll back async output when future teardown panics
+- *(loader)* keep library leases through partial hot replacement
+
+### Other
+
+- streamline the project and integration guides
+
 ## [0.5.1](https://github.com/Leawind/yacordis/compare/yacordis-loader-v0.5.0...yacordis-loader-v0.5.1) - 2026-12-31
 
 ### Fixed

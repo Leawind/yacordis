@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/Leawind/yacordis/compare/yacordis-v0.5.1...yacordis-v0.5.2) - 2027-01-02
+
+### Added
+
+- *(core)* list installed fibers in installation order
+
+### Fixed
+
+- *(core)* queue validated updates while the current execution loads
+- *(core)* publish nested service changes in FIFO order
+- *(core)* preserve committed dependencies through reentrant transitions
+- *(core)* drain shared downstream fibers during nested withdrawals
+- *(core)* guard async validation and apply through teardown
+- *(core)* settle background work after task and callback panics
+- *(core)* retire consumed once listeners from their effect batches
+- *(core)* contain listener and effect panics during poll and drop
+- *(core)* release cancelled waiters and stop waiting on dropped fibers
+- *(core)* bind setup and child installation to the owning execution
+- *(core)* bind each fiber to its current component generation
+
+### Other
+
+- streamline the project and integration guides
+- *(core)* model lifecycle transitions and guest replacement races
+
 ## [0.5.1](https://github.com/Leawind/yacordis/compare/yacordis-v0.5.0...yacordis-v0.5.1) - 2026-12-31
 
 ### Added

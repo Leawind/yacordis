@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/Leawind/yacordis/compare/yacordis-node-v0.2.1...yacordis-node-v0.2.2) - 2027-01-02
+
+### Added
+
+- *(node)* recover committed plugins after a worker crash
+- *(node)* expose worker memory limits and exit diagnostics
+
+### Fixed
+
+- *(sdk)* serialize blob reads, writes and finalization
+- *(ipc)* let frame completion interrupt suspended nested calls
+- *(ipc)* handle timeouts beyond the platform clock range
+- *(ipc)* interrupt nested host calls and reclaim abandoned replies
+- *(ipc)* retire only current guest bindings on disconnect
+
+### Other
+
+- streamline the project and integration guides
+
 ## [0.2.1](https://github.com/Leawind/yacordis/compare/yacordis-node-v0.2.0...yacordis-node-v0.2.1) - 2026-12-31
 
 ### Added

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/Leawind/yacordis/compare/yacordis-component-api-v0.4.1...yacordis-component-api-v0.4.2) - 2027-01-02
+
+### Fixed
+
+- *(component-api)* roll back async output when future teardown panics
+
+### Other
+
+- streamline the project and integration guides
+
 ## [0.4.1](https://github.com/Leawind/yacordis/compare/yacordis-component-api-v0.4.0...yacordis-component-api-v0.4.1) - 2026-12-31
 
 ### Fixed
