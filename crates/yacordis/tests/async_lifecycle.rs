@@ -952,6 +952,134 @@ fn direct_teardown_is_observable_by_quiesce_while_a_disposer_runs() {
 }
 
 #[test]
+fn synchronous_diamond_disposal_drains_the_consumer_before_both_providers() {
+    for consumer_first in [false, true] {
+        dispose_diamond(consumer_first, None);
+    }
+}
+
+#[test]
+fn asynchronous_diamond_disposal_yields_while_the_consumer_is_cleaning_up() {
+    for consumer_first in [false, true] {
+        dispose_diamond(consumer_first, Some(Gate::new()));
+    }
+}
+
+fn tracked_provider(
+    root: &Context,
+    name: &'static str,
+    deps: Inject,
+    closed: &std::sync::mpsc::Sender<(&'static str, bool)>,
+) -> FiberHandle {
+    let closed = closed.clone();
+    root.inject_provide(deps, &[name], move |ctx| {
+        let open = Arc::new(AtomicBool::new(true));
+        ctx.set(name, open.clone())?;
+        let closed = closed.clone();
+        ctx.effect("resource", move |_| {
+            Ok(Box::new(move || {
+                let was_open = open.swap(false, Ordering::SeqCst);
+                let _ = closed.send((name, was_open));
+            }) as Disposer)
+        })?;
+        Ok(())
+    })
+    .unwrap()
+}
+
+fn dispose_diamond(consumer_first: bool, release: Option<Gate>) {
+    use std::sync::mpsc;
+
+    let root = Context::new();
+    let (record, events) = mpsc::channel();
+    let a = tracked_provider(&root, "a", Inject::none(), &record);
+    let install_b = || tracked_provider(&root, "b", Inject::required(&["a"]), &record);
+    let install_c = || {
+        let record = record.clone();
+        let gate = release.clone();
+        root.inject(Inject::required(&["a", "b"]), move |ctx| {
+            let view = ctx.clone();
+            let record = record.clone();
+            let wait = gate.as_ref().map(Gate::wait);
+            ctx.effect("consumer", move |_| {
+                let cleanup = move || {
+                    let both_open = ["a", "b"].iter().all(|name| {
+                        view.get::<AtomicBool>(name)
+                            .is_some_and(|v| v.load(Ordering::SeqCst))
+                    });
+                    let _ = record.send(("c", both_open));
+                };
+                Ok(match wait {
+                    None => EffectOutcome::One(Box::new(cleanup)),
+                    Some(wait) => EffectOutcome::AsyncOne(Box::new(move || {
+                        Box::pin(async move {
+                            wait.await;
+                            cleanup();
+                        })
+                    })),
+                })
+            })?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    let (b, c) = if consumer_first {
+        let c = install_c();
+        (install_b(), c)
+    } else {
+        (install_b(), install_c())
+    };
+    assert!(a.is_active() && b.is_active() && c.is_active());
+
+    // Keep the watchdog outside the thread that drives the entire cascade.
+    let timeout = Duration::from_secs(3);
+    let (send, result) = mpsc::channel();
+    let provider = a.clone();
+    let asynchronous = release.is_some();
+    let caller = thread::spawn(move || {
+        let disposed = if asynchronous {
+            let mut op = provider.dispose_async();
+            match poll_once(op.as_mut()) {
+                Poll::Ready(value) => value,
+                Poll::Pending => {
+                    send.send(Poll::Pending).unwrap();
+                    block_on(op)
+                }
+            }
+        } else {
+            provider.dispose()
+        };
+        send.send(Poll::Ready(disposed)).unwrap();
+    });
+    if let Some(release) = release {
+        let first = result.recv_timeout(timeout);
+        let states = [a.state(), b.state(), c.state()];
+        let early = events.try_recv();
+        release.open();
+        assert_eq!(first, Ok(Poll::Pending));
+        assert_eq!(states, [FiberState::Unloading; 3]);
+        assert_eq!(early, Err(mpsc::TryRecvError::Empty));
+    }
+    assert_eq!(
+        result.recv_timeout(timeout),
+        Ok(Poll::Ready(true)),
+        "diamond disposal stalled (consumer_first={consumer_first})"
+    );
+    caller.join().unwrap();
+    assert_eq!(a.state(), FiberState::Disposed);
+    for snapshot in [b.settle(timeout), c.settle(timeout)] {
+        assert!(snapshot.is_settled());
+        assert_eq!(snapshot.state, FiberState::Pending);
+    }
+    assert_eq!(b.snapshot().missing, ["a"]);
+    assert_eq!(c.snapshot().missing, ["a", "b"]);
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [("c", true), ("b", true), ("a", true)]
+    );
+}
+
+#[test]
 fn a_provider_never_blocks_its_async_caller_on_consumer_teardown() {
     let ctx = Context::new();
     let provider = ctx

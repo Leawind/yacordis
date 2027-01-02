@@ -587,15 +587,19 @@ pub(crate) fn notify(ctx: &Context, touched: &[(String, IsolateLabel)]) {
     if touched.len() > 1 {
         targets.sort_by_key(|(fiber, _)| fiber.id);
     }
-    let mut ops = Vec::new();
+    let mut affected = Vec::new();
     for group in targets.chunk_by(|a, b| a.0.id == b.0.id) {
         let fiber = &group[0].0;
         if fiber.stage_services(core, group.iter().map(|(_, name)| *name)) {
-            ops.extend(fiber.refresh_ops());
+            affected.push(fiber);
         }
     }
+    for fiber in affected {
+        // Refresh claims the transition. A nested withdrawal must still be
+        // able to claim and drain any later subscriber in this batch.
+        drive_ops(fiber.refresh_ops());
+    }
     drop(targets);
-    drive_ops(ops);
 
     for (name, _) in touched {
         events::emit_service(ctx, name);
