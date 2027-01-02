@@ -45,6 +45,7 @@ if (typeof module.registerHooks === 'function') {
 }
 
 interface PendingReply {
+  frameId: number
   resolve: (frame: WireFrame) => void
   reject: (err: Error) => void
 }
@@ -113,6 +114,15 @@ type IncomingMessage =
 interface RegisteredComponent {
   apply: (ctx: Context, config: unknown) => unknown
   configSchema: unknown
+}
+
+// Distinguish cleanup that the host has yet to invoke from ordinary callbacks
+// that can simply be forgotten when their registration is released.
+class ReturnedDisposer {
+  readonly run: () => unknown
+  constructor(run: () => unknown) {
+    this.run = run
+  }
 }
 
 async function flushPending(pendingOps: Promise<unknown>[]): Promise<void> {
@@ -253,7 +263,7 @@ class GuestRuntime {
     const frameId = store ? store.frameId : 0
     const reqId = this.#nextReqId++
     return new Promise((resolve, reject) => {
-      this.#pendingReplies.set(reqId, { resolve, reject })
+      this.#pendingReplies.set(reqId, { frameId, resolve, reject })
       try {
         writeFrame(
           this.#socket,
@@ -344,7 +354,17 @@ class GuestRuntime {
       }
       case 'cancel': {
         const msg = header as CancelMessage
-        if (msg.frame_id) this.#endFrame(msg.frame_id, true)
+        if (msg.frame_id) {
+          this.#endFrame(msg.frame_id, true)
+          // The host drops nested futures on cancellation. There will be no
+          // reply to wake an await in this frame, even if other frames (or
+          // background work) are still using the same component context.
+          for (const [reqId, pending] of this.#pendingReplies) {
+            if (pending.frameId !== msg.frame_id) continue
+            this.#pendingReplies.delete(reqId)
+            pending.reject(new Error('component invocation cancelled'))
+          }
+        }
         if (msg.ctx_id !== undefined) {
           // The host cancels an apply by its execution id. Disposers and
           // isolated contexts already hold the same AbortSignal directly.
@@ -356,7 +376,7 @@ class GuestRuntime {
       case 'drop_callback': {
         const msg = header as DropCallbackMessage
         if (msg.callback_id !== 0) {
-          this.#callbacks.delete(msg.callback_id)
+          void this.#dropCallback(msg.callback_id)
         }
         break
       }
@@ -396,6 +416,7 @@ class GuestRuntime {
     }
     this.#frames.set(frameId, store)
 
+    let disposers: number[] | undefined
     try {
       const outcome = await this.#als.run(store, async () => {
         if (kind === 'apply') {
@@ -411,9 +432,11 @@ class GuestRuntime {
           }
           const ctx = this.#makeContext(ctxId, controller.signal)
           const resolvedConfig = await validateConfig(component.configSchema, args)
+          frameController.signal.throwIfAborted()
           const ret = await component.apply(ctx, resolvedConfig)
+          disposers = this.#collectDisposers(ret)
           await flushPending(pendingOps)
-          return this.#normalizeApplyReturn(ret)
+          return { ok: true, disposers }
         }
 
         if (kind === 'effect') {
@@ -422,8 +445,8 @@ class GuestRuntime {
             throw new Error(`unknown effect callback id ${callbackId}`)
           }
           const ret: unknown = await setup()
+          disposers = this.#collectDisposers(ret)
           await flushPending(pendingOps)
-          const disposers = this.#collectDisposers(ret)
           return { ok: true, disposers }
         }
 
@@ -460,8 +483,9 @@ class GuestRuntime {
         if (kind === 'disposer') {
           const disposer = this.#callbacks.get(callbackId)
           this.#callbacks.delete(callbackId)
-          if (typeof disposer === 'function') {
-            await disposer()
+          if (disposer instanceof ReturnedDisposer) {
+            const run = disposer.run
+            await run()
             await flushPending(pendingOps)
           }
           return { ok: true }
@@ -470,12 +494,13 @@ class GuestRuntime {
         throw new Error(`unknown invoke kind: ${String(kind)}`)
       })
 
-      if (!this.#shuttingDown) {
+      if (!this.#shuttingDown && !frameController.signal.aborted) {
         writeFrame(this.#socket, {
           type: 'invoke_result',
           frame_id: frameId,
           ...outcome,
         })
+        disposers = undefined // The host now owns these callbacks.
       }
     } catch (err) {
       try {
@@ -483,7 +508,7 @@ class GuestRuntime {
       } catch {
         // Prefer the primary callback error.
       }
-      if (!this.#shuttingDown) {
+      if (!this.#shuttingDown && !frameController.signal.aborted) {
         writeFrame(this.#socket, {
           type: 'invoke_result',
           frame_id: frameId,
@@ -493,6 +518,9 @@ class GuestRuntime {
       }
     } finally {
       this.#endFrame(frameId)
+      // Setup may have completed after cancellation, or one of the queued
+      // registrations may have failed before its result could be published.
+      while (disposers?.length) await this.#dropCallback(disposers.pop()!)
     }
   }
 
@@ -528,23 +556,33 @@ class GuestRuntime {
     }
   }
 
-  #normalizeApplyReturn(ret: unknown): Record<string, unknown> {
-    const disposers = this.#collectDisposers(ret)
-    if (disposers.length > 0) {
-      return { ok: true, disposers }
-    }
-    return { ok: true }
+  #dropCallback(id: number): void | Promise<void> {
+    const entry = this.#callbacks.get(id)
+    this.#callbacks.delete(id)
+    if (!(entry instanceof ReturnedDisposer)) return
+    // A cancelled frame may no longer call into the host, even when a late
+    // reply crossed the cancel message on the wire. Local cleanup still runs.
+    const controller = new AbortController()
+    controller.abort()
+    return this.#als.run({ frameId: 0, controller, pendingOps: [], callerCtx: undefined }, async () => {
+      try {
+        const run = entry.run
+        await run()
+      } catch (err) {
+        console.warn('Late disposer failed:', formatError(err))
+      }
+    })
   }
 
   #collectDisposers(ret: unknown): number[] {
     if (typeof ret === 'function') {
-      return [this.registerCallback(ret)]
+      return [this.registerCallback(new ReturnedDisposer(ret as () => unknown))]
     }
     if (Array.isArray(ret)) {
       const ids: number[] = []
       for (const item of ret) {
         if (typeof item === 'function') {
-          ids.push(this.registerCallback(item))
+          ids.push(this.registerCallback(new ReturnedDisposer(item as () => unknown)))
         }
       }
       return ids

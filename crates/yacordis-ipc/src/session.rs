@@ -86,6 +86,19 @@ enum LifecycleHandle {
     Fiber(FiberHandle),
 }
 
+/// The anonymous child adapter is private to this installation. Until a
+/// guest handle is published, dropping the request must undo installation,
+/// even if the parent is a long-lived event listener.
+struct PendingChild(Option<FiberHandle>);
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            child.dispose();
+        }
+    }
+}
+
 /// An apply gets a fresh id even when its fiber survives a reload. Index by
 /// that id so that late cleanup cannot revoke a newer execution's handles.
 #[derive(Default)]
@@ -278,11 +291,31 @@ impl HostCall {
     }
 }
 
+/// A reply can arrive after its consumer went away, or sit in a queue
+/// until that consumer is dropped. Own the callbacks across both windows
+/// without keeping a session alive through its own frame table.
+struct ReturnedDisposers {
+    session: Weak<IpcSession>,
+    ids: Vec<u64>,
+}
+
+impl Drop for ReturnedDisposers {
+    fn drop(&mut self) {
+        if !self.ids.is_empty() {
+            if let Some(session) = self.session.upgrade() {
+                for id in self.ids.drain(..).rev() {
+                    session.send_drop_callback(id);
+                }
+            }
+        }
+    }
+}
+
 struct InvokeResult {
     ok: bool,
     bailed: bool,
     value: Option<Value>,
-    disposers: Vec<u64>,
+    disposers: Option<ReturnedDisposers>,
     error: Option<String>,
 }
 
@@ -390,11 +423,13 @@ pub(crate) enum AsyncInvocation {
 struct AsyncFrameState {
     queue: VecDeque<FrameEvent>,
     waker: Option<Waker>,
-    closed: bool,
 }
 
 struct AsyncFrameChannel {
     state: Mutex<AsyncFrameState>,
+    // Mutate under the queue lock. Nested calls can check cancellation
+    // before each poll without another lock on the ready path.
+    closed: AtomicBool,
 }
 
 impl AsyncFrameChannel {
@@ -403,16 +438,19 @@ impl AsyncFrameChannel {
             state: Mutex::new(AsyncFrameState {
                 queue: VecDeque::new(),
                 waker: None,
-                closed: false,
             }),
+            closed: AtomicBool::new(false),
         })
     }
 
     fn send(&self, event: FrameEvent) -> bool {
         let waker = {
             let mut state = self.state.lock().unwrap();
-            if state.closed {
+            if self.closed.load(Ordering::Relaxed) {
                 return false;
+            }
+            if matches!(event, FrameEvent::Disconnected(_) | FrameEvent::TimedOut) {
+                self.closed.store(true, Ordering::Release);
             }
             state.queue.push_back(event);
             state.waker.take()
@@ -426,7 +464,7 @@ impl AsyncFrameChannel {
     fn close(&self) {
         let waker = {
             let mut state = self.state.lock().unwrap();
-            state.closed = true;
+            self.closed.store(true, Ordering::Release);
             state.waker.take()
         };
         if let Some(waker) = waker {
@@ -436,6 +474,38 @@ impl AsyncFrameChannel {
 
     fn recv(&self) -> AsyncFrameRecv<'_> {
         AsyncFrameRecv { ch: self }
+    }
+
+    /// While the consumer is polling a nested host future it isn't polling
+    /// recv(). Watch the same termination signal without dispatching ordinary
+    /// messages out of wire order or requiring the nested future to wake us.
+    async fn run_nested<F: Future>(&self, future: F) -> Option<F::Output> {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| {
+            if !self.closed.load(Ordering::Acquire) {
+                if let Poll::Ready(value) = future.as_mut().poll(cx) {
+                    return Poll::Ready(Some(value));
+                }
+            }
+            let mut state = self.state.lock().unwrap();
+            if self.closed.load(Ordering::Relaxed) {
+                // The interrupted operation cannot produce a host reply.
+                // Leave only the terminal event for the outer receive loop,
+                // releasing any abandoned callbacks outside the queue lock.
+                let mut skipped = std::mem::take(&mut state.queue);
+                if matches!(
+                    skipped.back(),
+                    Some(FrameEvent::Disconnected(_) | FrameEvent::TimedOut)
+                ) {
+                    state.queue.push_back(skipped.pop_back().unwrap());
+                }
+                drop(state);
+                return Poll::Ready(None);
+            }
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
     }
 }
 
@@ -451,7 +521,7 @@ impl Future for AsyncFrameRecv<'_> {
         if let Some(ev) = state.queue.pop_front() {
             return Poll::Ready(Some(ev));
         }
-        if state.closed {
+        if self.ch.closed.load(Ordering::Relaxed) {
             return Poll::Ready(None);
         }
         state.waker = Some(cx.waker().clone());
@@ -524,15 +594,16 @@ impl Wake for SyncThreadWaker {
     }
 }
 
-fn block_on_sync<F: Future>(fut: F) -> F::Output {
-    let mut fut = std::pin::pin!(fut);
-    let waker = Waker::from(Arc::new(SyncThreadWaker(std::thread::current())));
-    let mut cx = TaskContext::from_waker(&waker);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => std::thread::park(),
-        }
+/// One sync invocation per frame, plus the serial background worker (id 0).
+/// Only a host future that actually suspends needs a disconnect registration.
+struct ParkedCall<'a> {
+    waiters: &'a Mutex<HashMap<u64, std::thread::Thread>>,
+    frame_id: u64,
+}
+
+impl Drop for ParkedCall<'_> {
+    fn drop(&mut self) {
+        self.waiters.lock().unwrap().remove(&self.frame_id);
     }
 }
 
@@ -643,7 +714,7 @@ struct Transfers {
     reads: HashMap<u64, PendingBlobRead>,
 }
 
-type LoadModuleReplySender = mpsc::Sender<Result<(u64, ComponentManifest), String>>;
+type LoadModuleReplySender = mpsc::Sender<Result<(GuestCallback, ComponentManifest), String>>;
 
 /// Drain both pipes before the handshake. A module can log more than a
 /// pipe's capacity during import, before the IPC reader exists.
@@ -713,6 +784,7 @@ pub(crate) struct IpcSession {
     dead: AtomicBool,
     shutting_down: AtomicBool,
     active_frames: Arc<Mutex<HashMap<u64, FrameSink>>>,
+    parked_calls: Mutex<HashMap<u64, std::thread::Thread>>,
     resources: Mutex<Resources>,
     pending_load_modules: Mutex<HashMap<u64, LoadModuleReplySender>>,
     log_sink: Option<LogSink>,
@@ -755,6 +827,7 @@ impl IpcSession {
             dead: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             active_frames: Arc::new(Mutex::new(HashMap::new())),
+            parked_calls: Mutex::new(HashMap::new()),
             resources: Mutex::new(Resources::default()),
             pending_load_modules: Mutex::new(HashMap::new()),
             log_sink,
@@ -844,6 +917,24 @@ impl IpcSession {
             return;
         }
         resources.caller_rpcs.insert(callback_id, revoke);
+    }
+
+    fn publish_child(
+        &self,
+        ctx_id: u64,
+        handle_id: u64,
+        mut child: PendingChild,
+    ) -> Result<(), String> {
+        let mut resources = self.resources.lock().unwrap();
+        if self.dead.load(Ordering::Acquire) || !resources.contexts.contains_key(&ctx_id) {
+            return Err("component installation outlived its context".to_owned());
+        }
+        resources.insert_handle(
+            ctx_id,
+            handle_id,
+            LifecycleHandle::Fiber(child.0.take().unwrap()),
+        );
+        Ok(())
     }
 
     /// Release only callbacks backed by this guest. The caller owns its
@@ -969,7 +1060,7 @@ impl IpcSession {
     pub(crate) fn load_module(
         &self,
         entry_path: &Path,
-    ) -> Result<(u64, ComponentManifest), IpcError> {
+    ) -> Result<(GuestCallback, ComponentManifest), IpcError> {
         if self.dead.load(Ordering::Acquire) {
             return Err(IpcError::Protocol(
                 "component process disconnected".to_owned(),
@@ -1095,7 +1186,7 @@ impl IpcSession {
             };
             match received {
                 Ok(FrameEvent::HostCall(call)) => {
-                    self.handle_host_call(call);
+                    self.handle_host_call(call, deadline);
                 }
                 Ok(FrameEvent::InvokeResult(result)) => {
                     if !result.ok {
@@ -1104,10 +1195,10 @@ impl IpcSession {
                             .unwrap_or_else(|| format!("guest {kind} callback failed"));
                         return Invocation::Failed(message);
                     }
-                    if !result.disposers.is_empty() {
-                        let disposers = result
-                            .disposers
-                            .into_iter()
+                    if let Some(mut returned) = result.disposers {
+                        let disposers = returned
+                            .ids
+                            .drain(..)
                             .filter_map(|disposer_id| {
                                 let cb =
                                     GuestCallback::registered(self, disposer_id, ctx_id).ok()?;
@@ -1238,13 +1329,12 @@ impl IpcSession {
             loop {
                 match ch.recv().await {
                     Some(FrameEvent::HostCall(call)) => {
-                        session
-                            .handle_host_call_async(
-                                call,
-                                ctx_override.clone(),
-                                Some(&mut blob_tracker),
-                            )
-                            .await;
+                        ch.run_nested(session.handle_host_call_async(
+                            call,
+                            ctx_override.clone(),
+                            Some(&mut blob_tracker),
+                        ))
+                        .await;
                     }
                     Some(FrameEvent::InvokeResult(result)) => {
                         guard.disarm();
@@ -1255,11 +1345,11 @@ impl IpcSession {
                                 .unwrap_or_else(|| format!("guest {kind} callback failed"));
                             return AsyncInvocation::Failed(message);
                         }
-                        if !result.disposers.is_empty() {
+                        if let Some(mut returned) = result.disposers {
                             blob_tracker.settle(None);
-                            let disposers = result
-                                .disposers
-                                .into_iter()
+                            let disposers = returned
+                                .ids
+                                .drain(..)
                                 .filter_map(|disposer_id| {
                                     let cb = Arc::new(
                                         GuestCallback::registered(&session, disposer_id, ctx_id)
@@ -1402,16 +1492,22 @@ impl IpcSession {
                         let req_id = call.req_id;
                         let next_val = call.params.get("value").cloned().unwrap_or(Value::Null);
                         match next_slot.take() {
-                            Some(next_fn) => match next_fn.call(next_val).await {
-                                Ok(out) => session.send_reply(req_id, true, Some(out), None, &[]),
-                                Err(err) => session.send_reply(
-                                    req_id,
-                                    false,
-                                    None,
-                                    Some(err.to_string()),
-                                    &[],
-                                ),
-                            },
+                            Some(next_fn) => {
+                                let next = async move { next_fn.call(next_val).await };
+                                match ch.run_nested(next).await {
+                                    Some(Ok(out)) => {
+                                        session.send_reply(req_id, true, Some(out), None, &[])
+                                    }
+                                    Some(Err(err)) => session.send_reply(
+                                        req_id,
+                                        false,
+                                        None,
+                                        Some(err.to_string()),
+                                        &[],
+                                    ),
+                                    None => continue,
+                                }
+                            }
                             None => session.send_reply(
                                 req_id,
                                 false,
@@ -1422,9 +1518,12 @@ impl IpcSession {
                         }
                     }
                     Some(FrameEvent::HostCall(call)) => {
-                        session
-                            .handle_host_call_async(call, None, Some(&mut blob_tracker))
-                            .await;
+                        ch.run_nested(session.handle_host_call_async(
+                            call,
+                            None,
+                            Some(&mut blob_tracker),
+                        ))
+                        .await;
                     }
                     Some(FrameEvent::InvokeResult(result)) => {
                         guard.disarm();
@@ -1552,7 +1651,7 @@ impl IpcSession {
                     }
                 }
                 Ok(FrameEvent::HostCall(call)) => {
-                    self.handle_host_call(call);
+                    self.handle_host_call(call, deadline);
                 }
                 Ok(FrameEvent::InvokeResult(result)) => {
                     if result.ok {
@@ -1583,9 +1682,15 @@ impl IpcSession {
         }
     }
 
-    fn handle_host_call(self: &Arc<Self>, call: HostCall) {
+    fn handle_host_call(self: &Arc<Self>, call: HostCall, deadline: Option<Instant>) {
         let req_id = call.req_id;
-        match self.execute_host_call_with_ctx(call, None) {
+        let outcome = self.execute_host_call_with_ctx(call, None, deadline);
+        // Let the outer loop send cancellation instead of racing it with
+        // an error reply for an interrupted host call.
+        if self.dead.load(Ordering::Acquire) || deadline.is_some_and(|d| d <= Instant::now()) {
+            return;
+        }
+        match outcome {
             Ok((value, binary)) => self.send_reply(req_id, true, Some(value), None, &binary),
             Err(error) => self.send_reply(req_id, false, None, Some(error), &[]),
         }
@@ -1806,20 +1911,18 @@ impl IpcSession {
                 let handle = ctx
                     .component_dyn(child, config)
                     .map_err(|err| err.to_string())?;
-                let snapshot = handle.settled().await;
                 let fiber_id = handle.id();
+                let settled = handle.settled();
+                let pending = PendingChild(Some(handle));
+                let snapshot = settled.await;
                 let state = snapshot.state.as_str();
-                self.resources.lock().unwrap().insert_handle(
-                    call.ctx_id,
-                    handle_id,
-                    LifecycleHandle::Fiber(handle),
-                );
+                self.publish_child(call.ctx_id, handle_id, pending)?;
                 return Ok((json!({ "fiber_id": fiber_id, "state": state }), Vec::new()));
             }
             _ => {}
         }
 
-        self.execute_host_call_with_ctx(call, ctx_override.as_ref())
+        self.execute_host_call_with_ctx(call, ctx_override.as_ref(), None)
     }
 
     fn resolve_ctx(
@@ -1837,10 +1940,54 @@ impl IpcSession {
             .ok_or_else(|| format!("unknown or disposed context id `{ctx_id}`"))
     }
 
+    /// Keep synchronous tunneling on the caller's thread, including the
+    /// dynamic effect scope, but interrupt a parked wait on exit or deadline.
+    fn wait_host<F: Future>(
+        &self,
+        frame_id: u64,
+        deadline: Option<Instant>,
+        fut: F,
+    ) -> Result<F::Output, String> {
+        let mut fut = std::pin::pin!(fut);
+        let thread = std::thread::current();
+        let waker = Waker::from(Arc::new(SyncThreadWaker(thread.clone())));
+        let mut cx = TaskContext::from_waker(&waker);
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return Ok(out);
+        }
+        self.parked_calls.lock().unwrap().insert(frame_id, thread);
+        let _parked = ParkedCall {
+            waiters: &self.parked_calls,
+            frame_id,
+        };
+        loop {
+            // Recheck *after* registration. An unpark before park is retained.
+            if self.dead.load(Ordering::Acquire) {
+                return Err("component process disconnected".into());
+            }
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("IPC invocation timed out".into());
+                }
+                std::thread::park_timeout(remaining);
+            } else {
+                std::thread::park();
+            }
+            if self.dead.load(Ordering::Acquire) || deadline.is_some_and(|d| d <= Instant::now()) {
+                continue;
+            }
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return Ok(out);
+            }
+        }
+    }
+
     fn execute_host_call_with_ctx(
         self: &Arc<Self>,
         call: HostCall,
         ctx_override: Option<&(u64, Context)>,
+        deadline: Option<Instant>,
     ) -> Result<(Value, Vec<u8>), String> {
         if self.dead.load(Ordering::Acquire) {
             return Err("component process disconnected".to_owned());
@@ -2153,7 +2300,7 @@ impl IpcSession {
             "serial" => {
                 let name = required_str(&call.params, "name")?;
                 let args = call.params.get("args").cloned().unwrap_or(Value::Null);
-                match block_on_sync(ctx.serial(&name, &args)) {
+                match self.wait_host(call.frame_id, deadline, ctx.serial(&name, &args))? {
                     Some(value) => Ok((json!({ "bailed": true, "value": value }), Vec::new())),
                     None => Ok((json!({ "bailed": false, "value": null }), Vec::new())),
                 }
@@ -2161,10 +2308,12 @@ impl IpcSession {
             "parallel" => {
                 let name = required_str(&call.params, "name")?;
                 let args = call.params.get("args").cloned().unwrap_or(Value::Null);
-                block_on_sync(ctx.parallel(&name, &args));
+                self.wait_host(call.frame_id, deadline, ctx.parallel(&name, &args))?;
                 Ok((Value::Null, Vec::new()))
             }
-            "call_rpc" | "call_rpc_positional" => block_on_sync(call.invoke_rpc(&ctx)),
+            "call_rpc" | "call_rpc_positional" => {
+                self.wait_host(call.frame_id, deadline, call.invoke_rpc(&ctx))?
+            }
             "middleware" => {
                 let scope = call.params["scope"].as_str().unwrap_or("global");
                 let name = required_str(&call.params, "name")?;
@@ -2310,11 +2459,7 @@ impl IpcSession {
                     .map_err(|err| err.to_string())?;
                 let fiber_id = handle.id();
                 let state = handle.state().as_str();
-                self.resources.lock().unwrap().insert_handle(
-                    call.ctx_id,
-                    handle_id,
-                    LifecycleHandle::Fiber(handle),
-                );
+                self.publish_child(call.ctx_id, handle_id, PendingChild(Some(handle)))?;
                 Ok((json!({ "fiber_id": fiber_id, "state": state }), Vec::new()))
             }
             "blob_write" => {
@@ -2500,6 +2645,10 @@ impl IpcSession {
         // waiter. A wake can synchronously re-enter the host.
         let senders = std::mem::take(&mut *self.active_frames.lock().unwrap());
         let load_waiters = std::mem::take(&mut *self.pending_load_modules.lock().unwrap());
+        let parked = std::mem::take(&mut *self.parked_calls.lock().unwrap());
+        for thread in parked.into_values() {
+            thread.unpark();
+        }
         for tx in senders.into_values() {
             let _ = tx.send(FrameEvent::Disconnected(reason.clone()));
         }
@@ -2736,7 +2885,7 @@ fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<BackgroundHostCall>) {
                 ctx_override,
                 _caller,
             } = bg;
-            let outcome = session.execute_host_call_with_ctx(call, ctx_override.as_ref());
+            let outcome = session.execute_host_call_with_ctx(call, ctx_override.as_ref(), None);
             if is_blob_mint {
                 if let Ok((ref value, _)) = outcome {
                     blob_frame.keep_returned(Some(value));
@@ -2846,15 +2995,23 @@ fn dispatch_frame(
         }
         "invoke_result" => {
             let frame_id = frame.header["frame_id"].as_u64().unwrap_or(0);
-            let disposers = frame.header["disposers"]
+            let ids: Vec<_> = frame.header["disposers"]
                 .as_array()
-                .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_u64)
+                        .filter(|&id| id != 0)
+                        .collect()
+                })
                 .unwrap_or_default();
             let result = InvokeResult {
                 ok: frame.header["ok"].as_bool().unwrap_or(false),
                 bailed: frame.header["bailed"].as_bool().unwrap_or(false),
                 value: frame.header.get("value").cloned(),
-                disposers,
+                disposers: (!ids.is_empty()).then(|| ReturnedDisposers {
+                    session: Arc::downgrade(session),
+                    ids,
+                }),
                 error: frame.header["error"].as_str().map(str::to_owned),
             };
             let maybe_tx = session
@@ -2871,35 +3028,24 @@ fn dispatch_frame(
         "load_module_reply" => {
             let req_id = frame.header["req_id"].as_u64().unwrap_or(0);
             let maybe_tx = session.pending_load_modules.lock().unwrap().remove(&req_id);
+            let reply = if !frame.header["ok"].as_bool().unwrap_or(false) {
+                Err(frame.header["error"]
+                    .as_str()
+                    .unwrap_or("guest load_module failed")
+                    .to_owned())
+            } else if let Some(id) = frame.header["callback_id"].as_u64().filter(|&id| id != 0) {
+                // Adopt before parsing, even if the request already timed out.
+                // Dropping a buffered success must release the callback too.
+                let callback = GuestCallback::new(session.clone(), id);
+                let empty = json!({});
+                parse_manifest(frame.header.get("manifest").unwrap_or(&empty))
+                    .map(|manifest| (callback, manifest))
+                    .map_err(|e| e.to_string())
+            } else {
+                Err("guest load_module returned invalid callback_id 0".to_owned())
+            };
             if let Some(tx) = maybe_tx {
-                if frame.header["ok"].as_bool().unwrap_or(false) {
-                    let callback_id = frame.header["callback_id"].as_u64().unwrap_or(0);
-                    if callback_id == 0 {
-                        let _ = tx.send(Err(
-                            "guest load_module returned invalid callback_id 0".to_owned()
-                        ));
-                        return None;
-                    }
-                    let manifest_val = frame
-                        .header
-                        .get("manifest")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    match parse_manifest(&manifest_val) {
-                        Ok(manifest) => {
-                            let _ = tx.send(Ok((callback_id, manifest)));
-                        }
-                        Err(err) => {
-                            let _ = tx.send(Err(err.to_string()));
-                        }
-                    }
-                } else {
-                    let err = frame.header["error"]
-                        .as_str()
-                        .unwrap_or("guest load_module failed")
-                        .to_owned();
-                    let _ = tx.send(Err(err));
-                }
+                let _ = tx.send(reply);
             }
             None
         }
@@ -2982,6 +3128,69 @@ fn drain_output_stream<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn block_on_sync<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = Waker::from(Arc::new(SyncThreadWaker(std::thread::current())));
+        let mut cx = TaskContext::from_waker(&waker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => {
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .expect("test future stalled");
+                    std::thread::park_timeout(remaining);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn termination_preempts_a_ready_nested_continuation_and_queued_calls() {
+        for exit in [false, true] {
+            let ch = AsyncFrameChannel::new();
+            let mut polls = 0;
+            let mut task = Box::pin(ch.run_nested(std::future::poll_fn(|_| {
+                polls += 1;
+                if polls == 1 {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })));
+            let mut cx = TaskContext::from_waker(Waker::noop());
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            let queued = || {
+                FrameEvent::HostCall(HostCall {
+                    req_id: 9,
+                    frame_id: 1,
+                    ctx_id: 1,
+                    op: "set".into(),
+                    params: Value::Null,
+                    binary: vec![],
+                })
+            };
+            assert!(ch.send(queued()));
+            assert!(ch.send(if exit {
+                FrameEvent::Disconnected("exit".into())
+            } else {
+                FrameEvent::TimedOut
+            }));
+            assert!(!ch.send(queued()));
+            assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(None));
+            drop(task);
+            assert_eq!(polls, 1);
+            match block_on_sync(ch.recv()) {
+                Some(FrameEvent::Disconnected(_)) => assert!(exit),
+                Some(FrameEvent::TimedOut) => assert!(!exit),
+                _ => panic!("lost termination or executed stale work"),
+            }
+            assert!(block_on_sync(ch.recv()).is_none());
+            assert!(block_on_sync(ch.run_nested(std::future::ready(()))).is_none());
+        }
+    }
 
     #[test]
     fn positional_rpc_rejects_malformed_arguments_before_dispatch() {
@@ -3277,6 +3486,108 @@ mod tests {
     }
 
     #[test]
+    fn module_replies_release_callbacks_on_timeout_rejection_and_abandonment() {
+        let (session, mut guest) = mock_tcp_session(None);
+        guest
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(guest.try_clone().unwrap());
+        let pending = |id| {
+            let (tx, rx) = mpsc::channel();
+            session.pending_load_modules.lock().unwrap().insert(id, tx);
+            rx
+        };
+        // 1 timed out before dispatch. 2 timed out after dispatch acquired
+        // its sender. 3 failed validation. 4 abandons a buffered success.
+        drop(pending(2));
+        let rejected = pending(3);
+        let abandoned = pending(4);
+        let accepted = pending(5);
+        for id in 1..=5 {
+            let manifest = if id == 3 {
+                json!({"name": 42})
+            } else {
+                json!({})
+            };
+            write_frame(
+                &mut guest,
+                &json!({
+                    "type": "load_module_reply", "req_id": id, "ok": true,
+                    "callback_id": id + 10, "manifest": manifest
+                }),
+                &[],
+            )
+            .unwrap();
+        }
+        assert!(
+            rejected
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .is_err()
+        );
+        let live = accepted
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        drop(abandoned);
+        // A marker in the same stream proves that the delivered module is
+        // still owned by its consumer. No sleep or timing window is needed.
+        session.send_drop_callback(99);
+        drop(live);
+        let mut drops = Vec::new();
+        for _ in 0..6 {
+            let frame = read_frame(&mut reader, 1024 * 1024).unwrap().unwrap();
+            assert_eq!(frame.header["type"], "drop_callback");
+            drops.push(frame.header["callback_id"].as_u64().unwrap());
+        }
+        assert_eq!(drops, [11, 12, 13, 14, 99, 15]);
+    }
+
+    #[test]
+    fn abandoned_invoke_results_release_their_disposers() {
+        let (session, mut guest) = mock_tcp_session(None);
+        guest
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(guest.try_clone().unwrap());
+        let ch = AsyncFrameChannel::new();
+        session
+            .active_frames
+            .lock()
+            .unwrap()
+            .insert(2, FrameSink::Async(ch.clone()));
+        let (tx, rx) = mpsc::channel();
+        session
+            .active_frames
+            .lock()
+            .unwrap()
+            .insert(3, FrameSink::Sync(tx));
+        // Frame 1 already ended. Frame 2 has a result enqueued but its
+        // future is dropped before consuming it. Frame 3 is a barrier.
+        for id in 1..=3 {
+            write_frame(
+                &mut guest,
+                &json!({
+                    "type": "invoke_result", "frame_id": id, "ok": true,
+                    "disposers": [10 * id + 1, 10 * id + 2]
+                }),
+                &[],
+            )
+            .unwrap();
+        }
+        let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        session.active_frames.lock().unwrap().remove(&2);
+        drop(ch);
+        session.send_drop_callback(99);
+        drop(received);
+        for expected in [12, 11, 22, 21, 99, 32, 31] {
+            let frame = read_frame(&mut reader, 1024 * 1024).unwrap().unwrap();
+            assert_eq!(frame.header["type"], "drop_callback");
+            assert_eq!(frame.header["callback_id"], expected);
+        }
+    }
+
+    #[test]
     fn mock_tcp_session_covers_ended_frame_zero_cb_and_async_blob_settlement() {
         let (session, mut guest) = mock_tcp_session(None);
         let mut guest_reader = BufReader::new(guest.try_clone().unwrap());
@@ -3326,7 +3637,8 @@ mod tests {
         let err = rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
-            .unwrap_err();
+            .err()
+            .expect("invalid module callback");
         assert!(err.contains("callback_id 0"), "{err}");
 
         // 3. Background blob_write keeps its returned reference alive for adoption.

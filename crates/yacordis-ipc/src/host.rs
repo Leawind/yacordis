@@ -17,7 +17,7 @@ use crate::protocol::{
     ENV_ENDPOINT, ENV_PROTOCOL, ENV_TOKEN, MAX_FRAME_BYTES, PROTOCOL_VERSION, constant_time_eq,
     generate_token, inject_of, parse_manifest, read_frame, write_frame,
 };
-use crate::session::{DisconnectCallback, GuestCallback, IpcSession, LogSink};
+use crate::session::{DisconnectCallback, IpcSession, LogSink};
 use crate::transport::{Listener, TransportKind};
 
 /// Options controlling how an [`IpcComponentHost`] spawns and supervises a
@@ -500,7 +500,7 @@ impl IpcComponentHost {
             .unwrap()
             .clone()
             .ok_or_else(|| IpcError::Protocol("component host is unloaded".to_owned()))?;
-        let (callback_id, manifest) = session.load_module(entry.as_ref())?;
+        let (callback, manifest) = session.load_module(entry.as_ref())?;
         if !session.is_alive() {
             return Err(IpcError::Protocol(
                 "component process disconnected during load_module".into(),
@@ -510,8 +510,8 @@ impl IpcComponentHost {
             manifest.name.clone(),
             inject_of(&manifest),
             manifest.provides.clone(),
-            session.clone(),
-            GuestCallback::new(session, callback_id),
+            session,
+            callback,
             Arc::clone(&self.lease),
         );
         Ok(IpcModuleComponent {
