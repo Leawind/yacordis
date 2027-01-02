@@ -531,10 +531,7 @@ impl Context {
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let raw = RawFuture::from_output_future(self.env, async move {
-            future.await;
-            RawFutureOutput::Empty
-        });
+        let raw = RawFuture::from_mapped_future(self.env, future, |()| RawFutureOutput::Empty);
         let id = unsafe {
             ((*self.env).spawn_future)(self.handle, RawSlice::from_bytes(label.as_bytes()), raw)
         };

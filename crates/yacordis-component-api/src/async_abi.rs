@@ -128,6 +128,24 @@ pub enum RawFutureOutput {
     Error(String),
 }
 
+// An `async move { map(future.await) }` adapter would drop the user future
+// inside poll, losing its output (including any disposers) if Drop panics.
+struct MapOutput<F, M> {
+    future: F,
+    map: M,
+}
+
+impl<F: Future, M: Fn(F::Output) -> RawFutureOutput + Copy> Future for MapOutput<F, M> {
+    type Output = RawFutureOutput;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let map = self.map;
+        // SAFETY: the inner future stays pinned until the adapter drops in place.
+        let future = unsafe { self.map_unchecked_mut(|this| &mut this.future) };
+        future.poll(cx).map(map)
+    }
+}
+
 struct ErasedFutureState {
     env: *const HostVTable,
     future: Option<Pin<Box<dyn Future<Output = RawFutureOutput> + Send>>>,
@@ -136,6 +154,14 @@ struct ErasedFutureState {
 // SAFETY: `HostVTable` is a static immutable function-pointer table and the
 // boxed future is `Send`.
 unsafe impl Send for ErasedFutureState {}
+
+impl ErasedFutureState {
+    fn drop_future(&mut self) -> std::thread::Result<()> {
+        // Retire the slot before calling user Drop, even if it unwinds.
+        let future = self.future.take();
+        catch_unwind(AssertUnwindSafe(|| drop(future)))
+    }
+}
 
 unsafe extern "C" fn poll_erased_future(
     data: *mut c_void,
@@ -155,9 +181,16 @@ unsafe extern "C" fn poll_erased_future(
     match poll {
         Ok(Poll::Pending) => POLL_PENDING,
         Ok(Poll::Ready(output)) => {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                state.future = None;
-            }));
+            // Keep an explicit poll error. If Drop invalidates a successful
+            // setup, the host cannot accept callbacks alongside POLL_PANIC.
+            if state.drop_future().is_err() && !matches!(output, RawFutureOutput::Error(_)) {
+                if let RawFutureOutput::Disposers(disposables) = output {
+                    for disposable in disposables.into_iter().rev() {
+                        disposable.rollback(state.env);
+                    }
+                }
+                return POLL_PANIC;
+            }
             match output {
                 RawFutureOutput::Empty => POLL_READY_OK,
                 RawFutureOutput::Json(value) => {
@@ -200,9 +233,7 @@ unsafe extern "C" fn poll_erased_future(
             }
         }
         Err(_) => {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                state.future = None;
-            }));
+            let _ = state.drop_future();
             POLL_PANIC
         }
     }
@@ -239,6 +270,14 @@ impl RawFuture {
             poll_fn: Some(poll_erased_future),
             drop_fn: Some(drop_erased_future),
         }
+    }
+
+    pub(crate) fn from_mapped_future<F, M>(env: *const HostVTable, future: F, map: M) -> Self
+    where
+        F: Future + Send + 'static,
+        M: Fn(F::Output) -> RawFutureOutput + Copy + Send + 'static,
+    {
+        Self::from_output_future(env, MapOutput { future, map })
     }
 
     /// Construct a [`RawFuture`] that immediately resolves with an error message.
@@ -287,11 +326,8 @@ impl AsyncCallback {
             };
             let context = Context::from_raw(env, ctx);
             match catch_unwind(AssertUnwindSafe(|| f(context, payload))) {
-                Ok(fut) => RawFuture::from_output_future(env, async move {
-                    match fut.await {
-                        Some(val) => RawFutureOutput::Json(val),
-                        None => RawFutureOutput::Empty,
-                    }
+                Ok(fut) => RawFuture::from_mapped_future(env, fut, |value| {
+                    value.map_or(RawFutureOutput::Empty, RawFutureOutput::Json)
                 }),
                 Err(_) => RawFuture::ready_err(env, "async listener panicked"),
             }
@@ -342,11 +378,9 @@ impl AsyncCallback {
             };
             let context = Context::from_raw(env, ctx);
             match catch_unwind(AssertUnwindSafe(|| f(context))) {
-                Ok(fut) => RawFuture::from_output_future(env, async move {
-                    match fut.await {
-                        Ok(disposables) => RawFutureOutput::Disposers(disposables),
-                        Err(err) => RawFutureOutput::Error(err.to_string()),
-                    }
+                Ok(fut) => RawFuture::from_mapped_future(env, fut, |result| match result {
+                    Ok(disposables) => RawFutureOutput::Disposers(disposables),
+                    Err(err) => RawFutureOutput::Error(err.to_string()),
                 }),
                 Err(_) => RawFuture::ready_err(env, "async effect setup panicked"),
             }
@@ -560,23 +594,85 @@ mod tests {
         }
     }
 
+    fn poll_raw(raw: &RawFuture) -> (i32, RawBuffer, RawCallbacks) {
+        let mut out = RawBuffer::EMPTY;
+        let mut cbs = RawCallbacks::EMPTY;
+        let code = unsafe {
+            (raw.poll_fn.unwrap())(
+                raw.data,
+                raw_waker_from_std(Waker::noop()),
+                &mut out,
+                &mut cbs,
+            )
+        };
+        (code, out, cbs)
+    }
+
+    fn drop_raw(raw: RawFuture) {
+        if let Some(d) = raw.drop_fn {
+            unsafe { d(raw.data) };
+        }
+    }
+
+    #[test]
+    fn raw_future_drop_panic_preserves_poll_errors_and_rolls_back_unpublished_outputs() {
+        struct PanicOnDrop(Option<RawFutureOutput>, Arc<AtomicUsize>);
+        impl Future for PanicOnDrop {
+            type Output = RawFutureOutput;
+
+            fn poll(mut self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<Self::Output> {
+                Poll::Ready(self.0.take().expect("poll failed"))
+            }
+        }
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                panic!("drop failed");
+            }
+        }
+
+        let (record, steps) = std::sync::mpsc::channel();
+        let last = record.clone();
+        let cleanup = vec![
+            Disposable::new(move || record.send(1).unwrap()),
+            Disposable::new(move || {
+                last.send(2).unwrap();
+                panic!("cleanup failed");
+            }),
+        ];
+        for (output, expected) in [
+            (None, POLL_PANIC),
+            (
+                Some(RawFutureOutput::Error("original".into())),
+                POLL_READY_ERR,
+            ),
+            (Some(RawFutureOutput::Json(Value::Bool(true))), POLL_PANIC),
+            (Some(RawFutureOutput::Disposers(cleanup)), POLL_PANIC),
+        ] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let raw = RawFuture::from_output_future(
+                std::ptr::null(),
+                PanicOnDrop(output, Arc::clone(&drops)),
+            );
+            let (code, out, callbacks) = poll_raw(&raw);
+            assert_eq!(code, expected);
+            assert!(callbacks.ptr.is_null() && callbacks.len == 0);
+            if code == POLL_READY_ERR {
+                assert_eq!(buffer::buffer_to_string(out), "original");
+                buffer::free_buffer(out);
+            } else {
+                assert!(out.ptr.is_null() && out.len == 0);
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(poll_raw(&raw).0, POLL_READY_OK);
+            drop_raw(raw);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(steps.try_iter().collect::<Vec<_>>(), [2, 1]);
+    }
+
     #[test]
     fn raw_future_variants_repoll_and_null_out_pointers() {
-        let waker = Waker::from(Arc::new(TestWake(AtomicUsize::new(0))));
-        let poll_raw = |raw: &RawFuture| {
-            let mut out = RawBuffer::EMPTY;
-            let mut cbs = RawCallbacks::EMPTY;
-            let code = unsafe {
-                (raw.poll_fn.unwrap())(raw.data, raw_waker_from_std(&waker), &mut out, &mut cbs)
-            };
-            (code, out, cbs)
-        };
-        let drop_raw = |raw: RawFuture| {
-            if let Some(d) = raw.drop_fn {
-                unsafe { d(raw.data) };
-            }
-        };
-
         // Empty + re-poll after ready
         let empty =
             RawFuture::from_output_future(std::ptr::null(), async { RawFutureOutput::Empty });
@@ -642,7 +738,7 @@ mod tests {
         let code = unsafe {
             (err.poll_fn.unwrap())(
                 err.data,
-                raw_waker_from_std(&waker),
+                raw_waker_from_std(Waker::noop()),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             )
@@ -652,7 +748,7 @@ mod tests {
 
         // RawFuture::EMPTY in HostFuture resolves immediately.
         let mut empty_host = HostFuture::new(std::ptr::null(), RawFuture::EMPTY, |_, code, _| code);
-        let mut cx = TaskContext::from_waker(&waker);
+        let mut cx = TaskContext::from_waker(Waker::noop());
         assert!(matches!(
             Pin::new(&mut empty_host).poll(&mut cx),
             Poll::Ready(POLL_READY_OK)
@@ -661,15 +757,10 @@ mod tests {
 
     #[test]
     fn async_callbacks_cover_success_error_reuse_and_panics() {
-        let waker = Waker::from(Arc::new(TestWake(AtomicUsize::new(0))));
         let poll_and_drop = |raw: RawFuture| {
-            let mut out = RawBuffer::EMPTY;
-            let mut cbs = RawCallbacks::EMPTY;
-            let code = unsafe {
-                (raw.poll_fn.unwrap())(raw.data, raw_waker_from_std(&waker), &mut out, &mut cbs)
-            };
-            unsafe { (raw.drop_fn.unwrap())(raw.data) };
-            (code, out, cbs)
+            let result = poll_raw(&raw);
+            drop_raw(raw);
+            result
         };
 
         let l =

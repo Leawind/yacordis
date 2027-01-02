@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 
 use serde_json::{Value, json};
 use yacordis_component_api::{
@@ -7,6 +8,27 @@ use yacordis_component_api::{
 };
 
 struct AsyncDemo;
+
+struct PanicOnDrop<T>(Context, Option<T>);
+
+impl<T: Unpin> Future for PanicOnDrop<T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<T> {
+        Poll::Ready(self.1.take().unwrap())
+    }
+}
+
+impl<T> Drop for PanicOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.emit("async-demo/rollback", &json!("drop"));
+        panic!("guest future drop");
+    }
+}
+
+fn record(ctx: Context, step: &'static str) -> Disposable {
+    Disposable::new(move || ctx.emit("async-demo/rollback", &json!(step)))
+}
 
 impl AsyncComponent for AsyncDemo {
     fn name(&self) -> Option<&str> {
@@ -22,6 +44,32 @@ impl AsyncComponent for AsyncDemo {
         ctx: Context,
         config: Value,
     ) -> Pin<Box<dyn Future<Output = ComponentResult> + Send>> {
+        if let Some(mode) = config.get("drop_panic").and_then(Value::as_str) {
+            ctx.set("async_ready", json!("staged")).unwrap();
+            ctx.effect("registered", move |_| Ok(vec![record(ctx, "registered")]))
+                .unwrap();
+            if mode == "effect" {
+                return Box::pin(async move {
+                    ctx.effect_async("fragile", |inner| {
+                        inner
+                            .effect("nested", move |_| Ok(vec![record(inner, "nested")]))
+                            .unwrap();
+                        let cleanup = vec![record(inner, "first"), record(inner, "second")];
+                        PanicOnDrop(inner, Some(Ok(cleanup)))
+                    })
+                    .await
+                    .map_err(ComponentError::new)?;
+                    Ok(())
+                });
+            }
+            let result = if mode == "error" {
+                Err(ComponentError::new("original apply error"))
+            } else {
+                Ok(())
+            };
+            return Box::pin(PanicOnDrop(ctx, Some(result)));
+        }
+
         Box::pin(async move {
             // Optional rogue-thread test mode for verifying host I1 runtime detection.
             if let Some(signal_path) = config.get("rogue_signal_path").and_then(Value::as_str) {

@@ -109,11 +109,13 @@ pub use context::{
 
 /// Generate the exported symbols the loader expects.
 ///
-/// Takes an expression that constructs the component instance; it is built
-/// once on first use and lives for the whole process:
+/// The expression constructs the component on first use. The instance
+/// lives for the whole process.
 ///
-/// ```ignore
-/// register_component!(Greeter::new());
+/// ```no_run
+/// use yacordis_component_api::prelude::*;
+///
+/// register_component!(|_: &Context, _: &Value| Ok(()));
 /// ```
 #[macro_export]
 macro_rules! register_component {
@@ -282,11 +284,9 @@ unsafe extern "C" fn apply_async_trampoline_static(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         component.apply(context, config)
     })) {
-        Ok(fut) => RawFuture::from_output_future(env, async move {
-            match fut.await {
-                Ok(()) => RawFutureOutput::Empty,
-                Err(err) => RawFutureOutput::Error(err.to_string()),
-            }
+        Ok(fut) => RawFuture::from_mapped_future(env, fut, |result| match result {
+            Ok(()) => RawFutureOutput::Empty,
+            Err(err) => RawFutureOutput::Error(err.to_string()),
         }),
         Err(_) => RawFuture::ready_err(env, "async component apply panicked"),
     }

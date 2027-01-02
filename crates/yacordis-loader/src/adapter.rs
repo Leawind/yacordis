@@ -778,6 +778,63 @@ mod tests {
     }
 
     #[test]
+    fn raw_apply_drop_panic_must_not_commit_a_staged_service() {
+        use yacordis_component_api::{HostVTable, RawFutureOutput};
+
+        // Exercise the ABI directly, without the AsyncComponent trampoline.
+        struct Apply(u64);
+        impl Future for Apply {
+            type Output = RawFutureOutput;
+
+            fn poll(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<Self::Output> {
+                let ctx = handles().get_context(self.0).unwrap();
+                Poll::Ready(match ctx.set("staged", Arc::new(json!(42))) {
+                    Ok(()) => RawFutureOutput::Empty,
+                    Err(err) => RawFutureOutput::Error(err.to_string()),
+                })
+            }
+        }
+        impl Drop for Apply {
+            fn drop(&mut self) {
+                panic!("raw apply drop");
+            }
+        }
+        unsafe extern "C" fn start(
+            _: *mut std::ffi::c_void,
+            env: *const HostVTable,
+            handle: u64,
+            _: RawSlice,
+        ) -> RawFuture {
+            RawFuture::from_output_future(env, Apply(handle))
+        }
+
+        let _serial = crate::blobs::serial_blob_tests();
+        let component = FfiComponent::new(
+            None,
+            yacordis::Inject::none(),
+            vec!["staged".into()],
+            SendCallback::capture(Callback::NULL),
+            Some(SendAsyncCallback::capture(AsyncCallback {
+                start_fn: Some(start),
+                ..AsyncCallback::NULL
+            })),
+        );
+        let ctx = yacordis::Context::new();
+        let owner = ctx.component(component, Value::Null).unwrap();
+        let outcome = owner.settle(std::time::Duration::from_secs(3));
+        assert!(!ctx.has("staged"), "a failed apply published its service");
+        assert_eq!(outcome.state, yacordis::FiberState::Failed);
+        assert!(
+            owner
+                .error()
+                .unwrap()
+                .contains("component async future panicked")
+        );
+        owner.dispose();
+        handles().sweep_dead_contexts();
+    }
+
+    #[test]
     fn disarmed_callback_state_is_released_exactly_once() {
         let _serial = crate::blobs::serial_blob_tests();
         let drops = Arc::new(AtomicUsize::new(0));

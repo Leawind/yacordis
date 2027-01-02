@@ -289,6 +289,69 @@ fn async_cdylib_full_lifecycle_events_rpc_and_clean_unload() {
 }
 
 #[test]
+fn async_cdylib_drop_panic_rolls_back_once_and_allows_a_valid_update() {
+    let artifact = common::unique_fixture_copy("async_and_verify", "drop_panic", "async-component");
+    let lib = Loader::load_file(&artifact).unwrap();
+    let ctx = Context::new();
+    let (trace, steps) = std::sync::mpsc::channel();
+    let record = trace.clone();
+    ctx.on("async-demo/rollback", move |_, step| {
+        record.send(step.clone()).unwrap();
+        None
+    })
+    .unwrap();
+    ctx.on_component_error(move |_, _, _| trace.send(json!("error")).unwrap())
+        .unwrap();
+
+    block_on(async {
+        let handle = lib
+            .install_async(&ctx, json!({"delay_ms": 0}))
+            .await
+            .unwrap();
+        assert!(handle.is_active());
+        for (mode, message, expected) in [
+            (
+                "apply",
+                "component async future panicked",
+                json!(["drop", "registered", "error"]),
+            ),
+            (
+                "error",
+                "original apply error",
+                json!(["drop", "registered", "error"]),
+            ),
+            (
+                "effect",
+                "component async future panicked",
+                json!(["drop", "second", "first", "nested", "registered", "error"]),
+            ),
+        ] {
+            let err = handle
+                .update_async(json!({"drop_panic": mode}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(message), "{mode}: {err}");
+            assert_eq!(handle.state(), FiberState::Failed);
+            assert!(!ctx.has("async_ready"));
+            assert_eq!(Value::Array(steps.try_iter().collect()), expected, "{mode}");
+            assert_eq!(lib.audit().live_futures, 0);
+            handle
+                .update_async(json!({"delay_ms": 0, "status": mode}))
+                .await
+                .unwrap();
+            assert!(handle.is_active());
+            assert_eq!(ctx.get::<Value>("async_ready").unwrap()["status"], mode);
+        }
+        assert!(handle.dispose_async().await);
+        lib.unload_async().await.unwrap();
+        assert!(steps.try_recv().is_err());
+        let audit = lib.audit();
+        assert_eq!(audit.live_futures, 0);
+        assert_eq!(audit.allocated_buffers, 0);
+    });
+}
+
+#[test]
 fn async_cdylib_cancellation_on_dispose_while_loading() {
     let artifact =
         common::unique_fixture_copy("async_and_verify", "cancel_loading", "async-component");

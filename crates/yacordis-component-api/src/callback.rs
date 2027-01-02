@@ -37,6 +37,23 @@ impl Disposable {
     pub(crate) fn into_raw(mut self) -> Callback {
         std::mem::replace(&mut self.0, Callback::NULL)
     }
+
+    pub(crate) fn rollback(self, env: *const HostVTable) {
+        // SAFETY: we still own this one-shot. Its disposer trampoline ignores
+        // the context and outputs, catches panics, and leaves Drop to free it.
+        if let Some(invoke) = self.0.invoke {
+            unsafe {
+                invoke(
+                    self.0.user_data,
+                    env,
+                    0,
+                    RawSlice::EMPTY,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
 }
 
 impl Drop for Disposable {

@@ -194,7 +194,8 @@ pub const POLL_READY_OK: i32 = 1;
 pub const POLL_READY_DISPOSERS: i32 = 2;
 /// Poll return code: future resolved with a UTF-8 error message in `out_json`.
 pub const POLL_READY_ERR: i32 = 3;
-/// Poll return code: future panicked inside `poll_fn`.
+/// Poll or teardown panicked. No output ownership transfers on this code.
+/// An explicit error from poll takes precedence over a teardown panic.
 pub const POLL_PANIC: i32 = -1;
 
 /// A boxed, pinned future crossing the C ABI in either direction.
