@@ -120,7 +120,7 @@ impl Registry {
         }
         self.link(key, &fiber.name, fiber);
         self.index_cycle_candidate(fiber, &inner);
-        for (name, _) in inner.deps.inject.iter() {
+        for (name, _) in inner.deps.declarations() {
             self.subscribe(fiber, name);
         }
         Ok(())
@@ -315,7 +315,7 @@ pub(crate) fn remove_fiber(core: &Arc<Core>, fiber: &Arc<Fiber>) {
     };
     {
         let inner = fiber.inner.lock().unwrap();
-        for (name, _) in inner.deps.inject.iter() {
+        for (name, _) in inner.deps.declarations() {
             registry.unsubscribe(fiber, name);
         }
     }

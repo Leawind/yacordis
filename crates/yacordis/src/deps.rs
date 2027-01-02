@@ -155,10 +155,16 @@ impl Fiber {
 
 pub(crate) type CommittedMap = HashMap<Arc<str>, Arc<ServiceImpl>>;
 
+/// Each service slot has its own UID, even for names on the same provider.
+pub(crate) type Epoch = Vec<(u64, u64)>;
+
 pub(crate) struct DependencyState {
-    pub inject: Inject,
+    inject: Inject,
     /// Available implementations for the names currently declared in `inject`.
-    pub staged: HashMap<Arc<str>, Arc<ServiceImpl>>,
+    staged: HashMap<Arc<str>, Arc<ServiceImpl>>,
+    /// A load can cross several callback boundaries with the same view.
+    /// Only rebuild the required map after a declaration or binding change.
+    staged_dirty: bool,
     /// Required implementations held by the active execution. `None` while no
     /// execution is loaded.
     pub committed: Option<CommittedMap>,
@@ -173,6 +179,7 @@ impl DependencyState {
         Self {
             inject,
             staged: HashMap::new(),
+            staged_dirty: false,
             committed: None,
             committed_dirty: false,
             owner_id,
@@ -181,6 +188,33 @@ impl DependencyState {
 
     pub(crate) fn has_required(&self) -> bool {
         self.inject.iter().any(|(_, required)| required)
+    }
+
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.inject.iter()
+    }
+
+    pub(crate) fn missing(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        for (name, required) in self.inject.iter() {
+            if required
+                && !self.staged.contains_key(name)
+                && !missing.iter().any(|seen| seen == name)
+            {
+                missing.push(name.to_owned());
+            }
+        }
+        missing
+    }
+
+    pub(crate) fn replace_inject(&mut self, inject: Inject) -> CommittedMap {
+        self.inject = inject;
+        self.take_staged()
+    }
+
+    pub(crate) fn take_staged(&mut self) -> CommittedMap {
+        self.staged_dirty = true;
+        std::mem::take(&mut self.staged)
     }
 
     pub(crate) fn take_committed_dirty(&mut self) -> bool {
@@ -205,6 +239,16 @@ impl DependencyState {
         }
     }
 
+    // A provider can enter Unloading while a later check is running, before
+    // its withdrawal reaches this fiber. An unchanged pointer can be stale.
+    fn ready(&self, binding: &ServiceImpl) -> bool {
+        binding.owner_id == self.owner_id
+            || binding
+                .owner
+                .upgrade()
+                .is_some_and(|owner| owner.is_ready())
+    }
+
     /// Unique declared names in declaration order.
     pub(crate) fn inject_names(&self) -> Vec<String> {
         let mut names = Vec::new();
@@ -216,17 +260,10 @@ impl DependencyState {
         names
     }
 
-    /// Unique required names, sorted so declaration reordering does not alter
-    /// the activation signature.
-    pub(crate) fn required_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for (name, required) in self.inject.iter() {
-            if required && !names.iter().any(|seen| seen == name) {
-                names.push(name.to_owned());
-            }
-        }
-        names.sort();
-        names
+    fn required_names(&self) -> impl Iterator<Item = &str> {
+        self.inject
+            .iter()
+            .filter_map(|(name, required)| required.then_some(name))
     }
 
     pub(crate) fn declares(&self, name: &str) -> bool {
@@ -241,12 +278,14 @@ impl DependencyState {
         name: &str,
         impl_: Option<Arc<ServiceImpl>>,
     ) -> (bool, Option<Arc<ServiceImpl>>) {
-        match (self.staged.get(name), impl_) {
+        let (changed, old) = match (self.staged.get(name), impl_) {
             (Some(old), Some(new)) if Arc::ptr_eq(old, &new) => (false, None),
             (None, None) => (false, None),
             (_, Some(new)) => (true, self.staged.insert(Arc::from(name), new)),
             (Some(_), None) => (true, self.staged.remove(name)),
-        }
+        };
+        self.staged_dirty |= changed;
+        (changed, old)
     }
 
     /// Keep the current execution when every required name still resolves to
@@ -257,23 +296,28 @@ impl DependencyState {
         let Some(prev) = self.committed.as_ref() else {
             return Err(());
         };
+        if !self.staged_dirty {
+            return prev
+                .values()
+                .all(|binding| self.ready(binding))
+                .then_some(None)
+                .ok_or(());
+        }
         let mut next = HashMap::new();
         for name in self.required_names() {
-            let Some(impl_) = self.staged.get(name.as_str()) else {
+            let Some((key, impl_)) = self.staged.get_key_value(name) else {
                 return Err(());
             };
-            match prev.get(name.as_str()) {
-                Some(held) if Arc::ptr_eq(held, impl_) => {
-                    next.insert(Arc::from(name.as_str()), impl_.clone());
+            match prev.get(name) {
+                Some(held) if Arc::ptr_eq(held, impl_) && self.ready(impl_) => {
+                    next.insert(key.clone(), impl_.clone());
                 }
                 _ => return Err(()),
             }
         }
-        let unchanged = prev.len() == next.len()
-            && prev
-                .iter()
-                .all(|(k, v)| next.get(k).is_some_and(|n| Arc::ptr_eq(v, n)));
-        if unchanged {
+        self.staged_dirty = false;
+        // Each entry in next was checked against prev above.
+        if prev.len() == next.len() {
             return Ok(None);
         }
         let old = self.committed.replace(next);
@@ -299,15 +343,22 @@ impl DependencyState {
         }
         let mut next = HashMap::new();
         for name in self.required_names() {
-            let Some(impl_) = self.staged.get(name.as_str()) else {
+            let Some((key, impl_)) = self.staged.get_key_value(name) else {
                 return false;
             };
-            next.insert(Arc::from(name.as_str()), impl_.clone());
+            next.insert(key.clone(), impl_.clone());
         }
         for impl_ in next.values() {
             self.track_impl(impl_);
         }
+        // Register before checking readiness so a concurrent withdrawal
+        // either sees the dependent or prevents this execution from starting.
+        if !next.values().all(|binding| self.ready(binding)) {
+            self.untrack_map(&next);
+            return false;
+        }
         self.committed = Some(next);
+        self.staged_dirty = false;
         self.committed_dirty = true;
         true
     }
@@ -321,22 +372,25 @@ impl DependencyState {
         prev
     }
 
-    fn epoch_from(&self, map: Option<&CommittedMap>) -> Option<Vec<u64>> {
+    fn epoch_from(&self, map: Option<&CommittedMap>) -> Option<Epoch> {
         let map = map?;
         let mut out = Vec::new();
         for name in self.required_names() {
-            let impl_ = map.get(name.as_str())?;
-            out.push(impl_.owner_id);
-            out.push(impl_.uid);
+            let binding = map.get(name)?;
+            out.push((binding.owner_id, binding.uid));
         }
+        // Normalize the binding identities directly. Repeated or reordered
+        // declarations leave the same execution eligible.
+        out.sort_unstable();
+        out.dedup();
         Some(out)
     }
 
-    pub(crate) fn committed_epoch(&self) -> Option<Vec<u64>> {
+    pub(crate) fn committed_epoch(&self) -> Option<Epoch> {
         self.epoch_from(self.committed.as_ref())
     }
 
-    pub(crate) fn staged_epoch(&self) -> Option<Vec<u64>> {
+    pub(crate) fn staged_epoch(&self) -> Option<Epoch> {
         self.epoch_from(Some(&self.staged))
     }
 }

@@ -47,6 +47,79 @@ fn watch_state(
 }
 
 #[test]
+fn load_and_rollback_wake_waiters_before_component_code_runs() {
+    let root = Context::new();
+    let (tx, rx) = mpsc::channel();
+    let consumer = root
+        .inject(Inject::required(&["db"]), move |ctx| {
+            let unloading = watch_state(&ctx.fiber(), FiberState::Unloading);
+            let tx = tx.clone();
+            ctx.effect("probe rollback", |_| {
+                Ok(Box::new(move || tx.send(unloading()).unwrap()) as Disposer)
+            })?;
+            Err(ComponentError::new("rollback"))
+        })
+        .unwrap();
+    let loading = watch_state(&consumer, FiberState::Loading);
+    let (tx, observed) = mpsc::channel();
+    let (status, changes) = mpsc::channel();
+    let id = consumer.id();
+    root.on("internal/status", move |_, args| {
+        if args[0]["id"].as_u64() == id {
+            status.send(json!([args[1], args[0]["state"]])).unwrap();
+            if args[0]["state"] == "loading" {
+                tx.send(loading()).unwrap();
+            }
+        }
+        None
+    })
+    .unwrap();
+    root.provide(&["db"], |_| Ok(())).unwrap();
+    assert_eq!(consumer.state(), FiberState::Failed);
+    assert_eq!(observed.try_recv().unwrap(), (true, Poll::Ready(true)));
+    assert_eq!(rx.try_recv().unwrap(), (true, Poll::Ready(true)));
+    assert_eq!(
+        changes.try_iter().collect::<Vec<_>>(),
+        [
+            json!(["pending", "loading"]),
+            json!(["loading", "unloading"]),
+            json!(["unloading", "failed"]),
+        ]
+    );
+}
+
+#[test]
+fn both_update_paths_wake_waiters_before_validation() {
+    for asynchronous in [false, true] {
+        let root = Context::new();
+        let fiber = root.provide(&[], |_| Ok(())).unwrap();
+        let updating = watch_state(&fiber, FiberState::Updating);
+        let (tx, rx) = mpsc::channel();
+        root.middleware("internal/update", move |_, value, next| {
+            tx.send(updating()).unwrap();
+            next.call(value)
+        })
+        .unwrap();
+        if asynchronous {
+            let mut update = fiber.update_async(json!(1));
+            assert!(matches!(
+                update
+                    .as_mut()
+                    .poll(&mut TaskContext::from_waker(Waker::noop())),
+                Poll::Ready(Ok(()))
+            ));
+        } else {
+            fiber.update(json!(1)).unwrap();
+        }
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (true, Poll::Ready(true)),
+            "async={asynchronous}"
+        );
+    }
+}
+
+#[test]
 fn abandoning_waits_does_not_retain_tasks_until_the_next_transition() {
     let root = Context::new();
     let owner = root.provide(&[], |_| Ok(())).unwrap();

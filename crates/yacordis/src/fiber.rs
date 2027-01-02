@@ -8,13 +8,11 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, Location, catch_unwind};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
-use std::task::{Context as TaskContext, Poll};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -24,7 +22,7 @@ use serde_json::{Value, json};
 use crate::async_rt::{AsyncSignal, BoxFuture, MaybeAsync, catch_future_panic};
 use crate::component::{Component, Inject};
 use crate::context::{Context, Core};
-use crate::deps::{CommittedMap, DependencyState};
+use crate::deps::{CommittedMap, DependencyState, Epoch};
 use crate::effect::{EffectHandle, ScopeGuard, panic_message};
 use crate::error::{ComponentError, ComponentFrame, CordisError};
 use crate::events;
@@ -157,7 +155,7 @@ pub(crate) mod lifecycle_trace {
         RING.get_or_init(|| Mutex::new((HashMap::new(), 0)))
     }
 
-    pub(crate) fn trace(event: &str, fiber: &super::Fiber) {
+    pub(crate) fn trace(event: impl std::fmt::Display, fiber: &super::Fiber) {
         if !enabled() {
             return;
         }
@@ -229,33 +227,19 @@ impl ServiceImpl {
         }
     }
 
-    /// Block until no committed execution outside the calling thread's active
-    /// lifecycle stack still holds this implementation. A dependent active on
-    /// this thread is not awaited: waiting for it would recurse into cleanup
-    /// already running on this stack.
-    pub(crate) fn wait_for_dependents(&self, active_on_thread: &[u64]) {
-        let _ = self.dependents_signal.wait_sync_until(
-            || {
-                let dependents = self.dependents.lock().unwrap();
-                let waits_for_other_thread =
-                    dependents.iter().any(|id| !active_on_thread.contains(id));
-                (!waits_for_other_thread).then_some(())
-            },
-            Duration::MAX,
-        );
+    fn released(&self) -> Option<()> {
+        self.dependents.lock().unwrap().is_empty().then_some(())
     }
 
-    /// Asynchronously wait until all dependent executions have released this
-    /// service implementation.
-    pub(crate) async fn wait_for_dependents_async(&self) {
+    fn wait_for_dependents(&self) {
+        let _ = self
+            .dependents_signal
+            .wait_sync_until(|| self.released(), Duration::MAX);
+    }
+
+    async fn wait_for_dependents_async(&self) {
         self.dependents_signal
-            .wait_async_until(|| {
-                let active_on_thread = active_fiber_lifecycles();
-                let deps = self.dependents.lock().unwrap();
-                deps.iter()
-                    .all(|id| active_on_thread.contains(id))
-                    .then_some(())
-            })
+            .wait_async_until(|| self.released())
             .await;
     }
 }
@@ -291,9 +275,8 @@ pub(crate) struct FiberInner {
     /// Changes whenever `config` or the component is replaced, so a
     /// validation result can detect that it went stale before committing.
     pub config_revision: u64,
-    /// Dependency signature: `(owner fiber id, implementation uid)` of each
-    /// required dep sorted by name, or `None` when a required dep is missing.
-    pub epoch: Option<Vec<u64>>,
+    /// Sorted required binding identities, or `None` if one is missing.
+    pub epoch: Option<Epoch>,
     pub error: Option<ComponentError>,
     /// The component this fiber runs. Held under the inner lock so
     /// `replace_component` can swap it against concurrent `reload` reads.
@@ -413,16 +396,7 @@ impl FiberInner {
     fn snapshot(&self, fiber: &Fiber) -> FiberSnapshot {
         let state = self.effective_state();
         let missing = if self.state == FiberState::Pending && !self.disposed {
-            let mut missing = Vec::new();
-            for (name, required) in self.deps.inject.iter() {
-                if !required || self.deps.staged.contains_key(name) {
-                    continue;
-                }
-                if !missing.iter().any(|seen: &String| seen == name) {
-                    missing.push(name.to_owned());
-                }
-            }
-            missing
+            self.deps.missing()
         } else {
             Vec::new()
         };
@@ -436,10 +410,10 @@ impl FiberInner {
         };
         let transition = if self.validating {
             Some(FiberTransition::Validating)
-        } else if self.loading {
-            Some(FiberTransition::Loading)
         } else if self.unloading {
             Some(FiberTransition::Unloading)
+        } else if self.loading {
+            Some(FiberTransition::Loading)
         } else if self.updating > 0 {
             Some(FiberTransition::Updating)
         } else if (self.dispose_requested && !self.disposed)
@@ -655,7 +629,6 @@ impl<F: std::future::Future + Unpin> std::future::Future for PendingOpFuture<F> 
 #[derive(Default)]
 struct MailboxInner {
     owner: Option<ThreadId>,
-    depth: usize,
     queue: VecDeque<Box<dyn FnOnce() + Send>>,
 }
 
@@ -671,33 +644,13 @@ impl LifecycleMailbox {
 
     /// Run `step` inline if the mailbox is uncontended or owned by the
     /// current thread; otherwise enqueue FIFO for the active owner to drain.
-    pub(crate) fn submit(&self, step: Box<dyn FnOnce() + Send>) {
-        struct MailboxGuard<'a> {
-            mailbox: &'a LifecycleMailbox,
-            nested: bool,
-        }
-        impl Drop for MailboxGuard<'_> {
-            fn drop(&mut self) {
-                let mut inner = self.mailbox.inner.lock().unwrap();
-                if self.nested {
-                    inner.depth = inner.depth.saturating_sub(1);
-                } else {
-                    inner.depth = 0;
-                    inner.owner = None;
-                }
-            }
-        }
+    pub(crate) fn submit(&self, mut step: Box<dyn FnOnce() + Send>) {
         let me = std::thread::current().id();
         {
             let mut inner = self.inner.lock().unwrap();
             match inner.owner {
                 Some(owner) if owner == me => {
-                    inner.depth += 1;
                     drop(inner);
-                    let _guard = MailboxGuard {
-                        mailbox: self,
-                        nested: true,
-                    };
                     step();
                     return;
                 }
@@ -705,27 +658,26 @@ impl LifecycleMailbox {
                     inner.queue.push_back(step);
                     return;
                 }
-                None => {
-                    inner.owner = Some(me);
-                    inner.depth = 1;
-                }
+                None => inner.owner = Some(me),
             }
         }
-        let _guard = MailboxGuard {
-            mailbox: self,
-            nested: false,
-        };
-        step();
+        // Other submitters have already returned. Finish their callbacks
+        // before propagating a panic to the driver.
+        let mut failure = None;
         loop {
-            let next = {
-                let mut inner = self.inner.lock().unwrap();
-                if let Some(next) = inner.queue.pop_front() {
-                    next
-                } else {
-                    return;
-                }
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(step)) {
+                failure.get_or_insert(payload);
+            }
+            let mut inner = self.inner.lock().unwrap();
+            let Some(next) = inner.queue.pop_front() else {
+                // Publish idle under the same lock that observed an empty queue.
+                inner.owner = None;
+                break;
             };
-            next();
+            step = next;
+        }
+        if let Some(payload) = failure {
+            std::panic::resume_unwind(payload);
         }
     }
 }
@@ -1122,41 +1074,42 @@ struct UpdateGuard {
     fiber: Arc<Fiber>,
 }
 
+impl UpdateGuard {
+    fn acquire(mut inner: FiberInnerGuard<'_>) -> Self {
+        let entering = inner.effective_state() == FiberState::Active;
+        inner.updating += 1;
+        let guard = Self {
+            fiber: inner.fiber.strong(),
+        };
+        drop(inner);
+        if entering {
+            guard.fiber.notify_waiters();
+        }
+        guard
+    }
+}
+
 impl Drop for UpdateGuard {
     fn drop(&mut self) {
-        let should_dispose = {
+        let dispose = {
             let mut inner = self.fiber.lock_inner();
             inner.updating = inner.updating.saturating_sub(1);
-            if inner.updating == 0
-                && inner.deferred_dispose
-                && !inner.loading
-                && !inner.unloading
-                && !inner.disposed
-            {
+            let idle = inner.updating == 0 && !inner.loading && !inner.unloading && !inner.disposed;
+            let dispose = idle && inner.deferred_dispose;
+            if dispose {
                 // Keep `is_settled() == false` across the handoff into
                 // `begin_dispose` without emitting a premature wakeup.
                 inner.rechecking = true;
-                true
-            } else {
-                false
             }
+            dispose
         };
-        if !should_dispose {
-            self.fiber.notify_waiters();
-        } else if let Some(core) = self.fiber.core.get().and_then(Weak::upgrade) {
-            if core.must_yield() {
-                let fiber = Arc::clone(&self.fiber);
-                let owner = Arc::clone(&core);
-                drop(crate::lifecycle::drive(
-                    Some(&core),
-                    Box::pin(async move {
-                        fiber.finalize_dispose_async(&owner, &[]).await;
-                    }),
-                ));
-            } else {
+        if dispose {
+            if let Some(core) = self.fiber.core.get().and_then(Weak::upgrade) {
                 self.fiber.finalize_dispose(&core);
+                return;
             }
         }
+        self.fiber.notify_waiters();
     }
 }
 
@@ -1189,60 +1142,49 @@ impl Drop for ExecOpGuard {
 
 thread_local! {
     static EXECUTING_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static ACTIVE_FIBER_LIFECYCLES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_FIBER_LIFECYCLES: RefCell<Vec<Weak<Fiber>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Marks component lifecycle code of one fiber as active on this thread so a
-/// synchronous provider wait never blocks on the fiber it is called from.
-pub(crate) struct FiberActivityGuard;
-
-struct FiberActivityBatchGuard {
-    count: usize,
-}
-
-impl Drop for FiberActivityBatchGuard {
-    fn drop(&mut self) {
-        ACTIVE_FIBER_LIFECYCLES.with(|stack| {
-            let mut s = stack.borrow_mut();
-            let new_len = s.len().saturating_sub(self.count);
-            s.truncate(new_len);
-        });
-    }
-}
+/// A callback cannot join teardown that needs this callback to return.
+pub(crate) struct FiberActivityGuard(usize);
 
 impl FiberActivityGuard {
-    pub(crate) fn enter(fiber_id: u64) -> Self {
-        ACTIVE_FIBER_LIFECYCLES.with(|stack| stack.borrow_mut().push(fiber_id));
-        Self
+    fn enter(fiber: &Fiber) -> Self {
+        let weak = fiber.self_weak.get().expect("live fiber");
+        Self::inherit(std::slice::from_ref(weak))
+    }
+
+    pub(crate) fn inherit(fibers: &[Weak<Fiber>]) -> Self {
+        if !fibers.is_empty() {
+            ACTIVE_FIBER_LIFECYCLES.with(|stack| stack.borrow_mut().extend_from_slice(fibers));
+        }
+        Self(fibers.len())
     }
 }
 
 impl Drop for FiberActivityGuard {
     fn drop(&mut self) {
-        ACTIVE_FIBER_LIFECYCLES.with(|stack| {
-            stack.borrow_mut().pop();
+        if self.0 == 0 {
+            return;
+        }
+        let outermost = ACTIVE_FIBER_LIFECYCLES.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let len = stack.len() - self.0;
+            stack.truncate(len);
+            stack.is_empty()
         });
+        if outermost {
+            crate::lifecycle::resume_deferred();
+        }
     }
 }
 
-pub(crate) fn active_fiber_lifecycles() -> Vec<u64> {
+pub(crate) fn active_fiber_lifecycles() -> Vec<Weak<Fiber>> {
     ACTIVE_FIBER_LIFECYCLES.with(|stack| stack.borrow().clone())
 }
 
-pub(crate) fn push_active_fiber_lifecycles(ids: &[u64]) -> usize {
-    if ids.is_empty() {
-        return 0;
-    }
-    ACTIVE_FIBER_LIFECYCLES.with(|stack| stack.borrow_mut().extend_from_slice(ids));
-    ids.len()
-}
-
-pub(crate) fn pop_active_fiber_lifecycles(count: usize) {
-    ACTIVE_FIBER_LIFECYCLES.with(|stack| {
-        let mut s = stack.borrow_mut();
-        let new_len = s.len().saturating_sub(count);
-        s.truncate(new_len);
-    });
+pub(crate) fn in_fiber_lifecycle() -> bool {
+    ACTIVE_FIBER_LIFECYCLES.with(|stack| !stack.borrow().is_empty())
 }
 
 /// Whether this thread is currently inside a lifecycle op. A `quiesce`
@@ -1253,24 +1195,15 @@ pub(crate) fn executing_op_on_this_thread() -> bool {
     EXECUTING_OPS.with(|c| c.get() > 0)
 }
 
-fn op_epoch(op: &Op) -> &Option<Vec<u64>> {
-    match op {
-        Op::Reload { epoch } => epoch,
-        Op::Unload { epoch, .. } => epoch,
-    }
+#[derive(Debug)]
+pub(crate) enum Op {
+    Reload { epoch: Epoch },
+    Unload { generation: u64 },
 }
 
-pub(crate) enum Op {
-    Reload {
-        /// The epoch this op was scheduled against; dropped as stale when
-        /// the fiber's epoch has moved on by the time the op runs.
-        epoch: Option<Vec<u64>>,
-    },
-    Unload {
-        keep_alive: bool,
-        /// See `Reload::epoch`.
-        epoch: Option<Vec<u64>>,
-    },
+enum UnloadReason {
+    Explicit,
+    DependencyLoss(u64),
 }
 
 fn fresh_inner(
@@ -1613,6 +1546,53 @@ impl Fiber {
             .expect("fiber Arc alive while operating on it")
     }
 
+    // Scope activity to each poll, including the construction of nested
+    // disposers. The continuation may resume on a different executor thread.
+    fn with_activity<F: Future>(&self, task: F) -> impl Future<Output = F::Output> + use<F> {
+        let weak = self.self_weak.get().expect("live fiber").clone();
+        async move {
+            let mut task = std::pin::pin!(task);
+            poll_fn(|cx| {
+                let _activity = FiberActivityGuard::inherit(std::slice::from_ref(&weak));
+                task.as_mut().poll(cx)
+            })
+            .await
+        }
+    }
+
+    fn active_here(&self) -> bool {
+        ACTIVE_FIBER_LIFECYCLES.with(|stack| {
+            stack
+                .borrow()
+                .iter()
+                .any(|weak| std::ptr::eq(weak.as_ptr(), self))
+        })
+    }
+
+    // Follow committed bindings, even if set_inject has already changed the
+    // subscriptions or the consumer has left the registry during cleanup.
+    fn has_active_dependent(&self) -> bool {
+        if !self.has_provisions() || !in_fiber_lifecycle() {
+            return false;
+        }
+        let mut stack = active_fiber_lifecycles();
+        let mut seen = HashSet::new();
+        while let Some(weak) = stack.pop() {
+            if !seen.insert(weak.as_ptr()) {
+                continue;
+            }
+            if let Some(bindings) = weak.upgrade().and_then(|fiber| fiber.committed.load_full()) {
+                for service in bindings.values() {
+                    if std::ptr::eq(service.owner.as_ptr(), self) {
+                        return true;
+                    }
+                    stack.push(service.owner.clone());
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn runtime(&self) -> Option<Arc<crate::registry::Runtime>> {
         self.runtime.read().unwrap().upgrade()
     }
@@ -1765,10 +1745,7 @@ impl Fiber {
 
     /// Mark an in-flight update/restart until the guard drops.
     fn begin_update(&self) -> UpdateGuard {
-        self.lock_inner().updating += 1;
-        UpdateGuard {
-            fiber: self.strong(),
-        }
+        UpdateGuard::acquire(self.lock_inner())
     }
 
     fn clear_rechecking(&self) {
@@ -1863,19 +1840,9 @@ impl Fiber {
         inner.batches.retain(|batched| !batched.is_finished());
     }
 
-    /// All declared inject names (required and optional), in order.
-    /// Cached at install time and re-cached by `replace_component` or
-    /// `set_inject`; `Component::inject` is never re-queried outside those
-    /// points.
-    pub(crate) fn inject_names(&self) -> Vec<(String, bool)> {
-        self.inner
-            .lock()
-            .unwrap()
-            .deps
-            .inject
-            .iter()
-            .map(|(name, required)| (name.to_owned(), required))
-            .collect()
+    fn stage_all_services(&self, core: &Arc<Core>) -> bool {
+        let names = self.inner.lock().unwrap().deps.inject_names();
+        self.stage_services(core, &names)
     }
 
     fn lifecycle_blocked(&self) -> bool {
@@ -1923,7 +1890,7 @@ impl Fiber {
             inner.state == FiberState::Active || !inner.batches.is_empty()
         };
         if needs_unload {
-            self.unload(core, true);
+            self.unload(core, UnloadReason::Explicit);
         }
         let (old_state, old_staged) = {
             let mut inner = self.lock_inner();
@@ -1942,7 +1909,7 @@ impl Fiber {
             let old = inner.effective_state();
             inner.validating = false;
             inner.state = FiberState::Failed;
-            (old, std::mem::take(&mut inner.deps.staged))
+            (old, inner.deps.take_staged())
         };
         drop(old_staged);
         if old_state != FiberState::Failed {
@@ -1975,9 +1942,9 @@ impl Fiber {
     /// unloads first and a new one commits once all required services are
     /// available. A failed fiber stays failed; a disposed fiber is rejected.
     pub(crate) fn set_inject(&self, core: &Arc<Core>, inject: Inject) -> Result<(), CordisError> {
+        let _activity = FiberActivityGuard::enter(self);
         let _lifecycle = self.lifecycle.enter();
-        let mut deferred_staged = Vec::new();
-        let new_names = {
+        let (new_names, old_staged) = {
             let mut registry = core.registry.lock().unwrap();
             let mut inner = self.lock_inner();
             if inner.disposed {
@@ -1988,13 +1955,12 @@ impl Fiber {
             }
             crate::provision::validate(&inject, &inner.provides)?;
             let old_names = inner.deps.inject_names();
-            inner.deps.inject = inject;
-            deferred_staged.push(std::mem::take(&mut inner.deps.staged));
+            let old_staged = inner.deps.replace_inject(inject);
             let new_names = inner.deps.inject_names();
             registry.replace_declarations(&self.strong(), &inner, &old_names, &new_names);
-            new_names
+            (new_names, old_staged)
         };
-        drop(deferred_staged);
+        drop(old_staged);
         let _ = self.stage_services(core, &new_names);
         let deferred = {
             let inner = self.inner.lock().unwrap();
@@ -2057,17 +2023,18 @@ impl Fiber {
                 if !self.scheduling.load(Ordering::Acquire) {
                     return Vec::new();
                 }
-                let old_epoch = inner.epoch.clone();
-                inner.epoch = Some(epoch.clone());
+                let old_epoch = inner.epoch.replace(epoch.clone());
                 lifecycle_trace::trace(
-                    &format!("refresh(unloading) {old_epoch:?} -> Some({epoch:?})"),
+                    format_args!("refresh(unloading) {old_epoch:?} -> Some({epoch:?})"),
                     self,
                 );
-                return vec![(self.strong(), Op::Reload { epoch: Some(epoch) })];
+                return vec![(self.strong(), Op::Reload { epoch })];
             }
-            let old_epoch = inner.epoch.clone();
-            inner.epoch = None;
-            lifecycle_trace::trace(&format!("refresh(unloading) {old_epoch:?} -> None"), self);
+            let old_epoch = inner.epoch.take();
+            lifecycle_trace::trace(
+                format_args!("refresh(unloading) {old_epoch:?} -> None"),
+                self,
+            );
             return Vec::new();
         }
         if inner.deps.committed.is_some() {
@@ -2081,43 +2048,39 @@ impl Fiber {
                 Err(()) => false,
             };
             if committed {
-                let old_epoch = inner.epoch.clone();
                 let new_epoch = inner.deps.committed_epoch();
-                if new_epoch != old_epoch {
-                    inner.epoch = new_epoch.clone();
+                if new_epoch != inner.epoch {
                     lifecycle_trace::trace(
-                        &format!("refresh(keep) {old_epoch:?} -> {new_epoch:?}"),
+                        format_args!("refresh(keep) {:?} -> {new_epoch:?}", inner.epoch),
                         self,
                     );
+                    inner.epoch = new_epoch;
                 }
                 return Vec::new();
             }
-            let old_epoch = inner.epoch.clone();
+            let old_epoch = inner.epoch.take();
             if old_epoch.is_some() {
-                inner.epoch = None;
-                lifecycle_trace::trace(&format!("refresh(unload) {old_epoch:?} -> None"), self);
+                lifecycle_trace::trace(format_args!("refresh(unload) {old_epoch:?} -> None"), self);
                 return vec![(
                     self.strong(),
                     Op::Unload {
-                        keep_alive: true,
-                        epoch: None,
+                        generation: inner.load_generation,
                     },
                 )];
             }
             return Vec::new();
         }
-        let old_epoch = inner.epoch.clone();
         let new_epoch = inner.deps.staged_epoch();
-        if new_epoch == old_epoch {
+        if new_epoch == inner.epoch {
             return Vec::new();
         }
-        inner.epoch = new_epoch.clone();
+        let old_epoch = std::mem::replace(&mut inner.epoch, new_epoch.clone());
         lifecycle_trace::trace(
-            &format!("refresh {old_epoch:?} -> {new_epoch:?} changed=true"),
+            format_args!("refresh {old_epoch:?} -> {new_epoch:?} changed=true"),
             self,
         );
         match new_epoch {
-            Some(epoch) => vec![(self.strong(), Op::Reload { epoch: Some(epoch) })],
+            Some(epoch) => vec![(self.strong(), Op::Reload { epoch })],
             None => Vec::new(),
         }
     }
@@ -2162,7 +2125,7 @@ impl Fiber {
                 }
             }
         }
-        self.reconcile_after_unload(core);
+        self.reconcile_dependencies(core);
         // Wait only for synchronous cross-thread lifecycle ops — never block
         // implicitly on unrelated in-flight async component loads.
         core.quiesce_sync_only();
@@ -2273,7 +2236,7 @@ impl Fiber {
                     return;
                 }
                 events::emit_status(core, self, FiberState::Validating);
-                self.reconcile_after_unload(core);
+                self.reconcile_dependencies(core);
                 self.clear_rechecking();
                 crate::diagnose::report_cycles(core);
             }
@@ -2321,12 +2284,17 @@ impl Fiber {
             };
             (component, config, inner.parsed_config.clone(), old, stamp)
         };
+        let _activity = FiberActivityGuard::enter(self);
         if old_state != FiberState::Loading {
+            self.notify_waiters();
             events::emit_status(core, self, old_state);
         }
-        let _activity = FiberActivityGuard::enter(self.id);
 
         let batch = EffectHandle::new_open("component body", &fiber_arc);
+        if !self.resume_load(stamp, None) {
+            self.finish_load(core, batch, stamp, None, false);
+            return;
+        }
         let body_ctx = self.ctx().with_scope(batch.clone());
         let apply_result = ScopeGuard::collect_into(&fiber_arc, &batch, || {
             catch_unwind(AssertUnwindSafe(|| {
@@ -2345,6 +2313,24 @@ impl Fiber {
             }
             Ok(MaybeAsync::Pending(fut)) => self.spawn_async_load(core, batch, stamp, fut),
         }
+    }
+
+    /// Status observers and synchronous setup can invalidate the execution
+    /// before its body starts or before its future is submitted. Commit the
+    /// view and make the task abortable under the same lock.
+    fn resume_load(&self, stamp: LoadStamp, task: Option<InFlightTask>) -> bool {
+        let mut inner = self.lock_inner();
+        if !stamp.current(&inner) {
+            return false;
+        }
+        let Ok(previous) = inner.deps.try_commit_active() else {
+            inner.invalidate_load();
+            return false;
+        };
+        inner.in_flight_load = task;
+        drop(inner);
+        drop(previous);
+        true
     }
 
     fn spawn_async_load(
@@ -2390,20 +2376,18 @@ impl Fiber {
         let exec = core.work.executor();
         let task_id = core.work.next_work_id();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let task = InFlightTask {
+            id: task_id,
+            cancelled: cancelled.clone(),
+            exec: Arc::downgrade(&exec),
+        };
+        // Superseded loads and rejected submissions can drop the body before
+        // its first poll. Keep that cleanup isolated from the batch rollback.
         let fut = catch_future_panic(fut);
-        {
-            let mut inner = self.lock_inner();
-            if !stamp.current(&inner) {
-                drop(inner);
-                drop(fut);
-                self.finish_load(core, batch, stamp, None, false);
-                return;
-            }
-            inner.in_flight_load = Some(InFlightTask {
-                id: task_id,
-                cancelled: cancelled.clone(),
-                exec: Arc::downgrade(&exec),
-            });
+        if !self.resume_load(stamp, Some(task)) {
+            drop(fut);
+            self.finish_load(core, batch, stamp, None, false);
+            return;
         }
 
         let mut guard = LoadGuard {
@@ -2417,7 +2401,7 @@ impl Fiber {
             task_id,
             cancelled,
             Box::pin(PendingOpFuture {
-                fut: Box::pin(async move {
+                fut: Box::pin(self.with_activity(async move {
                     let result = match fut.await {
                         Ok(res) => res,
                         Err(failure) => Err(ComponentError::new(format!(
@@ -2429,7 +2413,7 @@ impl Fiber {
                     guard
                         .fiber
                         .finish_load(&guard.core, batch, stamp, Some(result), true);
-                }),
+                })),
                 _pending: PendingOp::new_async(Some(core)),
             }),
         );
@@ -2452,8 +2436,7 @@ impl Fiber {
     ) {
         batch.close_collection();
         if matches!(result, Some(Ok(()))) {
-            let names = self.inner.lock().unwrap().deps.inject_names();
-            self.stage_services(core, &names);
+            self.stage_all_services(core);
         }
         let mut inner = self.lock_inner();
         if inner.load_generation != stamp.generation || !inner.loading {
@@ -2494,6 +2477,8 @@ impl Fiber {
         }
         let batches = std::mem::take(&mut inner.batches);
         drop(inner);
+        self.notify_waiters();
+        events::emit_status(core, self, FiberState::Loading);
         let error = result.and_then(Result::err).filter(|_| current);
         if asynchronous || core.must_yield() {
             let fiber = self.strong();
@@ -2501,13 +2486,14 @@ impl Fiber {
             drop(crate::lifecycle::drive(
                 Some(core),
                 Box::pin(async move {
-                    fiber.drain_execution_async(&owner, batches, &[]).await;
+                    fiber.drain_execution_async(&owner, batches).await;
                     fiber.after_load_rollback(&owner, error);
                 }),
             ));
         } else {
-            self.drain_execution(core, batches);
-            self.after_load_rollback(core, error);
+            self.drain_execution(core, batches, move |fiber, core| {
+                fiber.after_load_rollback(core, error);
+            });
         }
     }
 
@@ -2519,7 +2505,7 @@ impl Fiber {
         self.complete_unload(core, true);
         self.finish_deferred_dispose(core);
         if !self.lifecycle_blocked() {
-            self.reconcile_after_unload(core);
+            self.reconcile_dependencies(core);
             self.clear_rechecking();
         }
     }
@@ -2546,37 +2532,35 @@ impl Fiber {
     /// Re-read dependencies and recompute the epoch, driving any
     /// follow-up transitions, so stale queued ops self-correct.
     fn revalidate(&self, core: &Arc<Core>) {
-        let names: Vec<String> = self
-            .inject_names()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        if self.stage_services(core, &names) {
-            let ops = self.refresh_ops();
-            drive_ops(ops);
+        if self.stage_all_services(core) {
+            drive_ops(self.refresh());
         }
     }
 
-    /// Re-stage all declared dependencies and advance after an execution was
-    /// unloaded. Any queued reload then runs against the fresh view.
-    fn reconcile_after_unload(&self, core: &Arc<Core>) {
-        let names: Vec<String> = self
-            .inject_names()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        let _ = self.stage_services(core, &names);
-        let ops = self.refresh();
-        drive_ops(ops);
+    /// Validation and teardown can unblock a load even if no binding changed.
+    fn reconcile_dependencies(&self, core: &Arc<Core>) {
+        self.stage_all_services(core);
+        drive_ops(self.refresh());
     }
 
-    fn begin_unload(&self, core: &Arc<Core>) -> Option<Vec<EffectHandle>> {
+    fn begin_unload(&self, core: &Arc<Core>, reason: &UnloadReason) -> Option<Vec<EffectHandle>> {
         let (batches, old_state) = {
             let mut inner = self.lock_inner();
             // Only the load completion path may unwind an open body batch.
             // A queued unload can have been superseded before taking the gate.
             if inner.is_disposing() || inner.loading || inner.validating {
                 return None;
+            }
+            // An earlier subscriber may have restored readiness or replaced
+            // this execution. Check and claim teardown in one critical section.
+            if let UnloadReason::DependencyLoss(generation) = reason {
+                if inner.load_generation != *generation
+                    || inner.epoch.is_some()
+                    || inner.deps.committed.is_none()
+                {
+                    lifecycle_trace::trace("run_op(STALE, dropped)", self);
+                    return None;
+                }
             }
             let old = inner.effective_state();
             inner.unloading = true;
@@ -2592,91 +2576,69 @@ impl Fiber {
         Some(batches)
     }
 
-    fn unload(&self, core: &Arc<Core>, keep_alive: bool) {
-        let _activity = FiberActivityGuard::enter(self.id);
-        let Some(batches) = self.begin_unload(core) else {
+    fn unload(&self, core: &Arc<Core>, reason: UnloadReason) {
+        let _activity = FiberActivityGuard::enter(self);
+        let Some(batches) = self.begin_unload(core, &reason) else {
             return;
         };
-        self.drain_execution(core, batches);
-        self.complete_unload(core, keep_alive);
-        self.finish_deferred_dispose(core);
-    }
-
-    async fn unload_async(&self, core: &Arc<Core>, keep_alive: bool) {
-        let Some(batches) = self.begin_unload(core) else {
-            return;
-        };
-        let inherited = active_fiber_lifecycles();
-        self.drain_execution_async(core, batches, &inherited).await;
-        self.complete_unload(core, keep_alive);
-        if self.take_deferred_dispose() {
-            self.finalize_dispose_async(core, &inherited).await;
-        }
-    }
-
-    async fn drain_execution_async(
-        &self,
-        core: &Arc<Core>,
-        batches: Vec<EffectHandle>,
-        inherited_active: &[u64],
-    ) {
-        struct ActivityPollFuture<F> {
-            fiber_ids: Vec<u64>,
-            inner: F,
-        }
-        impl<F: Future> Future for ActivityPollFuture<F> {
-            type Output = F::Output;
-            fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-                // SAFETY: `inner` is projected without moving it; `fiber_ids` is read-only.
-                let this = unsafe { self.get_unchecked_mut() };
-                let _activity = FiberActivityBatchGuard {
-                    count: {
-                        ACTIVE_FIBER_LIFECYCLES
-                            .with(|stack| stack.borrow_mut().extend_from_slice(&this.fiber_ids));
-                        this.fiber_ids.len()
-                    },
-                };
-                unsafe { Pin::new_unchecked(&mut this.inner) }.poll(cx)
+        self.drain_execution(core, batches, move |fiber, core| {
+            fiber.complete_unload(core, true);
+            fiber.finish_deferred_dispose(core);
+            if matches!(reason, UnloadReason::DependencyLoss(_)) && !fiber.lifecycle_blocked() {
+                fiber.reconcile_dependencies(core);
+                fiber.clear_rechecking();
             }
-        }
+        });
+    }
 
-        let mut fiber_ids = inherited_active.to_vec();
-        if !fiber_ids.contains(&self.id) {
-            fiber_ids.push(self.id);
+    async fn unload_async(&self, core: &Arc<Core>, reason: UnloadReason) {
+        let Some(batches) = self.begin_unload(core, &reason) else {
+            return;
+        };
+        self.drain_execution_async(core, batches).await;
+        self.complete_unload(core, true);
+        if self.take_deferred_dispose() {
+            self.finalize_dispose_async(core).await;
         }
+        if matches!(reason, UnloadReason::DependencyLoss(_)) && !self.lifecycle_blocked() {
+            self.reconcile_dependencies(core);
+            self.clear_rechecking();
+        }
+    }
+
+    fn withdraw_services(&self, core: &Arc<Core>) -> Vec<Arc<ServiceImpl>> {
         let provisions = self.inner.lock().unwrap().provisions.clone();
-        crate::work::drain_fiber_works_async(self).await;
         let touched = crate::reflect::withdraw_provisions(core, &provisions);
         if !touched.is_empty() {
             crate::reflect::notify_publications(&self.ctx(), &touched);
         }
-        for provision in &provisions {
-            ActivityPollFuture {
-                fiber_ids: fiber_ids.clone(),
-                inner: provision.wait_for_dependents_async(),
-            }
-            .await;
-        }
-        for batch in batches.into_iter().rev() {
-            // `dispose_async()` synchronously invokes nested disposer closures and
-            // captures `active_fiber_lifecycles()` in `lifecycle::drive`, so the
-            // activity guard must cover construction as well as polling.
-            let fut = {
-                let _activity = FiberActivityBatchGuard {
-                    count: push_active_fiber_lifecycles(&fiber_ids),
-                };
-                batch.dispose_async()
-            };
-            ActivityPollFuture {
-                fiber_ids: fiber_ids.clone(),
-                inner: fut,
-            }
-            .await;
-        }
+        provisions
     }
 
-    fn drain_execution(&self, core: &Arc<Core>, batches: Vec<EffectHandle>) {
-        let provisions = self.inner.lock().unwrap().provisions.clone();
+    async fn drain_execution_async(&self, core: &Arc<Core>, batches: Vec<EffectHandle>) {
+        crate::work::drain_fiber_works_async(self).await;
+        let provisions = self.withdraw_services(core);
+        self.rollback_async(provisions, batches).await;
+    }
+
+    async fn rollback_async(&self, provisions: Vec<Arc<ServiceImpl>>, batches: Vec<EffectHandle>) {
+        for provision in &provisions {
+            provision.wait_for_dependents_async().await;
+        }
+        self.with_activity(async move {
+            for batch in batches.into_iter().rev() {
+                batch.dispose_async().await;
+            }
+        })
+        .await;
+    }
+
+    fn drain_execution(
+        &self,
+        core: &Arc<Core>,
+        batches: Vec<EffectHandle>,
+        finish: impl FnOnce(&Fiber, &Arc<Core>) + Send + 'static,
+    ) {
         // Drain-before-rollback (I1, single scheduling domain): no component code may run
         // concurrently with the disposers below.
         self.drain_works();
@@ -2685,16 +2647,28 @@ impl Fiber {
         // every dependent unload while this fiber's own effects are still
         // alive. Dependents read the old implementations from their committed
         // views, and the provider's disposers run only after that cleanup.
-        let touched = crate::reflect::withdraw_provisions(core, &provisions);
-        if !touched.is_empty() {
-            crate::reflect::notify_publications(&self.ctx(), &touched);
-        }
-        // Wait until every execution that committed one of these provisions
-        // has finished its cleanup, including consumers that have already
-        // left the registry. Resources stay live until then.
-        let active_on_thread = active_fiber_lifecycles();
-        for provision in &provisions {
-            provision.wait_for_dependents(&active_on_thread);
+        let provisions = self.withdraw_services(core);
+        // Ordinary cascades have already drained every consumer. Only look
+        // for a reentrant wait if a binding actually survived withdrawal.
+        if provisions
+            .iter()
+            .any(|binding| binding.released().is_none())
+        {
+            if self.has_active_dependent() {
+                let fiber = self.strong();
+                let owner = core.clone();
+                crate::lifecycle::start(
+                    core,
+                    Box::pin(async move {
+                        fiber.rollback_async(provisions, batches).await;
+                        finish(&fiber, &owner);
+                    }),
+                );
+                return;
+            }
+            for provision in &provisions {
+                provision.wait_for_dependents();
+            }
         }
         // Global reverse-registration order: batches are appended over
         // time (body runs first, then out-of-scope registrations from
@@ -2706,6 +2680,7 @@ impl Fiber {
         for batch in batches.into_iter().rev() {
             batch.dispose();
         }
+        finish(self, core);
     }
 
     fn complete_unload(&self, core: &Arc<Core>, keep_alive: bool) {
@@ -2739,7 +2714,7 @@ impl Fiber {
                 }
                 let keep_staged_for_recheck = new_state == FiberState::Pending;
                 if !keep_staged_for_recheck {
-                    deferred_views.push(std::mem::take(&mut inner.deps.staged));
+                    deferred_views.push(inner.deps.take_staged());
                 }
                 if keep_staged_for_recheck && !self.scheduling.load(Ordering::Acquire) {
                     inner.epoch = None;
@@ -2818,7 +2793,7 @@ impl Fiber {
             if !core.must_yield()
                 && !crate::work::in_completion_callback_of(self.id)
                 && !self.lifecycle.owner_is_current()
-                && active_fiber_lifecycles().is_empty()
+                && !in_fiber_lifecycle()
             {
                 drop(self.lifecycle.enter());
             }
@@ -2832,26 +2807,29 @@ impl Fiber {
         let fiber = Arc::clone(self);
         let owner = Arc::clone(core);
         Box::pin(async move {
-            let inherited = active_fiber_lifecycles();
+            let reentrant = fiber.active_here() || fiber.has_active_dependent();
             let core_ref = Arc::clone(&owner);
-            crate::lifecycle::drive(
+            let result = crate::lifecycle::drive(
                 Some(&core_ref),
                 Box::pin(async move {
                     match fiber.request_dispose(None) {
-                        Some(false) => fiber.finalize_dispose_async(&owner, &inherited).await,
+                        Some(false) => fiber.finalize_dispose_async(&owner).await,
+                        request if reentrant => request.is_some(),
                         request => {
                             fiber.settled().await;
                             request.is_some()
                         }
                     }
                 }),
-            )
-            .resolve()
-            .await
+            );
+            match result {
+                MaybeAsync::Pending(_) if reentrant => true,
+                other => other.resolve().await,
+            }
         })
     }
 
-    async fn finalize_dispose_async(&self, core: &Arc<Core>, inherited_active: &[u64]) -> bool {
+    async fn finalize_dispose_async(&self, core: &Arc<Core>) -> bool {
         let Some((disposal, batches)) = self.begin_dispose(core) else {
             return false;
         };
@@ -2864,8 +2842,7 @@ impl Fiber {
         lifecycle_trace::trace("dispose-async", self);
         crate::registry::remove_fiber(core, &self.strong());
         events::emit_fiber(core, self);
-        self.drain_execution_async(core, batches, inherited_active)
-            .await;
+        self.drain_execution_async(core, batches).await;
         self.complete_unload(core, false);
         true
     }
@@ -2905,18 +2882,16 @@ impl Fiber {
     }
 
     fn finalize_dispose(&self, core: &Arc<Core>) -> bool {
-        let _activity = FiberActivityGuard::enter(self.id);
-        if core.must_yield() {
+        if core.must_yield() || self.has_active_dependent() {
             let fiber = self.strong();
             let owned = core.clone();
-            return match crate::lifecycle::drive(
-                Some(core),
-                Box::pin(async move { fiber.finalize_dispose_async(&owned, &[]).await }),
-            ) {
-                MaybeAsync::Ready(disposed) => disposed,
-                MaybeAsync::Pending(_) => true,
-            };
+            return crate::lifecycle::start(
+                core,
+                Box::pin(async move { fiber.finalize_dispose_async(&owned).await }),
+            )
+            .unwrap_or(true);
         }
+        let _activity = FiberActivityGuard::enter(self);
         let Some((disposal, batches)) = self.begin_dispose(core) else {
             return false;
         };
@@ -2933,8 +2908,9 @@ impl Fiber {
         lifecycle_trace::trace("dispose", self);
         crate::registry::remove_fiber(core, &self.strong());
         events::emit_fiber(core, self);
-        self.drain_execution(core, batches);
-        self.complete_unload(core, false);
+        self.drain_execution(core, batches, |fiber, core| {
+            fiber.complete_unload(core, false)
+        });
         true
     }
 
@@ -2984,7 +2960,7 @@ impl Fiber {
             self.notify_waiters();
             return Ok(());
         }
-        self.reconcile_after_unload(core);
+        self.reconcile_dependencies(core);
         self.clear_rechecking();
         self.check_failed()
     }
@@ -3001,21 +2977,19 @@ impl Fiber {
                 }
                 return Ok(());
             }
-            RestartAction::Unload if core.must_yield() => {
+            RestartAction::Unload if core.must_yield() || self.has_active_dependent() => {
                 let fiber = self.strong();
                 let owner = core.clone();
-                return match crate::lifecycle::drive(
-                    Some(core),
+                return crate::lifecycle::start(
+                    core,
                     Box::pin(async move {
-                        fiber.unload_async(&owner, true).await;
+                        fiber.unload_async(&owner, UnloadReason::Explicit).await;
                         fiber.resume_restart(&owner)
                     }),
-                ) {
-                    MaybeAsync::Ready(result) => result,
-                    MaybeAsync::Pending(_) => Ok(()),
-                };
+                )
+                .unwrap_or(Ok(()));
             }
-            RestartAction::Unload => self.unload(core, true),
+            RestartAction::Unload => self.unload(core, UnloadReason::Explicit),
             RestartAction::Activate => {}
         }
         self.resume_restart(core)
@@ -3034,18 +3008,18 @@ impl Fiber {
             CordisError::ComponentError(err) => err.to_string(),
             other => other.to_string(),
         };
-        if asynchronous || core.must_yield() {
+        if asynchronous || core.must_yield() || self.has_active_dependent() {
             let fiber = self.strong();
             let owner = core.clone();
             return crate::lifecycle::drive(
                 Some(core),
                 Box::pin(async move {
-                    fiber.unload_async(&owner, true).await;
+                    fiber.unload_async(&owner, UnloadReason::Explicit).await;
                     fiber.record_update_failure(&owner, message, accepted_revision)
                 }),
             );
         }
-        self.unload(core, true);
+        self.unload(core, UnloadReason::Explicit);
         MaybeAsync::Ready(self.record_update_failure(core, message, accepted_revision))
     }
 
@@ -3055,8 +3029,7 @@ impl Fiber {
         message: String,
         accepted_revision: u64,
     ) -> Result<(), CordisError> {
-        let mut deferred = Vec::new();
-        let old_state = {
+        let (old_state, old_staged) = {
             let mut inner = self.lock_inner();
             if inner.is_disposing() {
                 return Err(CordisError::InactiveContext {
@@ -3073,26 +3046,50 @@ impl Fiber {
             }
             inner.error = Some(ComponentError::new(message));
             inner.epoch = None;
-            deferred.push(std::mem::take(&mut inner.deps.staged));
             let old = inner.state;
-            if old == FiberState::Failed {
-                None
-            } else {
-                inner.state = FiberState::Failed;
-                Some(old)
-            }
+            inner.state = FiberState::Failed;
+            (old, inner.deps.take_staged())
         };
-        drop(deferred);
-        if let Some(old) = old_state {
+        drop(old_staged);
+        if old_state != FiberState::Failed {
             self.notify_waiters();
-            events::emit_status(core, self, old);
+            events::emit_status(core, self, old_state);
         }
         self.clear_rechecking();
         Ok(())
     }
 
-    /// Validation, identity checks and acceptance share one commit point.
-    /// Never leave a superseded load or validation in charge of a new config.
+    fn update_revision(&self, inner: &FiberInner) -> Result<u64, CordisError> {
+        if inner.is_disposing() {
+            return Err(CordisError::InactiveContext {
+                action: "update a fiber",
+                fiber: Some(self.name.clone()),
+            });
+        }
+        Ok(inner.config_revision)
+    }
+
+    fn validate_update(
+        &self,
+        revision: u64,
+        config: &Value,
+    ) -> Result<MaybeAsync<'static, Result<crate::component::ResolvedConfig, String>>, CordisError>
+    {
+        // Middleware can replace this fiber. Check and snapshot its validator
+        // together, then invoke component code outside the lock.
+        let component = {
+            let inner = self.inner.lock().unwrap();
+            if self.update_revision(&inner)? != revision {
+                return Err(update_superseded_error());
+            }
+            inner.component.clone()
+        };
+        Ok(match component {
+            Some(component) => resolve_component_config_async(&component, config),
+            None => MaybeAsync::Ready(Ok((config.clone(), None))),
+        })
+    }
+
     fn accept_update(
         &self,
         revision: u64,
@@ -3102,13 +3099,7 @@ impl Fiber {
     ) -> Result<AcceptedUpdate, CordisError> {
         let (was_validating, action) = {
             let mut inner = self.lock_inner();
-            if inner.is_disposing() {
-                return Err(CordisError::InactiveContext {
-                    action: "update a fiber",
-                    fiber: Some(self.name.clone()),
-                });
-            }
-            if inner.config_revision != revision {
+            if self.update_revision(&inner)? != revision {
                 return Err(update_superseded_error());
             }
             let validation = inner.in_flight_validation.take();
@@ -3141,13 +3132,7 @@ impl Fiber {
 
     fn check_update(&self, revision: u64) -> Result<(), CordisError> {
         let inner = self.inner.lock().unwrap();
-        if inner.is_disposing() {
-            return Err(CordisError::InactiveContext {
-                action: "update a fiber",
-                fiber: Some(self.name.clone()),
-            });
-        }
-        if inner.config_revision != revision || inner.state != FiberState::Active {
+        if self.update_revision(&inner)? != revision || inner.state != FiberState::Active {
             return Err(update_superseded_error());
         }
         Ok(())
@@ -3159,29 +3144,13 @@ impl Fiber {
     pub(crate) fn update_config(&self, config: Value) -> Result<(), CordisError> {
         let ctx = self.ctx();
         let _pending = PendingOp::direct(&ctx.core);
+        let _activity = FiberActivityGuard::enter(self);
         EXECUTING_OPS.with(|c| c.set(c.get() + 1));
         let _exec_guard = ExecOpGuard;
         let _lifecycle = self.lifecycle.enter();
-        {
-            let inner = self.inner.lock().unwrap();
-            if inner.is_disposing() {
-                return Err(CordisError::InactiveContext {
-                    action: "update a fiber",
-                    fiber: Some(self.name.clone()),
-                });
-            }
-        }
+        self.update_revision(&self.inner.lock().unwrap())?;
         let _update = self.begin_update();
-        let revision = {
-            let inner = self.inner.lock().unwrap();
-            if inner.is_disposing() {
-                return Err(CordisError::InactiveContext {
-                    action: "update a fiber",
-                    fiber: Some(self.name.clone()),
-                });
-            }
-            inner.config_revision
-        };
+        let revision = self.update_revision(&self.inner.lock().unwrap())?;
         // Rust's `internal/update` chain is the global pre-validation
         // transformation, not the per-fiber accepted-update notification.
         let config = events::waterfall(
@@ -3191,37 +3160,18 @@ impl Fiber {
             config,
             Box::new(std::convert::identity),
         )?;
-        {
-            let inner = self.inner.lock().unwrap();
-            if inner.is_disposing() {
-                return Err(CordisError::InactiveContext {
-                    action: "update a fiber",
-                    fiber: Some(self.name.clone()),
-                });
-            }
-            if inner.config_revision != revision {
-                return Err(update_superseded_error());
+        let (resolved, parsed) = match self.validate_update(revision, &config)? {
+            MaybeAsync::Ready(result) => result,
+            MaybeAsync::Pending(fut) => {
+                if ctx.core.must_yield() {
+                    return Err(CordisError::ComponentError(ComponentError::new(
+                        "async config validation requires update_async() on executor threads",
+                    )));
+                }
+                crate::async_rt::block_on_local(fut)
             }
         }
-        let component = self.inner.lock().unwrap().component.clone();
-        let (resolved, parsed) = match component {
-            Some(component) => match resolve_component_config_async(&component, &config) {
-                MaybeAsync::Ready(res) => res.map_err(|message| {
-                    CordisError::ComponentError(ComponentError(message.into()))
-                })?,
-                MaybeAsync::Pending(fut) => {
-                    if ctx.core.must_yield() {
-                        return Err(CordisError::ComponentError(ComponentError::new(
-                            "async config validation requires update_async() on executor threads",
-                        )));
-                    }
-                    crate::async_rt::block_on_local(fut).map_err(|message| {
-                        CordisError::ComponentError(ComponentError(message.into()))
-                    })?
-                }
-            },
-            None => (config.clone(), None),
-        };
+        .map_err(ComponentError::new)?;
         let accepted_revision = match self.accept_update(revision, config, &resolved, parsed)? {
             AcceptedUpdate::Restart => return self.restart(&ctx.core),
             AcceptedUpdate::SupersedeLoad(task) => {
@@ -3248,37 +3198,26 @@ impl Fiber {
         }
     }
 
-    /// Non-blocking async counterpart of [`Fiber::update_config`]: supports
-    /// async `internal/update` middleware, async schema validation, async
-    /// per-fiber `update` middleware, and awaits settlement of any triggered
-    /// async restart.
-    async fn wait_for_turn_async(&self, action: &'static str) -> Result<(), CordisError> {
-        loop {
-            let need_wait = {
-                let inner = self.inner.lock().unwrap();
-                if inner.is_dispose_requested() || inner.disposed {
-                    return Err(CordisError::InactiveContext {
+    async fn begin_update_async(&self, action: &'static str) -> Result<UpdateGuard, CordisError> {
+        self.wait_signal()
+            .wait_async_until(|| {
+                let inner = self.lock_inner();
+                if inner.is_dispose_requested() {
+                    return Some(Err(CordisError::InactiveContext {
                         action,
                         fiber: Some(self.name.clone()),
-                    });
+                    }));
                 }
-                inner.unloading || inner.updating > 0
-            };
-            if !need_wait {
-                return Ok(());
-            }
-            self.wait_signal()
-                .wait_async_until(|| {
-                    let inner = self.inner.lock().unwrap();
-                    (inner.is_dispose_requested()
-                        || inner.disposed
-                        || (!inner.unloading && inner.updating == 0))
-                        .then_some(())
-                })
-                .await;
-        }
+                if inner.unloading || inner.updating > 0 {
+                    return None;
+                }
+                Some(Ok(UpdateGuard::acquire(inner)))
+            })
+            .await
     }
 
+    /// Non-blocking counterpart of [`Fiber::update_config`] that awaits
+    /// middleware, validation and any triggered restart.
     pub(crate) fn update_config_async(
         self: &Arc<Fiber>,
         config: Value,
@@ -3288,95 +3227,66 @@ impl Fiber {
         crate::lifecycle::owned(
             &ctx.core.clone(),
             Box::pin(async move {
-                let _update = loop {
-                    fiber.wait_for_turn_async("update a fiber").await?;
-                    let mut inner = fiber.lock_inner();
-                    if inner.is_dispose_requested() || inner.disposed {
-                        return Err(CordisError::InactiveContext {
-                            action: "update a fiber",
-                            fiber: Some(fiber.name.clone()),
-                        });
-                    }
-                    if inner.unloading || inner.updating > 0 {
-                        continue;
-                    }
-                    inner.updating += 1;
-                    break UpdateGuard {
-                        fiber: Arc::clone(&fiber),
-                    };
-                };
-                let revision = {
-                    let inner = fiber.inner.lock().unwrap();
-                    if inner.is_disposing() {
-                        return Err(CordisError::InactiveContext {
-                            action: "update a fiber",
-                            fiber: Some(fiber.name.clone()),
-                        });
-                    }
-                    inner.config_revision
-                };
-                let config = events::waterfall_async(
-                    &ctx.core,
-                    &ctx,
-                    events::INTERNAL_UPDATE,
-                    config,
-                    std::convert::identity,
-                )
-                .await?;
-                {
-                    let inner = fiber.inner.lock().unwrap();
-                    if inner.is_disposing() {
-                        return Err(CordisError::InactiveContext {
-                            action: "update a fiber",
-                            fiber: Some(fiber.name.clone()),
-                        });
-                    }
-                    if inner.config_revision != revision {
-                        return Err(update_superseded_error());
-                    }
-                }
-                let component = fiber.inner.lock().unwrap().component.clone();
-                let (resolved, parsed) = match component {
-                    Some(component) => resolve_component_config_async(&component, &config)
-                        .resolve()
-                        .await
-                        .map_err(|message| {
-                            CordisError::ComponentError(ComponentError(message.into()))
-                        })?,
-                    None => (config.clone(), None),
-                };
-                let accepted_revision =
-                    match fiber.accept_update(revision, config, &resolved, parsed)? {
-                        AcceptedUpdate::Restart => {
-                            return fiber.restart_async_with_guard(&ctx.core, _update).await;
-                        }
-                        AcceptedUpdate::SupersedeLoad(task) => {
-                            if let Some(task) = task {
-                                task.abort();
-                            }
-                            drop(_update);
-                            fiber.settled().await;
-                            return fiber.check_failed();
-                        }
-                        AcceptedUpdate::Notify(revision) => revision,
-                    };
-                let chain_result = events::accepted_update_maybe_async(&ctx, resolved)
-                    .resolve()
-                    .await;
-                fiber.check_update(accepted_revision)?;
-                match chain_result {
-                    Ok(true) => fiber.restart_async_with_guard(&ctx.core, _update).await,
-                    Ok(false) => Ok(()),
-                    Err(error) => {
-                        fiber
-                            .fail_update_execution(&ctx.core, &error, accepted_revision, true)
+                fiber
+                    .with_activity(async {
+                        let update = fiber.begin_update_async("update a fiber").await?;
+                        let revision = fiber.update_revision(&fiber.inner.lock().unwrap())?;
+                        let config = events::waterfall_async(
+                            &ctx.core,
+                            &ctx,
+                            events::INTERNAL_UPDATE,
+                            config,
+                            std::convert::identity,
+                        )
+                        .await?;
+                        let (resolved, parsed) = fiber
+                            .validate_update(revision, &config)?
                             .resolve()
-                            .await?;
-                        Err(error)
-                    }
-                }
+                            .await
+                            .map_err(ComponentError::new)?;
+                        let action = fiber.accept_update(revision, config, &resolved, parsed)?;
+                        fiber.dispatch_update(&ctx, update, action, resolved).await
+                    })
+                    .await
             }),
         )
+    }
+
+    async fn dispatch_update(
+        self: &Arc<Fiber>,
+        ctx: &Context,
+        update: UpdateGuard,
+        action: AcceptedUpdate,
+        resolved: Value,
+    ) -> Result<(), CordisError> {
+        let revision = match action {
+            AcceptedUpdate::Restart => {
+                return self.restart_async_with_guard(&ctx.core, update).await;
+            }
+            AcceptedUpdate::SupersedeLoad(task) => {
+                if let Some(task) = task {
+                    task.abort();
+                }
+                drop(update);
+                self.settled().await;
+                return self.check_failed();
+            }
+            AcceptedUpdate::Notify(revision) => revision,
+        };
+        let chain_result = events::accepted_update_maybe_async(ctx, resolved)
+            .resolve()
+            .await;
+        self.check_update(revision)?;
+        match chain_result {
+            Ok(true) => self.restart_async_with_guard(&ctx.core, update).await,
+            Ok(false) => Ok(()),
+            Err(error) => {
+                self.fail_update_execution(&ctx.core, &error, revision, true)
+                    .resolve()
+                    .await?;
+                Err(error)
+            }
+        }
     }
 
     async fn restart_async_with_guard(
@@ -3393,7 +3303,7 @@ impl Fiber {
             }
             action => {
                 if matches!(action, RestartAction::Unload) {
-                    self.unload_async(core, true).await;
+                    self.unload_async(core, UnloadReason::Explicit).await;
                 }
                 self.resume_restart(core)?;
             }
@@ -3412,23 +3322,7 @@ impl Fiber {
         crate::lifecycle::owned(
             core,
             Box::pin(async move {
-                let update = loop {
-                    fiber.wait_for_turn_async("restart a fiber").await?;
-                    let mut inner = fiber.lock_inner();
-                    if inner.is_dispose_requested() || inner.disposed {
-                        return Err(CordisError::InactiveContext {
-                            action: "restart a fiber",
-                            fiber: Some(fiber.name.clone()),
-                        });
-                    }
-                    if inner.unloading || inner.updating > 0 {
-                        continue;
-                    }
-                    inner.updating += 1;
-                    break UpdateGuard {
-                        fiber: Arc::clone(&fiber),
-                    };
-                };
+                let update = fiber.begin_update_async("restart a fiber").await?;
                 fiber.restart_async_with_guard(&owner, update).await
             }),
         )
@@ -3440,12 +3334,15 @@ impl Fiber {
         inject: Inject,
     ) -> BoxFuture<'static, Result<(), CordisError>> {
         let fiber = Arc::clone(self);
-        let core = Arc::clone(core);
-        Box::pin(async move {
-            fiber.set_inject(&core, inject)?;
-            let _ = fiber.settled().await;
-            Ok(())
-        })
+        let owner = Arc::clone(core);
+        crate::lifecycle::owned(
+            core,
+            Box::pin(async move {
+                fiber.set_inject(&owner, inject)?;
+                fiber.settled().await;
+                Ok(())
+            }),
+        )
     }
 
     pub(crate) fn check_replacement(&self, generation: u64) -> Result<(), CordisError> {
@@ -3474,7 +3371,7 @@ impl Fiber {
     ) -> Result<u64, CordisError> {
         let _pending = PendingOp::direct(core);
         let _lifecycle = self.lifecycle.enter();
-        let _activity = FiberActivityGuard::enter(self.id);
+        let _activity = FiberActivityGuard::enter(self);
         let (before_component, before_revision) = {
             let inner = self.inner.lock().unwrap();
             if inner.component_generation != expected_generation {
@@ -3530,7 +3427,7 @@ impl Fiber {
             crate::provision::validate(&inject, &provides)?;
             Ok((inject, provides, owner))
         });
-        let mut deferred_staged = Vec::new();
+        let old_staged;
         let generation;
         let (new_names, old_component, old_parsed, old_errors, validation, revision) = {
             let mut registry = core.registry.lock().unwrap();
@@ -3568,8 +3465,7 @@ impl Fiber {
             registry.move_fiber(self, new_key, &new_name);
             let old_names = inner.deps.inject_names();
             let old_component = inner.component.replace(new.clone());
-            inner.deps.inject = new_inject;
-            deferred_staged.push(std::mem::take(&mut inner.deps.staged));
+            old_staged = inner.deps.replace_inject(new_inject);
             inner.provides = new_provides;
             inner.claims.invalidate();
             let old_errors = (inner.error.take(), inner.config_error.take());
@@ -3593,7 +3489,7 @@ impl Fiber {
         if let Some(task) = validation {
             task.abort();
         }
-        drop(deferred_staged);
+        drop(old_staged);
         drop(before_component);
         drop(old_parsed);
         drop(old_errors);
@@ -3618,7 +3514,7 @@ impl Fiber {
                 task,
             )
         };
-        if loading || (active && core.must_yield()) {
+        if loading || (active && (core.must_yield() || self.has_active_dependent())) {
             // The old load still owns its open batch. Do not publish a new
             // validator until the rollback has handed back that execution.
             let fiber = self.clone();
@@ -3639,7 +3535,7 @@ impl Fiber {
                             })
                             .await;
                     } else {
-                        fiber.unload_async(&owner, true).await;
+                        fiber.unload_async(&owner, UnloadReason::Explicit).await;
                     }
                     fiber.resolve_replacement(&owner, revision)
                 }),
@@ -3699,7 +3595,7 @@ impl Fiber {
                     inner.state == FiberState::Active || !inner.batches.is_empty()
                 };
                 if active {
-                    self.unload(core, true);
+                    self.unload(core, UnloadReason::Explicit);
                 }
                 self.start_async_validation(core, revision, fut);
                 Ok(())
@@ -3727,11 +3623,7 @@ impl Fiber {
 
     fn schedule(&self, op: Op) {
         let pending = PendingOp::new(self.core.get().and_then(Weak::upgrade).as_ref());
-        let desc = match &op {
-            Op::Reload { .. } => "Reload",
-            Op::Unload { .. } => "Unload",
-        };
-        lifecycle_trace::trace(&format!("schedule({desc}) epoch={:?}", op_epoch(&op)), self);
+        lifecycle_trace::trace(format_args!("schedule({op:?})"), self);
         // Push and busy-check share one lock: a racer either observes
         // `busy == false` and drives the op itself, or queues under the
         // same lock the holder drains from. No lost-wakeup window.
@@ -3793,45 +3685,29 @@ impl Fiber {
         let op = queued.op;
         EXECUTING_OPS.with(|c| c.set(c.get() + 1));
         let _exec_guard = ExecOpGuard;
-        // Stale-op guard: a queued op was scheduled against an epoch
-        // snapshot. If the fiber's epoch has moved on, the op's premise no
-        // longer holds — executing it could re-activate an unloaded fiber
-        // or unload a re-activated one. The current epoch's own transitions
-        // are (or will be) scheduled separately.
-        let stale = {
-            let inner = self.inner.lock().unwrap();
-            let current = &inner.epoch;
-            match &op {
-                Op::Reload { epoch } => epoch != current,
-                Op::Unload { epoch, .. } => epoch.is_some() && epoch != current,
-            }
-        };
-        if stale {
-            lifecycle_trace::trace("run_op(STALE, dropped)", self);
-            return;
-        }
         let core = self.ctx().core.clone();
         match op {
-            Op::Reload { .. } => self.reload(&core),
-            Op::Unload { keep_alive, .. } if core.must_yield() => {
+            Op::Reload { epoch } => {
+                if self.inner.lock().unwrap().epoch.as_ref() != Some(&epoch) {
+                    lifecycle_trace::trace("run_op(STALE, dropped)", self);
+                    return;
+                }
+                self.reload(&core);
+            }
+            Op::Unload { generation } if core.must_yield() => {
                 let fiber = self.strong();
                 let owner = core.clone();
-                drop(crate::lifecycle::drive(
-                    Some(&core),
+                crate::lifecycle::start(
+                    &core,
                     Box::pin(async move {
-                        fiber.unload_async(&owner, keep_alive).await;
-                        if keep_alive && !fiber.lifecycle_blocked() {
-                            fiber.reconcile_after_unload(&owner);
-                            fiber.clear_rechecking();
-                        }
+                        fiber
+                            .unload_async(&owner, UnloadReason::DependencyLoss(generation))
+                            .await;
                     }),
-                ));
+                );
             }
-            Op::Unload { keep_alive, .. } => {
-                self.unload(&core, keep_alive);
-                if keep_alive && !self.inner.lock().unwrap().is_dispose_requested() {
-                    self.reconcile_after_unload(&core);
-                }
+            Op::Unload { generation } => {
+                self.unload(&core, UnloadReason::DependencyLoss(generation));
             }
         }
     }
@@ -3870,6 +3746,77 @@ pub(crate) fn disposal_disposer(fiber: &Arc<Fiber>) -> crate::effect::MaybeAsync
 mod tests {
     use super::*;
     use crate::error::ComponentResult;
+
+    #[test]
+    fn blocking_wait_does_not_pin_the_fiber_after_runtime_drop() {
+        let root = Context::new();
+        let handle = root.provide(&[], |_| Ok(())).unwrap();
+        let fiber = handle.upgrade().unwrap();
+        let waiter = std::thread::spawn(move || {
+            fiber.wait_for(FiberState::Disposed, Duration::from_secs(3))
+        });
+        drop(root);
+        assert!(waiter.join().unwrap());
+        assert!(handle.upgrade().is_none());
+    }
+
+    #[test]
+    fn lifecycle_calls_require_the_runtime_even_if_a_reader_still_holds_the_fiber() {
+        use crate::async_rt::block_on_local;
+
+        let root = Context::new();
+        let handle = root.provide(&[], |_| Ok(())).unwrap();
+        let reader = handle.upgrade().unwrap();
+        drop(root);
+        assert!(!handle.dispose());
+        assert!(matches!(
+            handle.restart(),
+            Err(CordisError::InactiveContext { .. })
+        ));
+        assert!(matches!(
+            handle.update(Value::Null),
+            Err(CordisError::InactiveContext { .. })
+        ));
+        assert!(matches!(
+            handle.set_inject(Inject::none()),
+            Err(CordisError::InactiveContext { .. })
+        ));
+        assert!(!block_on_local(handle.dispose_async()));
+        for result in [
+            block_on_local(handle.restart_async()),
+            block_on_local(handle.update_async(Value::Null)),
+            block_on_local(handle.set_inject_async(Inject::none())),
+        ] {
+            assert!(matches!(result, Err(CordisError::InactiveContext { .. })));
+        }
+        drop(reader);
+    }
+
+    #[test]
+    fn validation_mailbox_drains_accepted_steps_even_if_the_driver_panics() {
+        let mailbox = Arc::new(LifecycleMailbox::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let driver = mailbox.clone();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            mailbox.submit(Box::new(move || {
+                let sender = driver.clone();
+                let queued = tx.clone();
+                std::thread::spawn(move || {
+                    for n in 1..=2 {
+                        let queued = queued.clone();
+                        sender.submit(Box::new(move || queued.send(n).unwrap()));
+                    }
+                })
+                .join()
+                .unwrap();
+                driver.submit(Box::new(move || tx.send(0).unwrap()));
+                panic!("driver unwound");
+            }));
+        }));
+        assert!(result.is_err());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(mailbox.inner.lock().unwrap().owner.is_none());
+    }
 
     struct Injected(Inject);
 

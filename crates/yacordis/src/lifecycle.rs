@@ -1,19 +1,20 @@
 //! A caller can stop waiting for a transition without cancelling its cleanup.
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
 use crate::async_rt::{AsyncSignal, BoxFuture, MaybeAsync, block_on_local};
 use crate::context::Core;
-use crate::fiber::PendingOp;
+use crate::fiber::{Fiber, FiberActivityGuard, PendingOp};
 
 thread_local! {
     static POLLING: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn polling() -> bool {
@@ -25,33 +26,58 @@ pub(crate) fn polling() -> bool {
 fn poll_transition<T>(
     operation: &mut BoxFuture<'_, T>,
     cx: &mut Context<'_>,
-    inherited_fibers: &[u64],
+    inherited_fibers: &[Weak<Fiber>],
 ) -> Poll<T> {
-    struct Restore<'a> {
-        prev_polling: bool,
-        added_fibers: usize,
-        _marker: std::marker::PhantomData<&'a ()>,
-    }
-    impl Drop for Restore<'_> {
+    struct Restore(bool);
+    impl Drop for Restore {
         fn drop(&mut self) {
-            POLLING.set(self.prev_polling);
-            if self.added_fibers > 0 {
-                crate::fiber::pop_active_fiber_lifecycles(self.added_fibers);
-            }
+            POLLING.set(self.0);
         }
     }
-    let added_fibers = crate::fiber::push_active_fiber_lifecycles(inherited_fibers);
-    let _restore = Restore {
-        prev_polling: POLLING.replace(true),
-        added_fibers,
-        _marker: std::marker::PhantomData,
-    };
+    let _inherited = FiberActivityGuard::inherit(inherited_fibers);
+    let _restore = Restore(POLLING.replace(true));
     operation.as_mut().poll(cx)
 }
 
 struct Completion<T> {
     value: Mutex<Option<Result<T, Box<dyn Any + Send>>>>,
     signal: AsyncSignal,
+}
+
+/// Start a transition whose caller cannot join it. A synchronous reentrant
+/// call gets one more inline poll once the outer lifecycle releases its
+/// bindings. Only a still-suspended transition needs the executor.
+pub(crate) fn start<T: Send + 'static>(
+    core: &Arc<Core>,
+    mut operation: BoxFuture<'static, T>,
+) -> Option<T> {
+    if core.must_yield() {
+        return match drive(Some(core), operation) {
+            MaybeAsync::Ready(value) => Some(value),
+            MaybeAsync::Pending(_) => None,
+        };
+    }
+    debug_assert!(crate::fiber::in_fiber_lifecycle());
+    let pending = PendingOp::new_async(Some(core));
+    if let Poll::Ready(value) =
+        poll_transition(&mut operation, &mut Context::from_waker(Waker::noop()), &[])
+    {
+        return Some(value);
+    }
+    let owner = core.clone();
+    DEFERRED.with(|queue| {
+        queue.borrow_mut().push(Box::new(move || {
+            drop(drive(Some(&owner), operation));
+            drop(pending);
+        }));
+    });
+    None
+}
+
+pub(crate) fn resume_deferred() {
+    for resume in DEFERRED.with(RefCell::take) {
+        resume();
+    }
 }
 
 /// Synchronous transitions finish on the caller. On suspension the executor

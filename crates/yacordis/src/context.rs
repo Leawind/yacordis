@@ -1590,6 +1590,7 @@ impl Core {
         // A parent lifecycle operation can itself be waiting for a
         // completion callback to finish installing a child.
         !crate::fiber::executing_op_on_this_thread()
+            && !crate::fiber::in_fiber_lifecycle()
             && !crate::work::in_completion_callback()
             && !self.must_yield()
     }
@@ -1973,6 +1974,9 @@ impl FiberHandle {
     /// Cancel in-flight work and await full teardown. Once polled, dropping
     /// this waiter leaves cleanup running. Concurrent callers wait for the
     /// same teardown and only the first request returns `true`.
+    /// A lifecycle callback that still holds the target through its own
+    /// dependency chain receives the request result immediately. Teardown
+    /// finishes once that callback returns and releases the bindings.
     pub fn dispose_async(&self) -> BoxFuture<'static, bool> {
         match self.target() {
             Some((fiber, core)) => fiber.dispose_async(&core),

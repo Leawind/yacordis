@@ -11,6 +11,46 @@ use serde_json::json;
 use yacordis::prelude::*;
 
 #[test]
+fn loading_observer_can_retire_an_execution_before_its_body_starts() {
+    for dispose in [false, true] {
+        let root = Context::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let consumer = root
+            .inject(Inject::required(&["ready"]), {
+                let runs = runs.clone();
+                move |_| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let handle = consumer.clone();
+        root.on("internal/status", move |_, args| {
+            if args[0]["id"].as_u64() == handle.id() && args[0]["state"] == "loading" {
+                if dispose {
+                    handle.dispose();
+                } else {
+                    handle.set_inject(Inject::required(&["other"])).unwrap();
+                }
+            }
+            None
+        })
+        .unwrap();
+        root.provide(&["ready"], |_| Ok(())).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "dispose={dispose}");
+        if dispose {
+            assert_eq!(consumer.state(), FiberState::Disposed);
+        } else {
+            assert_eq!(consumer.snapshot().missing, ["other"]);
+            root.provide(&["other"], |_| Ok(())).unwrap();
+            assert!(consumer.is_active());
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+        }
+        root.dispose_all();
+    }
+}
+
+#[test]
 fn queued_reload_whose_premise_vanished_is_dropped() {
     let ctx = Context::new();
     let body_runs = Arc::new(AtomicUsize::new(0));

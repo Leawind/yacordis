@@ -381,20 +381,43 @@ fn provider_dispose_from_another_threads_consumer_cleanup_does_not_wait_on_its_g
 #[test]
 fn provider_dispose_from_consumer_cleanup_does_not_self_wait() {
     let ctx = Context::new();
+    let open = Arc::new(AtomicBool::new(true));
+    let (record, events) = mpsc::channel();
+    let resource = open.clone();
+    let closed = record.clone();
     let provider = ctx
-        .provide(&["foo"], |ctx| {
-            ctx.set("foo", Arc::new(json!(1)))?;
+        .provide(&["foo"], move |ctx| {
+            ctx.set("foo", resource.clone())?;
+            let resource = resource.clone();
+            let closed = closed.clone();
+            ctx.effect("close", move |_| {
+                Ok(Box::new(move || {
+                    let _ = closed.send(("provider", resource.swap(false, Ordering::SeqCst)));
+                }) as Disposer)
+            })?;
             Ok(())
         })
         .expect("provider");
     let provider_for_cleanup = provider.clone();
     let consumer = ctx
         .inject(Inject::required(&["foo"]), move |ctx: &Context| {
-            let provider_for_cleanup = provider_for_cleanup.clone();
+            let view = ctx.clone();
+            let last = record.clone();
+            ctx.effect("last", move |_| {
+                Ok(Box::new(move || {
+                    let live = view
+                        .get::<AtomicBool>("foo")
+                        .is_some_and(|v| v.load(Ordering::SeqCst));
+                    let _ = last.send(("last", live));
+                }) as Disposer)
+            })?;
+            let provider = provider_for_cleanup.clone();
+            let record = record.clone();
+            let open = open.clone();
             ctx.effect("cleanup", move |_| {
-                let provider = provider_for_cleanup.clone();
                 Ok(Some(Box::new(move || {
-                    provider.dispose();
+                    let accepted = provider.dispose();
+                    let _ = record.send(("requested", accepted && open.load(Ordering::SeqCst)));
                 }) as Disposer))
             })?;
             Ok(())
@@ -416,4 +439,9 @@ fn provider_dispose_from_consumer_cleanup_does_not_self_wait() {
         "provider.dispose called from the consumer's cleanup must not wait on that same cleanup"
     );
     assert_eq!(provider.state(), FiberState::Disposed);
+    assert_eq!(provider.settle(TIMEOUT).state, FiberState::Disposed);
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [("requested", true), ("last", true), ("provider", true)]
+    );
 }

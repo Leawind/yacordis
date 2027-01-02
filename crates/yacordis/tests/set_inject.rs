@@ -121,6 +121,9 @@ fn reordering_declarations_keeps_the_execution() {
     fiber
         .set_inject(Inject::required(&["b", "a"]))
         .expect("reorder");
+    fiber
+        .set_inject(Inject::required(&["b", "a", "b"]).opt("a"))
+        .expect("duplicate declarations");
     assert_eq!(fiber.state(), FiberState::Active);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 

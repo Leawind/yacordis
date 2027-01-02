@@ -388,6 +388,129 @@ fn updating_during_load_never_publishes_stale_config() {
 }
 
 #[test]
+fn withdrawal_during_async_setup_cannot_strand_the_provider() {
+    use std::sync::mpsc;
+
+    struct Starting {
+        entered: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+        cleanup: mpsc::Sender<u32>,
+    }
+
+    impl AsyncComponent for Starting {
+        fn inject(&self) -> Inject {
+            Inject::required(&["db"])
+        }
+
+        fn apply(&self, ctx: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            if *ctx.get::<u32>("db").unwrap() == 2 {
+                return Box::pin(async { Ok(()) });
+            }
+            let cleanup = self.cleanup.clone();
+            let view = ctx.clone();
+            ctx.effect("partial", move |_| {
+                Ok(Box::new(move || {
+                    cleanup.send(*view.get::<u32>("db").unwrap()).unwrap();
+                }) as Disposer)
+            })
+            .unwrap();
+            self.entered.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let root = Context::new();
+    let (cleanup, cleaned) = mpsc::channel();
+    let provider = root
+        .provide(&["db"], {
+            let cleanup = cleanup.clone();
+            move |ctx| {
+                ctx.set("db", Arc::new(1u32))?;
+                let cleanup = cleanup.clone();
+                ctx.effect("provider", |_| {
+                    Ok(Box::new(move || cleanup.send(0).unwrap()) as Disposer)
+                })?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let (entered, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let component = Starting {
+        entered,
+        resume: Mutex::new(resume),
+        cleanup,
+    };
+    let host = root.clone();
+    let install = thread::spawn(move || host.component_async_impl(component, Value::Null).unwrap());
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut teardown = provider.dispose_async();
+    assert!(poll_once(teardown.as_mut()).is_pending());
+    assert!(!root.has("db"));
+    release.send(()).unwrap();
+    let consumer = install.join().unwrap();
+    let state = consumer.settle(Duration::from_secs(3));
+    assert_eq!(state.state, FiberState::Pending);
+    assert_eq!(state.missing, ["db"]);
+    assert_eq!(
+        provider.settle(Duration::from_secs(3)).state,
+        FiberState::Disposed
+    );
+    assert!(block_on(teardown));
+    assert_eq!(cleaned.try_iter().collect::<Vec<_>>(), [1, 0]);
+    root.provide(&["db"], |ctx| {
+        ctx.set("db", Arc::new(2u32))?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        consumer.settle(Duration::from_secs(3)).state,
+        FiberState::Active
+    );
+    root.dispose_all();
+}
+
+#[test]
+fn dropping_a_requirement_before_suspension_releases_the_provider() {
+    struct Detach(Gate);
+    impl AsyncComponent for Detach {
+        fn inject(&self) -> Inject {
+            Inject::required(&["db"])
+        }
+        fn apply(&self, ctx: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            ctx.fiber().set_inject(Inject::none()).unwrap();
+            let resume = self.0.wait();
+            Box::pin(async move {
+                resume.await;
+                Ok(())
+            })
+        }
+    }
+    let root = Context::new();
+    let provider = root.provide(&["db"], |_| Ok(())).unwrap();
+    let gate = Gate::new();
+    let consumer = root
+        .component_async_impl(Detach(gate.clone()), Value::Null)
+        .unwrap();
+    let signal = consumer.signal();
+    let mut teardown = provider.dispose_async();
+    let result = poll_once(teardown.as_mut());
+    gate.open();
+    assert_eq!(result, Poll::Ready(true));
+    assert_eq!(
+        consumer.settle(Duration::from_secs(3)).state,
+        FiberState::Active
+    );
+    assert!(!signal.is_cancelled());
+    consumer.dispose();
+}
+
+#[test]
 fn withdrawing_a_service_aborts_a_suspended_consumer_before_provider_cleanup() {
     struct Waiting(Gate);
     impl AsyncComponent for Waiting {
@@ -951,6 +1074,222 @@ fn direct_teardown_is_observable_by_quiesce_while_a_disposer_runs() {
     }
 }
 
+fn consumer_holding_a(
+    root: &Context,
+    deps: Inject,
+    record: &std::sync::mpsc::Sender<(&'static str, bool)>,
+) -> FiberHandle {
+    let record = record.clone();
+    root.inject(deps, move |ctx| {
+        let view = ctx.clone();
+        let record = record.clone();
+        ctx.effect("consumer", move |_| {
+            Ok(Box::new(move || {
+                let live = view
+                    .get::<AtomicBool>("a")
+                    .is_some_and(|v| v.load(Ordering::SeqCst));
+                let _ = record.send(("b", live));
+            }) as Disposer)
+        })?;
+        Ok(())
+    })
+    .unwrap()
+}
+
+#[test]
+fn dispose_all_inside_update_drains_the_updating_consumer_before_its_provider() {
+    for asynchronous in [false, true] {
+        let root = Context::new();
+        let (record, log) = std::sync::mpsc::channel();
+        let a = tracked_provider(&root, "a", Inject::none(), &record);
+        let b = consumer_holding_a(&root, Inject::required(&["a"]), &record);
+        let resource = root.get::<AtomicBool>("a").unwrap();
+        root.middleware("internal/update", move |ctx, config, next| {
+            ctx.dispose_all();
+            let _ = record.send(("update", resource.load(Ordering::SeqCst)));
+            next.call(config)
+        })
+        .unwrap();
+        let target = b.clone();
+        let result = finish_transition(async move {
+            if asynchronous {
+                target.update_async(json!(1)).await
+            } else {
+                target.update(json!(1))
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(b.settle(Duration::from_secs(3)).state, FiberState::Disposed);
+        assert_eq!(a.settle(Duration::from_secs(3)).state, FiberState::Disposed);
+        assert_eq!(
+            log.try_iter().collect::<Vec<_>>(),
+            [("update", true), ("b", true), ("a", true)]
+        );
+    }
+}
+
+#[test]
+fn set_inject_check_can_dispose_a_still_committed_provider() {
+    struct Check(Mutex<Option<FiberHandle>>);
+    impl ServiceSpec for Check {
+        const NAME: &'static str = "check";
+        type Value = Self;
+    }
+    impl Service for Check {
+        fn check(&self, _: &Context) -> bool {
+            let old = self.0.lock().unwrap().take();
+            if let Some(old) = old {
+                old.dispose();
+            }
+            true
+        }
+    }
+
+    for asynchronous in [false, true] {
+        for same in [false, true] {
+            let root = Context::new();
+            let (record, log) = std::sync::mpsc::channel();
+            let a = tracked_provider(&root, "a", Inject::none(), &record);
+            let check = Arc::new(Check(Mutex::new(None)));
+            let c = root.register_service(check.clone(), Value::Null).unwrap();
+            let initial = if same {
+                Inject::required(&["a", "check"])
+            } else {
+                Inject::required(&["a"])
+            };
+            let b = consumer_holding_a(&root, initial, &record);
+            assert!(a.is_active() && b.is_active() && c.is_active());
+            let before = b.signal();
+            *check.0.lock().unwrap() = Some(a.clone());
+            let next = if same {
+                Inject::required(&["a", "check"])
+            } else {
+                Inject::required(&["check"])
+            };
+            let target = b.clone();
+            finish_transition(async move {
+                if asynchronous {
+                    target.set_inject_async(next).await
+                } else {
+                    target.set_inject(next)
+                }
+            })
+            .unwrap();
+            assert!(check.0.lock().unwrap().is_none());
+            assert!(before.is_cancelled());
+            assert_eq!(a.settle(Duration::from_secs(3)).state, FiberState::Disposed);
+            assert_eq!(
+                log.try_iter().collect::<Vec<_>>(),
+                [("b", true), ("a", true)]
+            );
+            if same {
+                assert_eq!(b.snapshot().missing, ["a"]);
+            } else {
+                assert!(b.is_active());
+            }
+            assert!(c.is_active());
+            root.dispose_all();
+        }
+    }
+}
+
+#[test]
+fn consumer_cleanup_can_trigger_dependency_loss_on_its_provider() {
+    let root = Context::new();
+    let (record, log) = std::sync::mpsc::channel();
+    let provider = tracked_provider(&root, "a", Inject::none(), &record);
+    let owner = provider.clone();
+    let consumer = root
+        .inject(Inject::required(&["a"]), move |ctx| {
+            let view = ctx.clone();
+            let owner = owner.clone();
+            let record = record.clone();
+            ctx.effect("change provider", move |_| {
+                Ok(Box::new(move || {
+                    let changed = owner.set_inject(Inject::required(&["missing"])).is_ok();
+                    let live = view
+                        .get::<AtomicBool>("a")
+                        .is_some_and(|v| v.load(Ordering::SeqCst));
+                    let _ = record.send(("b", changed && live));
+                }) as Disposer)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(finish_transition(async move { consumer.dispose() }));
+    assert_eq!(
+        log.try_iter().collect::<Vec<_>>(),
+        [("b", true), ("a", true)]
+    );
+    assert_eq!(provider.snapshot().missing, ["missing"]);
+    provider.set_inject(Inject::none()).unwrap();
+    assert!(provider.is_active());
+}
+
+#[test]
+fn async_consumer_can_request_provider_disposal_and_keep_using_its_binding() {
+    for (wait_async, indirect) in [(false, false), (true, false), (true, true)] {
+        let root = Context::new();
+        let (record, log) = std::sync::mpsc::channel();
+        let a = tracked_provider(&root, "a", Inject::none(), &record);
+        let binding = if indirect {
+            tracked_provider(&root, "middle", Inject::required(&["a"]), &record);
+            "middle"
+        } else {
+            "a"
+        };
+        let before = Gate::new();
+        let after = Gate::new();
+        let enter = before.clone();
+        let release = after.clone();
+        let owner = a.clone();
+        let b = root
+            .inject(Inject::required(&[binding]), move |ctx| {
+                let view = ctx.clone();
+                let owner = owner.clone();
+                let record = record.clone();
+                let enter = enter.wait();
+                let release = release.wait();
+                ctx.effect("consumer", move |_| {
+                    Ok(EffectOutcome::AsyncOne(Box::new(move || {
+                        Box::pin(async move {
+                            enter.await;
+                            let accepted = if wait_async {
+                                owner.dispose_async().await
+                            } else {
+                                owner.dispose()
+                            };
+                            let duplicate = owner.dispose_async().await;
+                            let live = view
+                                .get::<AtomicBool>(binding)
+                                .is_some_and(|v| v.load(Ordering::SeqCst));
+                            let _ = record.send(("b", accepted && !duplicate && live));
+                            release.await;
+                        })
+                    })))
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        let mut cleanup = b.dispose_async();
+        assert!(poll_once(cleanup.as_mut()).is_pending());
+        before.open();
+        let requested = log.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut external = a.dispose_async();
+        let waiting = poll_once(external.as_mut()).is_pending();
+        after.open();
+        assert_eq!(requested, ("b", true));
+        assert!(waiting, "only the reentrant waiter can return early");
+        assert!(finish_transition(cleanup));
+        assert!(!finish_transition(external));
+        assert_eq!(a.settle(Duration::from_secs(3)).state, FiberState::Disposed);
+        if indirect {
+            assert_eq!(log.try_recv().unwrap(), ("middle", true));
+        }
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), [("a", true)]);
+    }
+}
+
 #[test]
 fn synchronous_diamond_disposal_drains_the_consumer_before_both_providers() {
     for consumer_first in [false, true] {
@@ -1077,6 +1416,157 @@ fn dispose_diamond(consumer_first: bool, release: Option<Gate>) {
         events.try_iter().collect::<Vec<_>>(),
         [("c", true), ("b", true), ("a", true)]
     );
+}
+
+#[test]
+fn outer_diamond_notification_cannot_retire_a_new_execution() {
+    let root = Context::new();
+    let a = root.provide(&["a"], |_| Ok(())).unwrap();
+    let b = root
+        .inject_provide(Inject::required(&["a"]), &["b"], |_| Ok(()))
+        .unwrap();
+    let (send, steps) = std::sync::mpsc::channel();
+    let c = root
+        .inject(Inject::required(&["a", "b"]), move |ctx| {
+            send.send("setup").unwrap();
+            let send = send.clone();
+            ctx.effect("consumer", move |_| {
+                Ok(Box::new(move || send.send("dispose").unwrap()) as Disposer)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(c.is_active());
+    let original = c.signal();
+    let consumer = c.clone();
+    // B's withdrawal has drained C. Start a new execution before A's
+    // original notification resumes and reaches C.
+    root.on("internal/status", move |_, args| {
+        if args[0]["id"].as_u64() == b.id() && args[0]["state"] == "pending" {
+            consumer.set_inject(Inject::none()).unwrap();
+        }
+        None
+    })
+    .unwrap();
+    assert!(finish_transition(async move { a.dispose() }));
+    assert!(original.is_cancelled());
+    assert!(c.is_active() && !c.signal().is_cancelled());
+    assert_eq!(
+        steps.try_iter().collect::<Vec<_>>(),
+        ["setup", "dispose", "setup"]
+    );
+    assert!(c.dispose());
+    assert_eq!(steps.try_iter().collect::<Vec<_>>(), ["dispose"]);
+}
+
+#[test]
+fn both_providers_wait_for_the_same_consumer_cleanup() {
+    use std::sync::{Barrier, mpsc};
+
+    // Also exercise a second withdrawal that arrives after the first has
+    // already started the consumer's asynchronous rollback.
+    for simultaneous in [true, false] {
+        let root = Context::new();
+        let (closed, events) = mpsc::channel();
+        let a = tracked_provider(&root, "a", Inject::none(), &closed);
+        let b = tracked_provider(&root, "b", Inject::none(), &closed);
+        let originals =
+            ["a", "b"].map(|name| Arc::downgrade(&root.get::<AtomicBool>(name).unwrap()));
+        let unrelated = root
+            .provide(&["other"], |ctx| {
+                ctx.set("other", Arc::new(7u8))?;
+                Ok(())
+            })
+            .unwrap();
+        let release = Gate::new();
+        let gate = release.clone();
+        let (enter, entered) = mpsc::channel();
+        let consumer = root
+            .inject(Inject::required(&["a", "b"]), move |ctx| {
+                let view = ctx.clone();
+                let wait = gate.wait();
+                let enter = enter.clone();
+                let closed = closed.clone();
+                ctx.effect("shared consumer", move |_| {
+                    Ok(EffectOutcome::AsyncOne(Box::new(move || {
+                        Box::pin(async move {
+                            let _ = enter.send(view.clone());
+                            wait.await;
+                            let both_open = ["a", "b"].iter().all(|name| {
+                                view.get::<AtomicBool>(name)
+                                    .is_some_and(|v| v.load(Ordering::SeqCst))
+                            });
+                            let _ = closed.send(("consumer", both_open));
+                        })
+                    })))
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(consumer.is_active());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let begin = |provider: &FiberHandle| {
+            let mut waiter = provider.dispose_async();
+            let barrier = barrier.clone();
+            let (sent, ready) = mpsc::channel();
+            thread::spawn(move || {
+                if simultaneous {
+                    barrier.wait();
+                }
+                // Each caller must be woken independently after the gate opens.
+                let mut first = true;
+                block_on(std::future::poll_fn(|cx| {
+                    let poll = waiter.as_mut().poll(cx);
+                    if first || poll.is_ready() {
+                        let _ = sent.send(poll);
+                        first = false;
+                    }
+                    poll
+                }));
+            });
+            ready
+        };
+        let timeout = Duration::from_secs(3);
+        let left = begin(&a);
+        let right = simultaneous.then(|| begin(&b));
+        assert_eq!(left.recv_timeout(timeout), Ok(Poll::Pending));
+        let view = entered
+            .recv_timeout(timeout)
+            .expect("consumer cleanup started");
+        let right = right.unwrap_or_else(|| begin(&b));
+        assert_eq!(right.recv_timeout(timeout), Ok(Poll::Pending));
+        for handle in [&a, &b, &consumer] {
+            assert_eq!(handle.state(), FiberState::Unloading);
+        }
+        for (name, original) in ["a", "b"].into_iter().zip(originals) {
+            assert!(!root.has(name));
+            let resource = view.get::<AtomicBool>(name).unwrap();
+            assert!(original.ptr_eq(&Arc::downgrade(&resource)));
+            assert!(resource.load(Ordering::SeqCst));
+        }
+        assert_eq!(*root.get::<u8>("other").unwrap(), 7);
+        assert!(finish_transition(unrelated.dispose_async()));
+        assert_eq!(left.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(right.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        release.open();
+        assert_eq!(left.recv_timeout(timeout), Ok(Poll::Ready(true)));
+        assert_eq!(right.recv_timeout(timeout), Ok(Poll::Ready(true)));
+        assert_eq!(a.state(), FiberState::Disposed);
+        assert_eq!(b.state(), FiberState::Disposed);
+        let snapshot = consumer.settle(timeout);
+        assert!(snapshot.is_settled());
+        assert_eq!(snapshot.state, FiberState::Pending);
+        assert_eq!(snapshot.missing, ["a", "b"]);
+        assert!(entered.try_recv().is_err());
+        assert_eq!(events.try_recv(), Ok(("consumer", true)));
+        let mut providers = events.try_iter().collect::<Vec<_>>();
+        providers.sort_unstable();
+        assert_eq!(providers, [("a", true), ("b", true)]);
+        consumer.dispose();
+    }
 }
 
 #[test]
