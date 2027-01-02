@@ -248,12 +248,7 @@ impl ComponentLibrary {
                 fiber: self.manifest.name.clone(),
             });
         }
-        let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.fibers.register(
-            handle.clone(),
-            handle.name().or_else(|| self.manifest.name.clone()),
-        );
-        Ok(handle)
+        ctx.component_dyn(self.component(), config)
     }
 
     /// Install into a context and asynchronously wait until the fiber reaches a
@@ -281,9 +276,8 @@ impl ComponentLibrary {
     ///
     /// Both libraries must still be mapped; a closed lease is refused
     /// before anything changes. A replacement body failure is reported as
-    /// the core reports it (the fiber records the failure); the ledger
-    /// transfer follows a successful return, so both unload proofs stay
-    /// conservatively refusing while affected fibers remain live.
+    /// the core reports it. Ownership follows each committed identity
+    /// change, including failures in the new body and cancelled waits.
     ///
     /// [`unload`]: ComponentLibrary::unload
     pub fn replace_in(
@@ -303,19 +297,15 @@ impl ComponentLibrary {
                 fiber: replacement.manifest.name.clone(),
             });
         }
-        let handles = ctx.replace_component(self.component(), replacement.component())?;
-        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement
-                .lease
-                .fibers
-                .adopt_from(&self.lease.fibers, &handles);
-        }
-        Ok(handles)
+        ctx.replace_component(self.component(), replacement.component())
     }
 
     /// Async counterpart of [`ComponentLibrary::replace_in`]: replaces every
     /// installed fiber in place without blocking the executor and transfers
     /// the unload ledger to `replacement`.
+    /// Dropping this future preserves the bindings already transferred,
+    /// including a member still draining its old effects or starting its new
+    /// body. Untouched members remain bound to the source library.
     pub async fn replace_in_async(
         &self,
         ctx: &yacordis::Context,
@@ -333,16 +323,8 @@ impl ComponentLibrary {
                 fiber: replacement.manifest.name.clone(),
             });
         }
-        let handles = ctx
-            .replace_component_async(self.component(), replacement.component())
-            .await?;
-        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement
-                .lease
-                .fibers
-                .adopt_from(&self.lease.fibers, &handles);
-        }
-        Ok(handles)
+        ctx.replace_component_async(self.component(), replacement.component())
+            .await
     }
 
     /// Unmap the component binary from this process.
@@ -352,9 +334,8 @@ impl ComponentLibrary {
     /// keep-mapped backstop). The evidence, checked atomically against new
     /// component-code entries:
     ///
-    /// 1. no component code in flight anywhere (in-flight framework calls
-    ///    count too — dispose drains them; a call that escaped the
-    ///    framework is an I1 violation);
+    /// 1. no component calls, captured callbacks, futures or wakers remain,
+    ///    including old disposers retained after a binding transfer;
     /// 2. no fiber installed from this library is left undisposed;
     /// 3. no component instance is held outside the library's own adapter.
     ///
@@ -392,6 +373,10 @@ impl ComponentLibrary {
     /// Async counterpart of [`ComponentLibrary::unload`]: awaits
     /// this library’s fiber transitions without blocking the executor before
     /// closing the lease and unmapping the binary.
+    /// In-flight calls can cause an immediate refusal. After a replacement,
+    /// callbacks from the old execution can still cause [`UnloadError::InFlight`]
+    /// even when this library has no remaining bindings. Retry once those
+    /// callbacks have been released.
     pub async fn unload_async(&self) -> Result<(), UnloadError> {
         if self.lease.is_closed() {
             return Ok(());

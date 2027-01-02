@@ -11,8 +11,10 @@
 //! - a **ledger of adapters** (the root one created at load time and one
 //!   per child install from component code), so a fiber still holding a
 //!   component instance is observable;
-//! - a **ledger of fibers** installed through the official install paths,
-//!   for naming what blocks an unload.
+//! - a **ledger of fibers** maintained for every installation by the core,
+//!   for naming what blocks an unload;
+//! - guest callbacks still owned by the host, including old effects whose
+//!   teardown is suspended after a replacement transferred their fiber.
 //!
 //! Closing is serialized against entering on the same gate lock, so no
 //! call can jump into unmapped code: either the close observed an empty
@@ -36,9 +38,8 @@ use crate::verify::{ImageRange, LibraryAudit};
 /// Why an unload was refused.
 #[derive(Debug)]
 pub enum UnloadError {
-    /// Component code of this library is still executing: an in-flight
-    /// framework call that has not been drained yet, or a call that
-    /// escaped the framework scheduling domain (an I1 violation).
+    /// Component code is running or still needed by a callback, future or
+    /// waker. Retry after the outstanding work and cleanup finish.
     /// Names the call kinds and their counts.
     InFlight {
         /// e.g. `["work × 1"]`.
@@ -50,9 +51,8 @@ pub enum UnloadError {
         /// e.g. `["demo-greeter#3 (active)"]`.
         fibers: Vec<String>,
     },
-    /// A component instance of this library is still held outside every
-    /// tracked fiber — installed outside the official install paths, or a
-    /// child component instance not yet torn down. Names the components.
+    /// A component instance is still held outside every tracked fiber.
+    /// Names the components.
     ComponentsAlive {
         /// e.g. `["demo-greeter"]`.
         components: Vec<String>,
@@ -81,14 +81,14 @@ impl std::fmt::Display for UnloadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UnloadError::InFlight { calls } => {
-                write!(f, "cannot unload: component code is still executing (")?;
+                write!(f, "cannot unload while component code is still in use (")?;
                 for (index, call) in calls.iter().enumerate() {
                     if index > 0 {
                         write!(f, ", ")?;
                     }
                     write!(f, "{call}")?;
                 }
-                write!(f, "); dispose the owning fibers first")
+                write!(f, "). Retry after callbacks and cleanup finish")
             }
             UnloadError::FibersAlive { fibers } => {
                 write!(
@@ -151,8 +151,7 @@ pub(crate) struct LibraryLease {
     /// Adapters born from this library (root + one per child install),
     /// weakly — dying adapters stop counting on their own.
     adapters: Mutex<Vec<Weak<FfiComponent>>>,
-    /// Fibers installed through the official install paths, for violation
-    /// reporting. `FiberHandle::state()` self-reports `Disposed`.
+    /// Core registry membership across all host contexts.
     pub(crate) fibers: FiberLedger,
     /// The artifact path, for diagnostics.
     path: PathBuf,
@@ -160,6 +159,8 @@ pub(crate) struct LibraryLease {
     image_range: Option<ImageRange>,
     /// Live component-owned async futures (`SendFuture`).
     active_futures: AtomicUsize,
+    /// Captured guest callbacks, including their guest-side destructors.
+    active_callbacks: AtomicUsize,
     /// Live host-wrapped cdylib wakers (`GatedWaker`).
     active_wakers: AtomicUsize,
     /// Net host-allocated boundary buffers attributed to this library.
@@ -192,6 +193,7 @@ impl LibraryLease {
             path,
             image_range,
             active_futures: AtomicUsize::new(0),
+            active_callbacks: AtomicUsize::new(0),
             active_wakers: AtomicUsize::new(0),
             allocated_buffers: AtomicUsize::new(0),
             remove_on_close: AtomicBool::new(false),
@@ -204,6 +206,14 @@ impl LibraryLease {
 
     pub(crate) fn dec_future(&self) {
         self.active_futures.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn inc_callback(&self) {
+        self.active_callbacks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn dec_callback(&self) {
+        self.active_callbacks.fetch_sub(1, Ordering::AcqRel);
     }
 
     pub(crate) fn inc_waker(&self) {
@@ -343,7 +353,11 @@ impl LibraryLease {
                 return Err(UnloadError::RogueThreads { count: rogue });
             }
         }
-        self.fibers.check_empty()?;
+        let bindings = self.fibers.snapshot();
+        if !bindings.is_empty() {
+            drop(gate);
+            return Err(FiberLedger::blockers(&bindings));
+        }
         // Every fiber holding a component instance holds a clone of some
         // adapter. Child adapters are ledgered; the root is exempt from
         // the ledger (it belongs to the library handle), so its own strong
@@ -361,6 +375,18 @@ impl LibraryLease {
         }
         if !held.is_empty() {
             return Err(UnloadError::ComponentsAlive { components: held });
+        }
+        // Binding transfer can precede the last old disposer. Check this
+        // after the ownership diagnostics and before sealing admission.
+        let callbacks = self.active_callbacks.load(Ordering::Acquire);
+        if callbacks > 0 {
+            return Err(UnloadError::InFlight {
+                calls: vec![format!("guest callback × {callbacks}")],
+            });
+        }
+        if let Err(bindings) = self.fibers.close_if_empty() {
+            drop(gate);
+            return Err(FiberLedger::blockers(&bindings));
         }
         gate.closed = true;
         // Take the mapping and disarm the root apply state under the gate
@@ -402,6 +428,7 @@ impl Drop for LibraryLease {
         // changes, keep-mapped is the backstop, not a crash.
         let library = self.library.lock().unwrap().take();
         let quiet = self.gate.lock().unwrap().in_flight.is_empty()
+            && self.active_callbacks.load(Ordering::Acquire) == 0
             && self.active_futures.load(Ordering::Acquire) == 0
             && self.active_wakers.load(Ordering::Acquire) == 0
             && self

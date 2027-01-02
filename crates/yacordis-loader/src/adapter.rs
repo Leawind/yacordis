@@ -46,6 +46,42 @@ impl Drop for CurrentLeaseGuard {
     }
 }
 
+/// The library closes its own root callbacks. All guest registrations must
+/// release their state first, even if their fiber has since changed owners.
+enum CallbackLease {
+    Root(Arc<LibraryLease>),
+    Captured(Arc<LibraryLease>),
+    Untagged,
+}
+
+impl CallbackLease {
+    fn capture() -> Self {
+        let Some(lease) = current_lease() else {
+            return Self::Untagged;
+        };
+        // The enclosing guest call, callback or future still pins the mapping.
+        lease.inc_callback();
+        Self::Captured(lease)
+    }
+
+    fn get(&self) -> Option<&Arc<LibraryLease>> {
+        match self {
+            Self::Root(lease) | Self::Captured(lease) => Some(lease),
+            Self::Untagged => None,
+        }
+    }
+}
+
+impl Drop for CallbackLease {
+    fn drop(&mut self) {
+        // Fields drop after SendCallback / SendAsyncCallback has finished
+        // the guest drop trampoline, including any nested registrations.
+        if let Self::Captured(lease) = self {
+            lease.dec_callback();
+        }
+    }
+}
+
 /// A [`Callback`] erased from component code, safe to store in host
 /// structures that require `Send + Sync`.
 ///
@@ -69,18 +105,14 @@ impl Drop for CurrentLeaseGuard {
 /// runs.
 pub(crate) struct SendCallback {
     callback: Mutex<Callback>,
-    /// The lease of the library this callback's code lives in. `None`
-    /// only for callbacks produced outside any component invocation —
-    /// none on current paths; untagged callbacks keep the ungated
-    /// (pre-unload) behavior.
-    lease: Option<Arc<LibraryLease>>,
+    lease: CallbackLease,
 }
 
 unsafe impl Send for SendCallback {}
 unsafe impl Sync for SendCallback {}
 
 impl SendCallback {
-    fn from_raw(callback: Callback, lease: Option<Arc<LibraryLease>>) -> Self {
+    fn from_raw(callback: Callback, lease: CallbackLease) -> Self {
         Self {
             callback: Mutex::new(callback),
             lease,
@@ -90,13 +122,13 @@ impl SendCallback {
     /// Wrap a callback born during a component invocation on this thread;
     /// tagged with the lease that invocation belongs to.
     pub(crate) fn capture(callback: Callback) -> Self {
-        Self::from_raw(callback, current_lease())
+        Self::from_raw(callback, CallbackLease::capture())
     }
 
     /// Wrap the root apply callback at load time, where no invocation is
     /// in flight yet.
     pub(crate) fn rooted(callback: Callback, lease: Arc<LibraryLease>) -> Self {
-        Self::from_raw(callback, Some(lease))
+        Self::from_raw(callback, CallbackLease::Root(lease))
     }
 
     /// Take the callback record out of the slot, leaving an inert
@@ -111,12 +143,13 @@ impl SendCallback {
     /// the component sees inside the callback; `kind` names the call site
     /// for the unload gate's in-flight accounting.
     pub(crate) fn invoke(&self, kind: &'static str, ctx_handle: u64, args: &Value) -> Invocation {
-        if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
+        let lease = self.lease.get();
+        if lease.is_some_and(|lease| lease.is_closed()) {
             return Invocation::Failed("component library is unloaded".into());
         }
         let callback = *self.callback.lock().unwrap();
         if callback.invoke.is_none() {
-            let message = if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
+            let message = if lease.is_some_and(|lease| lease.is_closed()) {
                 "component library is unloaded"
             } else {
                 "callback has no entry point"
@@ -140,8 +173,8 @@ impl SendCallback {
         // The thread-local lease covers the whole call, including the
         // return-code handling: callbacks born there (the disposers of an
         // effect setup) must join this lease too.
-        let _current = CurrentLeaseGuard::set(self.lease.clone());
-        let code = match &self.lease {
+        let _current = CurrentLeaseGuard::set(lease.cloned());
+        let code = match lease {
             None => Self::call(
                 &callback,
                 ctx_handle,
@@ -169,17 +202,17 @@ impl SendCallback {
             0 => Invocation::Ok(None),
             1 => {
                 let value = yacordis_component_api::buffer_to_json(out_json);
-                free_component_buffer(&self.lease, out_json);
+                free_component_buffer(lease, out_json);
                 Invocation::Ok(value)
             }
             2 => {
                 let disposers = copy_callbacks(out_callbacks);
-                free_component_buffer(&self.lease, callbacks_as_buffer(out_callbacks));
+                free_component_buffer(lease, callbacks_as_buffer(out_callbacks));
                 Invocation::Disposers(disposers)
             }
             3 => {
                 let message = yacordis_component_api::buffer_to_string(out_json);
-                free_component_buffer(&self.lease, out_json);
+                free_component_buffer(lease, out_json);
                 Invocation::Failed(message)
             }
             yacordis_component_api::CODE_PANIC => {
@@ -223,7 +256,7 @@ impl Drop for SendCallback {
         if callback.drop_fn.is_none() {
             return;
         }
-        match &self.lease {
+        match self.lease.get() {
             None => release_disarmed_state(callback),
             Some(lease) => {
                 // A closed gate skips the drop: the component-side state
@@ -231,7 +264,7 @@ impl Drop for SendCallback {
                 // unmapped memory. On every compliant path the gate is
                 // still open here.
                 if let Some(_gate) = lease.enter("callback drop") {
-                    let _current = CurrentLeaseGuard::set(self.lease.clone());
+                    let _current = CurrentLeaseGuard::set(Some(lease.clone()));
                     release_disarmed_state(callback);
                 }
             }
@@ -356,7 +389,7 @@ impl Future for SendFuture {
                     None
                 } else {
                     let v = yacordis_component_api::buffer_to_json(out_json);
-                    free_component_buffer(&self.lease, out_json);
+                    free_component_buffer(self.lease.as_ref(), out_json);
                     v
                 };
                 self.settle_blobs(frame, value.as_ref());
@@ -365,14 +398,14 @@ impl Future for SendFuture {
             POLL_READY_DISPOSERS => {
                 self.done = true;
                 let disposers = copy_callbacks(out_callbacks);
-                free_component_buffer(&self.lease, callbacks_as_buffer(out_callbacks));
+                free_component_buffer(self.lease.as_ref(), callbacks_as_buffer(out_callbacks));
                 self.settle_blobs(frame, None);
                 Poll::Ready(Invocation::Disposers(disposers))
             }
             POLL_READY_ERR => {
                 self.done = true;
                 let message = yacordis_component_api::buffer_to_string(out_json);
-                free_component_buffer(&self.lease, out_json);
+                free_component_buffer(self.lease.as_ref(), out_json);
                 self.settle_blobs(frame, None);
                 Poll::Ready(Invocation::Failed(message))
             }
@@ -424,14 +457,14 @@ impl Drop for SendFuture {
 /// structures that require `Send + Sync`.
 pub(crate) struct SendAsyncCallback {
     callback: Mutex<AsyncCallback>,
-    lease: Option<Arc<LibraryLease>>,
+    lease: CallbackLease,
 }
 
 unsafe impl Send for SendAsyncCallback {}
 unsafe impl Sync for SendAsyncCallback {}
 
 impl SendAsyncCallback {
-    fn from_raw(callback: AsyncCallback, lease: Option<Arc<LibraryLease>>) -> Self {
+    fn from_raw(callback: AsyncCallback, lease: CallbackLease) -> Self {
         Self {
             callback: Mutex::new(callback),
             lease,
@@ -439,11 +472,11 @@ impl SendAsyncCallback {
     }
 
     pub(crate) fn capture(callback: AsyncCallback) -> Self {
-        Self::from_raw(callback, current_lease())
+        Self::from_raw(callback, CallbackLease::capture())
     }
 
     pub(crate) fn rooted(callback: AsyncCallback, lease: Arc<LibraryLease>) -> Self {
-        Self::from_raw(callback, Some(lease))
+        Self::from_raw(callback, CallbackLease::Root(lease))
     }
 
     pub(crate) fn disarm(&self) -> AsyncCallback {
@@ -457,12 +490,13 @@ impl SendAsyncCallback {
         ctx_handle: u64,
         args: &Value,
     ) -> Result<SendFuture, String> {
-        if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
+        let lease = self.lease.get();
+        if lease.is_some_and(|lease| lease.is_closed()) {
             return Err("component library is unloaded".into());
         }
         let callback = *self.callback.lock().unwrap();
         let Some(start_fn) = callback.start_fn else {
-            let message = if self.lease.as_ref().is_some_and(|lease| lease.is_closed()) {
+            let message = if lease.is_some_and(|lease| lease.is_closed()) {
                 "component library is unloaded"
             } else {
                 "async callback has no entry point"
@@ -479,8 +513,8 @@ impl SendAsyncCallback {
             Some(bytes) => RawSlice::from_bytes(bytes),
             None => RawSlice::from_bytes(b"null"),
         };
-        let _current = CurrentLeaseGuard::set(self.lease.clone());
-        let future = match &self.lease {
+        let _current = CurrentLeaseGuard::set(lease.cloned());
+        let future = match lease {
             None => {
                 let raw_future =
                     unsafe { start_fn(callback.user_data, &HOST_VTABLE, ctx_handle, args_slice) };
@@ -508,11 +542,11 @@ impl Drop for SendAsyncCallback {
         if callback.drop_fn.is_none() {
             return;
         }
-        match &self.lease {
+        match self.lease.get() {
             None => release_disarmed_async_state(callback),
             Some(lease) => {
                 if let Some(_gate) = lease.enter("async callback drop") {
-                    let _current = CurrentLeaseGuard::set(self.lease.clone());
+                    let _current = CurrentLeaseGuard::set(Some(lease.clone()));
                     release_disarmed_async_state(callback);
                 }
             }
@@ -536,7 +570,7 @@ fn copy_callbacks(raw: RawCallbacks) -> Vec<yacordis::Disposer> {
     callbacks
         .iter()
         .map(|callback| {
-            let this = SendCallback::from_raw(*callback, current_lease());
+            let this = SendCallback::capture(*callback);
             Box::new(move || {
                 let _ = this.invoke("disposer", 0, &Value::Null);
             }) as yacordis::Disposer
@@ -544,7 +578,7 @@ fn copy_callbacks(raw: RawCallbacks) -> Vec<yacordis::Disposer> {
         .collect()
 }
 
-fn free_component_buffer(lease: &Option<Arc<LibraryLease>>, buffer: RawBuffer) {
+fn free_component_buffer(lease: Option<&Arc<LibraryLease>>, buffer: RawBuffer) {
     if buffer.ptr.is_null() {
         return;
     }
@@ -609,10 +643,17 @@ impl FfiComponent {
         apply_async: Option<SendAsyncCallback>,
         lease: Arc<LibraryLease>,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|weak| {
-            lease.register_adapter(weak.clone());
-            FfiComponent::new(name, inject, provides, apply, apply_async)
-        })
+        let adapter = Arc::new(FfiComponent::new(
+            name,
+            inject,
+            provides,
+            apply,
+            apply_async,
+        ));
+        // A concurrent registration prunes entries with no strong refs.
+        // Only publish a weak pointer once construction has finished.
+        lease.register_adapter(Arc::downgrade(&adapter));
+        adapter
     }
 
     /// Disarm the root apply callback state so unload can release it while
@@ -646,6 +687,16 @@ impl FfiComponent {
 }
 
 impl yacordis::Component for FfiComponent {
+    fn fiber_owner(&self) -> Option<yacordis::ComponentOwner> {
+        // An adapter obtained after unmapping remains inert. Its apply
+        // path reports the historical "unloaded" failure without guest code.
+        self.apply
+            .lease
+            .get()
+            .filter(|lease| !lease.is_closed())
+            .map(|lease| lease.fibers.owner())
+    }
+
     fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }

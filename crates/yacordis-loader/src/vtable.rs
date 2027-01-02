@@ -394,23 +394,14 @@ unsafe extern "C" fn v_component(
         set_last_error("yacordis: no active library lease for child component");
         return 0;
     };
-    let child = crate::adapter::FfiComponent::create(
-        name.clone(),
-        inject,
-        parsed.provides,
-        apply,
-        None,
-        lease.clone(),
-    );
+    let child =
+        crate::adapter::FfiComponent::create(name, inject, parsed.provides, apply, None, lease);
     let Some(ctx) = handles().get_context(ctx_handle) else {
         set_last_error("yacordis: context handle is not live");
         return 0;
     };
     match ctx.component_dyn(child, config) {
-        Ok(handle) => {
-            lease.fibers.register(handle.clone(), name);
-            handles().insert(HostObject::Fiber(handle))
-        }
+        Ok(handle) => handles().insert(HostObject::Fiber(handle)),
         Err(err) => {
             set_last_error(err.to_string());
             0
