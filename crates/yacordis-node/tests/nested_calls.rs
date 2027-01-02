@@ -1,5 +1,5 @@
-//! Cancellation while an IPC frame is awaiting work in the host. Use a
-//! waker controlled by the test so even a failed cancellation can unwind.
+//! Frame completion and cancellation during nested host calls. Keep the
+//! host waker under test control so even a failed cancellation can unwind.
 mod common;
 
 use common::{TempPluginDir, block_on, block_on_timeout};
@@ -28,7 +28,17 @@ export function apply(ctx) {
     await new Promise(resolve => setImmediate(resolve))
     return ended
   })
+  let unawaited
   let background
+  ctx.on('return-early', () => {
+    unawaited = ctx.callRpc('native', 'pause', null).catch(() => 'rejected')
+    setImmediate(() => {
+      const hasCaller = ctx.caller !== undefined
+      background = ctx.callRpc('native', 'pause', null).then(value => [hasCaller, value]).catch(() => 'rejected')
+    })
+    return 'done'
+  })
+  ctx.on('unawaited-result', () => unawaited)
   ctx.on('background', () => {
     setTimeout(() => { background = ctx.callRpc('native', 'pause', null).catch(() => 'rejected') }, 0)
     return true
@@ -47,6 +57,7 @@ export function apply(ctx) {
 struct Pause {
     entered: mpsc::Sender<()>,
     dropped: mpsc::Sender<()>,
+    worker_exit: Option<mpsc::Sender<()>>,
     state: Arc<Mutex<(bool, Vec<Waker>)>>,
 }
 
@@ -65,6 +76,7 @@ impl Pause {
             Self {
                 entered,
                 dropped,
+                worker_exit: None,
                 state: Arc::default(),
             },
             started,
@@ -72,6 +84,14 @@ impl Pause {
         )
     }
     async fn wait(self) {
+        if let Some(exit) = self.worker_exit {
+            // The dedicated background thread still owns its host-call lease
+            // when the RPC future drops. Observe both boundaries separately.
+            thread_local! {
+                static EXIT: std::cell::OnceCell<Receipt> = const { std::cell::OnceCell::new() };
+            }
+            EXIT.with(|slot| assert!(slot.set(Receipt(exit)).is_ok()));
+        }
         let _receipt = Receipt(self.dropped);
         self.entered.send(()).unwrap();
         std::future::poll_fn(|cx| {
@@ -142,7 +162,11 @@ enum Stop {
 fn exercise(route: &'static str, stop: Stop) {
     let dir = TempPluginDir::new("nested-wait");
     let ctx = Context::new();
-    let (pause, entered, dropped) = Pause::new();
+    let (mut pause, entered, dropped) = Pause::new();
+    let (exit, exited) = mpsc::channel();
+    if route == "background" {
+        pause.worker_exit = Some(exit);
+    }
     let mut options = NodeOptions::default();
     if matches!(stop, Stop::Deadline) {
         options = options.with_call_timeout(Duration::from_millis(500));
@@ -177,6 +201,11 @@ fn exercise(route: &'static str, stop: Stop) {
         Stop::Exit => {
             assert!(!host.is_alive());
             assert!(fiber.wait_for(FiberState::Disposed, LIMIT));
+            if route == "background" {
+                exited
+                    .recv_timeout(LIMIT)
+                    .expect("background worker did not retire");
+            }
         }
         Stop::Deadline => {
             assert!(fiber.is_active());
@@ -241,6 +270,69 @@ fn deadline_interrupts_middleware_awaiting_a_host_rpc() {
 #[test]
 fn deadline_interrupts_sync_dispatch_awaiting_a_host_rpc() {
     exercise("sync", Stop::Deadline)
+}
+
+fn return_early(sync: bool) {
+    let dir = TempPluginDir::new("unawaited-rpc");
+    let ctx = Context::new();
+    let (pause, entered, dropped) = Pause::new();
+    let options = if sync {
+        NodeOptions::default().with_call_timeout(LIMIT)
+    } else {
+        NodeOptions::default()
+    };
+    let host = NodeLoader::load_with_options(dir.write("plugin.mjs", ENTRY), &options).unwrap();
+    let fiber = host.install(&ctx, Value::Null).unwrap();
+    let baseline = host.resource_counts();
+    pause.install(&ctx);
+
+    let (send, completed) = mpsc::channel();
+    std::thread::scope(|s| {
+        let sibling = s.spawn(|| block_on_timeout(ctx.serial("outer", &json!("rpc")), LIMIT));
+        let waiting = entered.recv_timeout(LIMIT);
+        s.spawn(|| {
+            let outcome = if sync {
+                ctx.bail("return-early", &Value::Null)
+            } else {
+                block_on_timeout(ctx.serial("return-early", &Value::Null), LIMIT)
+            };
+            let _ = send.send(outcome);
+        });
+        // The in-frame RPC and the later setImmediate RPC can reach their
+        // respective host threads in either order.
+        let started = (0..2).all(|_| entered.recv_timeout(LIMIT).is_ok());
+        let result = completed.recv_timeout(Duration::from_secs(2));
+        let retired = dropped.try_iter().count();
+        // Even on a regression, unblock all host handlers before joining.
+        pause.open();
+        waiting.expect("sibling never started");
+        assert!(started, "expected both the in-frame and background RPCs");
+        assert_eq!(result, Ok(Some(json!("done"))));
+        assert_eq!(retired, 1, "only the returning frame should lose its RPC");
+        assert_eq!(sibling.join().unwrap(), Some(json!(42)));
+    });
+    assert_eq!(
+        block_on_timeout(ctx.serial("unawaited-result", &Value::Null), LIMIT),
+        Some(json!("rejected"))
+    );
+    assert_eq!(
+        block_on_timeout(ctx.serial("background-result", &Value::Null), LIMIT),
+        Some(json!([false, 42]))
+    );
+    assert_eq!(dropped.try_iter().count(), 2);
+    assert_eq!(host.resource_counts(), baseline);
+    block_on_timeout(fiber.dispose_async(), LIMIT);
+    block_on_timeout(host.unload_async(), LIMIT).unwrap();
+}
+
+#[test]
+fn async_listener_result_interrupts_its_unawaited_rpc() {
+    return_early(false)
+}
+
+#[test]
+fn sync_listener_result_interrupts_its_unawaited_rpc() {
+    return_early(true)
 }
 
 #[test]
@@ -395,6 +487,146 @@ fn timed_out_effect_runs_late_disposers_once_in_reverse_order() {
 #[test]
 fn timed_out_child_install_retires_the_child_and_its_late_disposers() {
     late_setup("child")
+}
+
+#[test]
+fn dropping_the_listener_preserves_started_child_disposal_but_skips_the_queued_one() {
+    let dir = TempPluginDir::new("cancel-child-dispose");
+    let entry = dir.write(
+        "parent.mjs",
+        r#"
+export function apply(ctx) {
+  let first, queued, outcomes
+  const log = []
+  ctx.on('install-children', async () => {
+    first = await ctx.use({
+      name: 'first', provides: ['slot'],
+      apply(child) {
+        child.set('slot', 'first')
+        return [
+          () => log.push('last'),
+          async () => {
+            log.push('started')
+            log.push(await child.callRpc('native', 'pause', null))
+          },
+        ]
+      },
+    })
+    queued = await ctx.use({
+      name: 'queued',
+      apply(child) {
+        child.on('ping', n => n + 1)
+        return () => log.push('queued')
+      },
+    })
+    return true
+  })
+  ctx.on('dispose-children', () => {
+    // Both requests go on the wire before Node can handle the first disposer.
+    outcomes = Promise.allSettled([first.dispose(), queued.dispose()])
+      .then(results => results.map(result => result.status))
+    return outcomes
+  })
+  ctx.on('probe', async () => [await outcomes, await queued.state(), log])
+  ctx.on('finish', async () => [await first.dispose(), await queued.dispose(), log])
+}
+"#,
+    );
+    let ctx = Context::new();
+    let (pause, entered, dropped) = Pause::new();
+    pause.install(&ctx);
+    let host = NodeLoader::load_with_options(
+        entry,
+        &NodeOptions::default().with_disposer_timeout(Duration::MAX),
+    )
+    .unwrap();
+    let parent = block_on_timeout(host.install_async(&ctx, Value::Null), LIMIT).unwrap();
+    let baseline = host.resource_counts();
+    let call = |event| block_on_timeout(ctx.serial(event, &Value::Null), LIMIT);
+    assert_eq!(call("install-children"), Some(json!(true)));
+    assert_eq!(*ctx.get::<Value>("slot").unwrap(), json!("first"));
+    let next = ctx
+        .provide(&["slot"], |scope| {
+            scope.set("slot", Arc::new(json!("next")))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(next.snapshot().conflicts, ["slot"]);
+
+    // The disposer may be polled by the lifecycle executor, so reaching
+    // its RPC does not itself wake the listener's caller.
+    let (cancel, _watching, _) = Pause::new();
+    let (done, cancelled) = mpsc::channel();
+    std::thread::scope(|s| {
+        let listener = s.spawn(|| {
+            let _done = Receipt(done);
+            let mut outer = Box::pin(ctx.serial("dispose-children", &Value::Null));
+            let mut stop = Box::pin(cancel.clone().wait());
+            block_on_timeout(
+                std::future::poll_fn(|cx| {
+                    if stop.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                    assert!(outer.as_mut().poll(cx).is_pending());
+                    Poll::Pending
+                }),
+                LIMIT,
+            );
+            drop(outer);
+        });
+        let started = entered.recv_timeout(LIMIT);
+        cancel.open();
+        let stopped = cancelled.recv_timeout(LIMIT);
+        if stopped.is_err() {
+            pause.open();
+        }
+        listener.join().unwrap();
+        started.expect("the first child did not reach its asynchronous disposer");
+        stopped.expect("dropping the listener waited for the child disposer");
+    });
+
+    let during = call("probe");
+    let pong = block_on_timeout(ctx.serial("ping", &json!(41)), LIMIT);
+    let conflict = next.snapshot().conflicts;
+    let mut idle = Box::pin(ctx.quiesce_async());
+    let cleaning = idle
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(Waker::noop()))
+        .is_pending();
+    let interrupted = dropped.try_recv().is_ok();
+    pause.open();
+    assert!(!interrupted, "outer cancellation dropped the disposer RPC");
+    assert!(cleaning, "the runtime lost track of the pending teardown");
+    assert_eq!(
+        during,
+        Some(json!([["rejected", "rejected"], "active", ["started"]]))
+    );
+    assert_eq!(pong, Some(json!(42)));
+    assert_eq!(conflict, ["slot"]);
+    dropped.recv_timeout(LIMIT).unwrap();
+    block_on_timeout(idle, LIMIT);
+    assert!(next.is_active());
+    assert_eq!(*ctx.get::<Value>("slot").unwrap(), json!("next"));
+    // Check completion before retrying either handle from a fresh frame.
+    assert_eq!(
+        call("probe"),
+        Some(json!([
+            ["rejected", "rejected"],
+            "active",
+            ["started", 42, "last"]
+        ]))
+    );
+    assert_eq!(
+        call("finish"),
+        Some(json!([false, true, ["started", 42, "last", "queued"]]))
+    );
+    assert!(parent.is_active() && host.is_alive());
+    assert_eq!(host.resource_counts(), baseline);
+    assert!(block_on_timeout(parent.dispose_async(), LIMIT));
+    assert!(entered.try_recv().is_err(), "a disposer ran twice");
+    assert_eq!(host.resource_counts(), (0, 0));
+    assert!(block_on_timeout(next.dispose_async(), LIMIT));
+    block_on_timeout(host.unload_async(), LIMIT).unwrap();
 }
 
 #[test]

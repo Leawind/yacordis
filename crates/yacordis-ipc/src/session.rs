@@ -270,7 +270,7 @@ struct HostCall {
 }
 
 impl HostCall {
-    async fn invoke_rpc(mut self, ctx: &Context) -> Result<(Value, Vec<u8>), String> {
+    async fn invoke_rpc(mut self, ctx: &Context) -> Result<HostReply, String> {
         let service = required_str(&self.params, "service")?;
         let method = required_str(&self.params, "method")?;
         let args = self
@@ -286,9 +286,7 @@ impl HostCall {
         } else {
             ctx.call_rpc(&service, method, args).await
         };
-        result
-            .map(|value| (value, Vec::new()))
-            .map_err(|err| err.to_string())
+        result.map(HostReply::json).map_err(|err| err.to_string())
     }
 }
 
@@ -362,7 +360,7 @@ impl Drop for TimeoutRegistration {
 }
 
 struct TimeoutWheel {
-    entries: Mutex<BTreeMap<Deadline, Weak<AsyncFrameChannel>>>,
+    entries: Mutex<BTreeMap<Deadline, Weak<FrameChannel>>>,
     cv: Condvar,
     next_id: AtomicU64,
     worker: OnceLock<JoinHandle<()>>,
@@ -381,7 +379,7 @@ impl TimeoutWheel {
 
     fn schedule(
         timeout: Option<Duration>,
-        channel: &Arc<AsyncFrameChannel>,
+        channel: &Arc<FrameChannel>,
     ) -> io::Result<Option<TimeoutRegistration>> {
         let Some(deadline) = timeout.and_then(deadline_after) else {
             return Ok(None);
@@ -446,23 +444,58 @@ pub(crate) enum AsyncInvocation {
     Failed(String),
 }
 
-struct AsyncFrameState {
-    queue: VecDeque<FrameEvent>,
+/// Poll a single-waiter channel. Both cloning and dropping a waker can run
+/// executor code that re-enters the channel. A pending check must be repeatable.
+fn poll_with_waker<S, T>(
+    shared: &Mutex<S>,
+    waker: &Waker,
+    slot: impl Fn(&mut S) -> &mut Option<Waker>,
+    check: impl Fn(&mut S) -> Poll<T>,
+) -> Poll<T> {
+    {
+        let mut state = shared.lock().unwrap();
+        let poll = check(&mut state);
+        if poll.is_ready()
+            || slot(&mut state)
+                .as_ref()
+                .is_some_and(|w| w.will_wake(waker))
+        {
+            return poll;
+        }
+    }
+
+    let mut candidate = Some(waker.clone());
+    let mut state = shared.lock().unwrap();
+    // A message or close may have arrived during clone. Recheck and install
+    // the new waker in the same critical section before releasing the old one.
+    let poll = check(&mut state);
+    if poll.is_pending() {
+        std::mem::swap(slot(&mut state), &mut candidate);
+    }
+    drop(state);
+    drop(candidate);
+    poll
+}
+
+struct FrameState {
+    calls: VecDeque<HostCall>,
+    terminal: Option<FrameEvent>,
     waker: Option<Waker>,
 }
 
-struct AsyncFrameChannel {
-    state: Mutex<AsyncFrameState>,
+struct FrameChannel {
+    state: Mutex<FrameState>,
     // Mutate under the queue lock. Nested calls can check cancellation
     // before each poll without another lock on the ready path.
     closed: AtomicBool,
 }
 
-impl AsyncFrameChannel {
+impl FrameChannel {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(AsyncFrameState {
-                queue: VecDeque::new(),
+            state: Mutex::new(FrameState {
+                calls: VecDeque::new(),
+                terminal: None,
                 waker: None,
             }),
             closed: AtomicBool::new(false),
@@ -475,10 +508,13 @@ impl AsyncFrameChannel {
             if self.closed.load(Ordering::Relaxed) {
                 return false;
             }
-            if matches!(event, FrameEvent::Disconnected(_) | FrameEvent::TimedOut) {
-                self.closed.store(true, Ordering::Release);
+            match event {
+                FrameEvent::HostCall(call) => state.calls.push_back(call),
+                terminal => {
+                    state.terminal = Some(terminal);
+                    self.closed.store(true, Ordering::Release);
+                }
             }
-            state.queue.push_back(event);
             state.waker.take()
         };
         if let Some(waker) = waker {
@@ -498,103 +534,113 @@ impl AsyncFrameChannel {
         }
     }
 
-    fn recv(&self) -> AsyncFrameRecv<'_> {
-        AsyncFrameRecv { ch: self }
+    fn recv(&self) -> FrameRecv<'_> {
+        FrameRecv { ch: self }
     }
 
-    /// While the consumer is polling a nested host future it isn't polling
-    /// recv(). Watch the same termination signal without dispatching ordinary
-    /// messages out of wire order or requiring the nested future to wake us.
+    fn poll_state<T>(
+        &self,
+        cx: &TaskContext<'_>,
+        check: impl Fn(&mut FrameState) -> Poll<T>,
+    ) -> Poll<T> {
+        poll_with_waker(&self.state, cx.waker(), |s| &mut s.waker, check)
+    }
+
+    fn has_result(&self) -> bool {
+        matches!(
+            self.state.lock().unwrap().terminal,
+            Some(FrameEvent::InvokeResult(_))
+        )
+    }
+
+    /// Calls preceding a result may still finish inline. If a call suspends
+    /// and the guest has already returned, drop it and the calls behind it.
+    /// A deadline or disconnect preempts even the first poll.
     async fn run_nested<F: Future>(&self, future: F) -> Option<F::Output> {
         let mut future = std::pin::pin!(future);
+        let mut first = true;
         std::future::poll_fn(|cx| {
-            if !self.closed.load(Ordering::Acquire) {
+            if !self.closed.load(Ordering::Acquire) || (first && self.has_result()) {
+                first = false;
                 if let Poll::Ready(value) = future.as_mut().poll(cx) {
                     return Poll::Ready(Some(value));
                 }
             }
-            let mut state = self.state.lock().unwrap();
-            if self.closed.load(Ordering::Relaxed) {
-                // The interrupted operation cannot produce a host reply.
-                // Leave only the terminal event for the outer receive loop,
-                // releasing any abandoned callbacks outside the queue lock.
-                let mut skipped = std::mem::take(&mut state.queue);
-                if matches!(
-                    skipped.back(),
-                    Some(FrameEvent::Disconnected(_) | FrameEvent::TimedOut)
-                ) {
-                    state.queue.push_back(skipped.pop_back().unwrap());
+            // Leave the terminal event for recv(). Release any queued
+            // payloads outside the lock.
+            self.poll_state(cx, |state| {
+                if self.closed.load(Ordering::Relaxed) {
+                    Poll::Ready(std::mem::take(&mut state.calls))
+                } else {
+                    Poll::Pending
                 }
-                drop(state);
-                return Poll::Ready(None);
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
+            })
+            .map(|_| None)
         })
         .await
     }
 }
 
-struct AsyncFrameRecv<'a> {
-    ch: &'a AsyncFrameChannel,
+struct FrameRecv<'a> {
+    ch: &'a FrameChannel,
 }
 
-impl Future for AsyncFrameRecv<'_> {
+impl Future for FrameRecv<'_> {
     type Output = Option<FrameEvent>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let mut state = self.ch.state.lock().unwrap();
-        if let Some(ev) = state.queue.pop_front() {
-            return Poll::Ready(Some(ev));
-        }
-        if self.ch.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(None);
-        }
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
+        self.ch.poll_state(cx, |state| {
+            if let Some(call) = state.calls.pop_front() {
+                return Poll::Ready(Some(FrameEvent::HostCall(call)));
+            }
+            if self.ch.closed.load(Ordering::Relaxed) {
+                return Poll::Ready(state.terminal.take());
+            }
+            Poll::Pending
+        })
     }
 }
 
-#[derive(Clone)]
-enum FrameSink {
-    Sync(Sender<FrameEvent>),
-    Async(Arc<AsyncFrameChannel>),
-}
-
-impl FrameSink {
-    fn send(&self, event: FrameEvent) -> bool {
-        match self {
-            FrameSink::Sync(tx) => tx.send(event).is_ok(),
-            FrameSink::Async(ch) => ch.send(event),
-        }
-    }
-}
-
-struct ActiveFrameGuard {
-    active_frames: Arc<Mutex<HashMap<u64, FrameSink>>>,
+struct FrameGuard<'a> {
+    session: &'a IpcSession,
     frame_id: u64,
+    channel: Arc<FrameChannel>,
+    cancel_on_drop: bool,
 }
 
-impl Drop for ActiveFrameGuard {
-    fn drop(&mut self) {
-        self.active_frames.lock().unwrap().remove(&self.frame_id);
+impl FrameGuard<'_> {
+    fn send(&mut self, request: &Value) -> io::Result<()> {
+        self.session.send_frame(request, &[])?;
+        self.cancel_on_drop = true;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Option<FrameEvent> {
+        let event = self.channel.recv().await;
+        if matches!(event, Some(FrameEvent::InvokeResult(_))) {
+            self.cancel_on_drop = false;
+        }
+        event
+    }
+
+    async fn run_nested<F: Future>(&mut self, future: F) -> Option<F::Output> {
+        let result = self.channel.run_nested(future).await;
+        if result.is_none() {
+            // Even after returning a result the guest can still hold promises
+            // for the interrupted request and any queued calls in this frame.
+            self.cancel();
+        }
+        result
+    }
+
+    fn cancel(&mut self) {
+        if std::mem::take(&mut self.cancel_on_drop) {
+            self.session.send_cancel_frame(self.frame_id);
+        }
     }
 }
 
-struct AsyncFrameGuard {
-    session: Arc<IpcSession>,
-    frame_id: u64,
-    channel: Arc<AsyncFrameChannel>,
-    finished: bool,
-}
-
-impl AsyncFrameGuard {
-    fn disarm(&mut self) {
-        self.finished = true;
-    }
-}
-
-impl Drop for AsyncFrameGuard {
+impl Drop for FrameGuard<'_> {
     fn drop(&mut self) {
         self.session
             .active_frames
@@ -602,9 +648,7 @@ impl Drop for AsyncFrameGuard {
             .unwrap()
             .remove(&self.frame_id);
         self.channel.close();
-        if !self.finished {
-            self.session.send_cancel_frame(self.frame_id);
-        }
+        self.cancel();
     }
 }
 
@@ -620,16 +664,43 @@ impl Wake for SyncThreadWaker {
     }
 }
 
-/// One sync invocation per frame, plus the serial background worker (id 0).
-/// Only a host future that actually suspends needs a disconnect registration.
-struct ParkedCall<'a> {
-    waiters: &'a Mutex<HashMap<u64, std::thread::Thread>>,
-    frame_id: u64,
+/// Drive both frame reception and nested futures on the synchronous
+/// caller's thread so its dynamic effect scope remains in force.
+struct SyncWait {
+    waker: Waker,
+    deadline: Option<Instant>,
 }
 
-impl Drop for ParkedCall<'_> {
-    fn drop(&mut self) {
-        self.waiters.lock().unwrap().remove(&self.frame_id);
+impl SyncWait {
+    fn new(deadline: Option<Instant>) -> Self {
+        Self {
+            waker: Waker::from(Arc::new(SyncThreadWaker(std::thread::current()))),
+            deadline,
+        }
+    }
+
+    fn block_on<F: Future>(&self, future: F) -> Option<F::Output> {
+        let mut future = std::pin::pin!(future);
+        let mut cx = TaskContext::from_waker(&self.waker);
+        loop {
+            if self.deadline.is_some_and(|d| d <= Instant::now()) {
+                return None;
+            }
+            if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+                return Some(out);
+            }
+            if let Some(deadline) = self.deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::park_timeout(remaining.min(MAX_WAIT_SLICE));
+            } else {
+                std::thread::park();
+            }
+        }
+    }
+
+    fn recv(&self, frame: &mut FrameGuard<'_>) -> Option<FrameEvent> {
+        self.block_on(frame.recv())
+            .unwrap_or(Some(FrameEvent::TimedOut))
     }
 }
 
@@ -740,6 +811,22 @@ struct Transfers {
     reads: HashMap<u64, PendingBlobRead>,
 }
 
+#[derive(Debug)]
+struct HostReply {
+    value: Value,
+    binary: Vec<u8>,
+}
+
+impl HostReply {
+    fn json(value: Value) -> Self {
+        Self::binary(value, Vec::new())
+    }
+
+    fn binary(value: Value, binary: Vec<u8>) -> Self {
+        Self { value, binary }
+    }
+}
+
 type LoadModuleReplySender = mpsc::Sender<Result<(GuestCallback, ComponentManifest), String>>;
 
 /// Drain both pipes before the handshake. A module can log more than a
@@ -809,8 +896,8 @@ pub(crate) struct IpcSession {
     disposer_timeout: Duration,
     dead: AtomicBool,
     shutting_down: AtomicBool,
-    active_frames: Arc<Mutex<HashMap<u64, FrameSink>>>,
-    parked_calls: Mutex<HashMap<u64, std::thread::Thread>>,
+    active_frames: Mutex<HashMap<u64, Arc<FrameChannel>>>,
+    background: Arc<FrameChannel>,
     resources: Mutex<Resources>,
     pending_load_modules: Mutex<HashMap<u64, LoadModuleReplySender>>,
     log_sink: Option<LogSink>,
@@ -852,8 +939,8 @@ impl IpcSession {
             disposer_timeout,
             dead: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
-            active_frames: Arc::new(Mutex::new(HashMap::new())),
-            parked_calls: Mutex::new(HashMap::new()),
+            active_frames: Mutex::new(HashMap::new()),
+            background: FrameChannel::new(),
             resources: Mutex::new(Resources::default()),
             pending_load_modules: Mutex::new(HashMap::new()),
             log_sink,
@@ -1033,26 +1120,29 @@ impl IpcSession {
     fn send_reply(
         &self,
         req_id: u64,
-        ok: bool,
-        value: Option<Value>,
-        error: Option<String>,
-        binary: &[u8],
+        outcome: Result<HostReply, String>,
+        deadline: Option<Instant>,
     ) {
-        if self.dead.load(Ordering::Acquire) {
+        let expired =
+            || self.dead.load(Ordering::Acquire) || deadline.is_some_and(|d| d <= Instant::now());
+        if expired() {
             return;
         }
         let mut header = json!({
             "type": "host_reply",
             "req_id": req_id,
-            "ok": ok,
+            "ok": outcome.is_ok(),
         });
-        if let Some(v) = value {
-            header["value"] = v;
-        }
-        if let Some(err) = error {
-            header["error"] = Value::String(err);
-        }
-        let _ = self.send_frame(&header, binary);
+        let mut reply = match outcome {
+            Ok(reply) => reply,
+            Err(error) => {
+                header["error"] = Value::String(error);
+                let _ = self.send_frame(&header, &[]);
+                return;
+            }
+        };
+        header["value"] = reply.value.take();
+        let _ = self.send_frame(&header, &reply.binary);
     }
 
     pub(crate) fn send_cancel_context(&self, ctx_id: u64) {
@@ -1147,6 +1237,21 @@ impl IpcSession {
         let _ = self.send_frame(&msg, &[]);
     }
 
+    fn open_frame(&self) -> FrameGuard<'_> {
+        let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
+        let channel = FrameChannel::new();
+        self.active_frames
+            .lock()
+            .unwrap()
+            .insert(frame_id, channel.clone());
+        FrameGuard {
+            session: self,
+            frame_id,
+            channel,
+            cancel_on_drop: false,
+        }
+    }
+
     /// Invoke a guest callback with call-stack tunneling on the calling thread.
     ///
     /// Host calls tagged with this `frame_id` execute directly on the calling
@@ -1167,16 +1272,8 @@ impl IpcSession {
             return Invocation::Failed("component process disconnected".to_owned());
         }
 
-        let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel::<FrameEvent>();
-        self.active_frames
-            .lock()
-            .unwrap()
-            .insert(frame_id, FrameSink::Sync(tx));
-        let _guard = ActiveFrameGuard {
-            active_frames: Arc::clone(&self.active_frames),
-            frame_id,
-        };
+        let mut guard = self.open_frame();
+        let frame_id = guard.frame_id;
         if self.dead.load(Ordering::Acquire) {
             return Invocation::Failed("component process disconnected".to_owned());
         }
@@ -1193,7 +1290,7 @@ impl IpcSession {
         if let Some(cid) = caller_ctx_id {
             request["caller_ctx_id"] = Value::from(cid);
         }
-        if let Err(err) = self.send_frame(&request, &[]) {
+        if let Err(err) = guard.send(&request) {
             return Invocation::Failed(format!("failed to send invoke frame: {err}"));
         }
 
@@ -1204,13 +1301,13 @@ impl IpcSession {
         };
         let deadline = timeout.and_then(deadline_after);
 
+        let wait = SyncWait::new(deadline);
         loop {
-            let received = recv_until(&rx, deadline);
-            match received {
-                Ok(FrameEvent::HostCall(call)) => {
-                    self.handle_host_call(call, deadline);
+            match wait.recv(&mut guard) {
+                Some(FrameEvent::HostCall(call)) => {
+                    wait.block_on(guard.run_nested(self.handle_host_call(call, deadline)));
                 }
-                Ok(FrameEvent::InvokeResult(result)) => {
+                Some(FrameEvent::InvokeResult(result)) => {
                     if !result.ok {
                         let message = result
                             .error
@@ -1255,17 +1352,16 @@ impl IpcSession {
                         value: result.value,
                     };
                 }
-                Ok(FrameEvent::Disconnected(reason)) => {
+                Some(FrameEvent::Disconnected(reason)) => {
                     return Invocation::Failed(reason);
                 }
-                Ok(FrameEvent::TimedOut) | Err(RecvTimeoutError::Timeout) => {
-                    self.send_cancel_frame(frame_id);
+                Some(FrameEvent::TimedOut) => {
                     return Invocation::Failed(format!(
                         "IPC {kind} timed out after {:?}",
                         timeout.unwrap_or_default()
                     ));
                 }
-                Err(RecvTimeoutError::Disconnected) => {
+                None => {
                     return Invocation::Failed("IPC frame channel closed".to_owned());
                 }
             }
@@ -1275,7 +1371,7 @@ impl IpcSession {
     /// Non-blocking async counterpart of [`IpcSession::invoke`].
     ///
     /// Multiplexes host calls and invoke results cooperatively over
-    /// [`AsyncFrameChannel`] without blocking any executor thread. Dropping the
+    /// [`FrameChannel`] without blocking any executor thread. Dropping the
     /// returned future before completion sends `{ "type": "cancel", "frame_id" }`
     /// to the guest.
     pub(crate) fn invoke_async(
@@ -1296,21 +1392,9 @@ impl IpcSession {
                 return AsyncInvocation::Failed("component process disconnected".to_owned());
             }
 
-            let frame_id = session.next_frame_id.fetch_add(1, Ordering::Relaxed);
-            let ch = AsyncFrameChannel::new();
-            session
-                .active_frames
-                .lock()
-                .unwrap()
-                .insert(frame_id, FrameSink::Async(Arc::clone(&ch)));
-            let mut guard = AsyncFrameGuard {
-                session: Arc::clone(&session),
-                frame_id,
-                channel: Arc::clone(&ch),
-                finished: false,
-            };
+            let mut guard = session.open_frame();
+            let frame_id = guard.frame_id;
             if session.dead.load(Ordering::Acquire) {
-                guard.disarm();
                 return AsyncInvocation::Failed("component process disconnected".to_owned());
             }
             let mut blob_tracker = AsyncBlobTracker::default();
@@ -1331,32 +1415,30 @@ impl IpcSession {
             } else {
                 session.call_timeout
             };
-            let _deadline = match TimeoutWheel::schedule(timeout, &ch) {
+            let _deadline = match TimeoutWheel::schedule(timeout, &guard.channel) {
                 Ok(registration) => registration,
                 Err(err) => {
-                    guard.disarm();
                     return AsyncInvocation::Failed(format!(
                         "failed to schedule IPC timeout: {err}"
                     ));
                 }
             };
-            if let Err(err) = session.send_frame(&request, &[]) {
-                guard.disarm();
+            if let Err(err) = guard.send(&request) {
                 return AsyncInvocation::Failed(format!("failed to send invoke frame: {err}"));
             }
 
             loop {
-                match ch.recv().await {
+                match guard.recv().await {
                     Some(FrameEvent::HostCall(call)) => {
-                        ch.run_nested(session.handle_host_call_async(
-                            call,
-                            ctx_override.clone(),
-                            Some(&mut blob_tracker),
-                        ))
-                        .await;
+                        guard
+                            .run_nested(session.handle_host_call_async(
+                                call,
+                                ctx_override.clone(),
+                                Some(&mut blob_tracker),
+                            ))
+                            .await;
                     }
                     Some(FrameEvent::InvokeResult(result)) => {
-                        guard.disarm();
                         if !result.ok {
                             blob_tracker.settle(None);
                             let message = result
@@ -1417,19 +1499,15 @@ impl IpcSession {
                         };
                     }
                     Some(FrameEvent::Disconnected(reason)) => {
-                        guard.disarm();
                         return AsyncInvocation::Failed(reason);
                     }
                     Some(FrameEvent::TimedOut) => {
-                        guard.disarm();
-                        session.send_cancel_frame(frame_id);
                         return AsyncInvocation::Failed(format!(
                             "IPC {kind} timed out after {:?}",
                             timeout.unwrap_or_default()
                         ));
                     }
                     None => {
-                        guard.disarm();
                         return AsyncInvocation::Failed("IPC frame channel closed".to_owned());
                     }
                 }
@@ -1459,21 +1537,9 @@ impl IpcSession {
                 )));
             }
 
-            let frame_id = session.next_frame_id.fetch_add(1, Ordering::Relaxed);
-            let ch = AsyncFrameChannel::new();
-            session
-                .active_frames
-                .lock()
-                .unwrap()
-                .insert(frame_id, FrameSink::Async(Arc::clone(&ch)));
-            let mut guard = AsyncFrameGuard {
-                session: Arc::clone(&session),
-                frame_id,
-                channel: Arc::clone(&ch),
-                finished: false,
-            };
+            let mut guard = session.open_frame();
+            let frame_id = guard.frame_id;
             if session.dead.load(Ordering::Acquire) {
-                guard.disarm();
                 return Err(CordisError::ComponentError(ComponentError::new(
                     "component process disconnected",
                 )));
@@ -1489,12 +1555,11 @@ impl IpcSession {
                 "caller_ctx_id": caller_ctx_id,
                 "args": value,
             });
-            let _deadline = TimeoutWheel::schedule(session.call_timeout, &ch).map_err(|err| {
-                guard.disarm();
-                ComponentError::new(format!("failed to schedule IPC timeout: {err}"))
-            })?;
-            if let Err(err) = session.send_frame(&request, &[]) {
-                guard.disarm();
+            let _deadline =
+                TimeoutWheel::schedule(session.call_timeout, &guard.channel).map_err(|err| {
+                    ComponentError::new(format!("failed to schedule IPC timeout: {err}"))
+                })?;
+            if let Err(err) = guard.send(&request) {
                 return Err(CordisError::ComponentError(ComponentError::new(format!(
                     "failed to send middleware invoke frame: {err}"
                 ))));
@@ -1502,46 +1567,38 @@ impl IpcSession {
 
             let mut next_slot = Some(next);
             loop {
-                match ch.recv().await {
+                match guard.recv().await {
                     Some(FrameEvent::HostCall(call)) if call.op == "middleware_next" => {
                         let req_id = call.req_id;
                         let next_val = call.params.get("value").cloned().unwrap_or(Value::Null);
                         match next_slot.take() {
                             Some(next_fn) => {
                                 let next = async move { next_fn.call(next_val).await };
-                                match ch.run_nested(next).await {
-                                    Some(Ok(out)) => {
-                                        session.send_reply(req_id, true, Some(out), None, &[])
-                                    }
-                                    Some(Err(err)) => session.send_reply(
+                                if let Some(result) = guard.run_nested(next).await {
+                                    session.send_reply(
                                         req_id,
-                                        false,
+                                        result.map(HostReply::json).map_err(|err| err.to_string()),
                                         None,
-                                        Some(err.to_string()),
-                                        &[],
-                                    ),
-                                    None => continue,
+                                    );
                                 }
                             }
                             None => session.send_reply(
                                 req_id,
-                                false,
+                                Err("middleware next() may only be called once".to_owned()),
                                 None,
-                                Some("middleware next() may only be called once".to_owned()),
-                                &[],
                             ),
                         }
                     }
                     Some(FrameEvent::HostCall(call)) => {
-                        ch.run_nested(session.handle_host_call_async(
-                            call,
-                            None,
-                            Some(&mut blob_tracker),
-                        ))
-                        .await;
+                        guard
+                            .run_nested(session.handle_host_call_async(
+                                call,
+                                None,
+                                Some(&mut blob_tracker),
+                            ))
+                            .await;
                     }
                     Some(FrameEvent::InvokeResult(result)) => {
-                        guard.disarm();
                         if result.ok {
                             blob_tracker.settle(result.value.as_ref());
                             return Ok(result.value.unwrap_or(Value::Null));
@@ -1553,19 +1610,15 @@ impl IpcSession {
                         return Err(CordisError::ComponentError(ComponentError::new(message)));
                     }
                     Some(FrameEvent::Disconnected(reason)) => {
-                        guard.disarm();
                         return Err(CordisError::ComponentError(ComponentError::new(reason)));
                     }
                     Some(FrameEvent::TimedOut) => {
-                        guard.disarm();
-                        session.send_cancel_frame(frame_id);
                         return Err(CordisError::ComponentError(ComponentError::new(format!(
                             "IPC middleware timed out after {:?}",
                             session.call_timeout.unwrap_or_default()
                         ))));
                     }
                     None => {
-                        guard.disarm();
                         return Err(CordisError::ComponentError(ComponentError::new(
                             "IPC frame channel closed",
                         )));
@@ -1599,16 +1652,8 @@ impl IpcSession {
             )));
         }
 
-        let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel::<FrameEvent>();
-        self.active_frames
-            .lock()
-            .unwrap()
-            .insert(frame_id, FrameSink::Sync(tx));
-        let _guard = ActiveFrameGuard {
-            active_frames: Arc::clone(&self.active_frames),
-            frame_id,
-        };
+        let mut guard = self.open_frame();
+        let frame_id = guard.frame_id;
         if self.dead.load(Ordering::Acquire) {
             return Err(CordisError::ComponentError(ComponentError::new(
                 "component process disconnected",
@@ -1625,7 +1670,7 @@ impl IpcSession {
             "caller_ctx_id": caller_ctx_id,
             "args": value,
         });
-        if let Err(err) = self.send_frame(&request, &[]) {
+        if let Err(err) = guard.send(&request) {
             return Err(CordisError::ComponentError(ComponentError::new(format!(
                 "failed to send middleware invoke frame: {err}"
             ))));
@@ -1633,32 +1678,31 @@ impl IpcSession {
 
         let deadline = self.call_timeout.and_then(deadline_after);
         let mut next_slot = Some(next);
+        let wait = SyncWait::new(deadline);
         loop {
-            let received = recv_until(&rx, deadline);
-            match received {
-                Ok(FrameEvent::HostCall(call)) if call.op == "middleware_next" => {
+            match wait.recv(&mut guard) {
+                Some(FrameEvent::HostCall(call)) if call.op == "middleware_next" => {
                     let req_id = call.req_id;
                     let next_val = call.params.get("value").cloned().unwrap_or(Value::Null);
                     match next_slot.take() {
-                        Some(next_fn) => match next_fn(next_val) {
-                            Ok(out) => self.send_reply(req_id, true, Some(out), None, &[]),
-                            Err(err) => {
-                                self.send_reply(req_id, false, None, Some(err.to_string()), &[])
-                            }
-                        },
+                        Some(next_fn) => self.send_reply(
+                            req_id,
+                            next_fn(next_val)
+                                .map(HostReply::json)
+                                .map_err(|err| err.to_string()),
+                            None,
+                        ),
                         None => self.send_reply(
                             req_id,
-                            false,
+                            Err("middleware next() may only be called once".to_owned()),
                             None,
-                            Some("middleware next() may only be called once".to_owned()),
-                            &[],
                         ),
                     }
                 }
-                Ok(FrameEvent::HostCall(call)) => {
-                    self.handle_host_call(call, deadline);
+                Some(FrameEvent::HostCall(call)) => {
+                    wait.block_on(guard.run_nested(self.handle_host_call(call, deadline)));
                 }
-                Ok(FrameEvent::InvokeResult(result)) => {
+                Some(FrameEvent::InvokeResult(result)) => {
                     if result.ok {
                         blob_frame.keep_returned(result.value.as_ref());
                         return Ok(result.value.unwrap_or(Value::Null));
@@ -1668,17 +1712,16 @@ impl IpcSession {
                         .unwrap_or_else(|| "guest middleware callback failed".to_owned());
                     return Err(CordisError::ComponentError(ComponentError::new(message)));
                 }
-                Ok(FrameEvent::Disconnected(reason)) => {
+                Some(FrameEvent::Disconnected(reason)) => {
                     return Err(CordisError::ComponentError(ComponentError::new(reason)));
                 }
-                Ok(FrameEvent::TimedOut) | Err(RecvTimeoutError::Timeout) => {
-                    self.send_cancel_frame(frame_id);
+                Some(FrameEvent::TimedOut) => {
                     return Err(CordisError::ComponentError(ComponentError::new(format!(
                         "IPC middleware timed out after {:?}",
                         self.call_timeout.unwrap_or_default()
                     ))));
                 }
-                Err(RecvTimeoutError::Disconnected) => {
+                None => {
                     return Err(CordisError::ComponentError(ComponentError::new(
                         "IPC frame channel closed",
                     )));
@@ -1687,18 +1730,10 @@ impl IpcSession {
         }
     }
 
-    fn handle_host_call(self: &Arc<Self>, call: HostCall, deadline: Option<Instant>) {
+    async fn handle_host_call(self: &Arc<Self>, call: HostCall, deadline: Option<Instant>) {
         let req_id = call.req_id;
-        let outcome = self.execute_host_call_with_ctx(call, None, deadline);
-        // Let the outer loop send cancellation instead of racing it with
-        // an error reply for an interrupted host call.
-        if self.dead.load(Ordering::Acquire) || deadline.is_some_and(|d| d <= Instant::now()) {
-            return;
-        }
-        match outcome {
-            Ok((value, binary)) => self.send_reply(req_id, true, Some(value), None, &binary),
-            Err(error) => self.send_reply(req_id, false, None, Some(error), &[]),
-        }
+        let outcome = self.execute_host_call_with_ctx(call, None).await;
+        self.send_reply(req_id, outcome, deadline);
     }
 
     async fn handle_host_call_async(
@@ -1709,26 +1744,22 @@ impl IpcSession {
     ) {
         let req_id = call.req_id;
         let is_blob_mint = matches!(call.op.as_str(), "blob_write" | "blob_write_finish");
-        match self.execute_host_call_async(call, ctx_override).await {
-            Ok((value, binary)) => {
-                if is_blob_mint {
-                    if let (Some(tracker), Some(id)) =
-                        (blob_tracker, value.get("$blob").and_then(Value::as_u64))
-                    {
-                        tracker.record(id);
-                    }
+        let outcome = self.execute_host_call_async(call, ctx_override).await;
+        if is_blob_mint {
+            if let (Some(tracker), Ok(reply)) = (blob_tracker, &outcome) {
+                if let Some(id) = reply.value.get("$blob").and_then(Value::as_u64) {
+                    tracker.record(id);
                 }
-                self.send_reply(req_id, true, Some(value), None, &binary);
             }
-            Err(error) => self.send_reply(req_id, false, None, Some(error), &[]),
         }
+        self.send_reply(req_id, outcome, None);
     }
 
     async fn execute_host_call_async(
         self: &Arc<Self>,
         call: HostCall,
         ctx_override: Option<(u64, Context)>,
-    ) -> Result<(Value, Vec<u8>), String> {
+    ) -> Result<HostReply, String> {
         if self.dead.load(Ordering::Acquire) {
             return Err("component process disconnected".to_owned());
         }
@@ -1748,7 +1779,7 @@ impl IpcSession {
                     Some(LifecycleHandle::Fiber(fiber)) => fiber.dispose_async().await,
                     None => false,
                 };
-                return Ok((Value::Bool(disposed), Vec::new()));
+                return Ok(HostReply::json(Value::Bool(disposed)));
             }
             "fiber_dispose" => {
                 let handle_id = call.params["handle_id"]
@@ -1763,7 +1794,7 @@ impl IpcSession {
                     }
                     None => false,
                 };
-                return Ok((Value::Bool(disposed), Vec::new()));
+                return Ok(HostReply::json(Value::Bool(disposed)));
             }
             "fiber_update" => {
                 let handle_id = call.params["handle_id"]
@@ -1781,7 +1812,7 @@ impl IpcSession {
                     .update_async(config)
                     .await
                     .map_err(|err| err.to_string())?;
-                return Ok((Value::Null, Vec::new()));
+                return Ok(HostReply::json(Value::Null));
             }
             "fiber_set_inject" => {
                 let inject_val = call.params.get("inject").cloned().unwrap_or(Value::Null);
@@ -1812,27 +1843,16 @@ impl IpcSession {
                     .set_inject_async(inject)
                     .await
                     .map_err(|err| err.to_string())?;
-                return Ok((Value::Null, Vec::new()));
+                return Ok(HostReply::json(Value::Null));
             }
-            "serial" | "bail" => {
+            "bail" => {
                 let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
                 let name = required_str(&call.params, "name")?;
                 let args = call.params.get("args").cloned().unwrap_or(Value::Null);
                 return match ctx.serial(&name, &args).await {
-                    Some(value) => Ok((json!({ "bailed": true, "value": value }), Vec::new())),
-                    None => Ok((json!({ "bailed": false, "value": null }), Vec::new())),
+                    Some(value) => Ok(HostReply::json(json!({ "bailed": true, "value": value }))),
+                    None => Ok(HostReply::json(json!({ "bailed": false, "value": null }))),
                 };
-            }
-            "parallel" => {
-                let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
-                let name = required_str(&call.params, "name")?;
-                let args = call.params.get("args").cloned().unwrap_or(Value::Null);
-                ctx.parallel(&name, &args).await;
-                return Ok((Value::Null, Vec::new()));
-            }
-            "call_rpc" | "call_rpc_positional" => {
-                let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
-                return call.invoke_rpc(&ctx).await;
             }
             "waterfall" => {
                 let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
@@ -1849,7 +1869,7 @@ impl IpcSession {
                         .await
                         .map_err(|err| err.to_string())?
                 };
-                return Ok((result, Vec::new()));
+                return Ok(HostReply::json(result));
             }
             "effect" => {
                 let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
@@ -1889,7 +1909,7 @@ impl IpcSession {
                     .await
                     .map_err(|err| err.to_string())?;
                 self.track_effect(call.ctx_id, handle_id, handle);
-                return Ok((Value::Null, Vec::new()));
+                return Ok(HostReply::json(Value::Null));
             }
             "component" => {
                 let ctx = self.resolve_ctx(call.ctx_id, ctx_override.as_ref())?;
@@ -1922,12 +1942,15 @@ impl IpcSession {
                 let snapshot = settled.await;
                 let state = snapshot.state.as_str();
                 self.publish_child(call.ctx_id, handle_id, pending)?;
-                return Ok((json!({ "fiber_id": fiber_id, "state": state }), Vec::new()));
+                return Ok(HostReply::json(
+                    json!({ "fiber_id": fiber_id, "state": state }),
+                ));
             }
             _ => {}
         }
 
-        self.execute_host_call_with_ctx(call, ctx_override.as_ref(), None)
+        self.execute_host_call_with_ctx(call, ctx_override.as_ref())
+            .await
     }
 
     fn resolve_ctx(
@@ -1945,55 +1968,11 @@ impl IpcSession {
             .ok_or_else(|| format!("unknown or disposed context id `{ctx_id}`"))
     }
 
-    /// Keep synchronous tunneling on the caller's thread, including the
-    /// dynamic effect scope, but interrupt a parked wait on exit or deadline.
-    fn wait_host<F: Future>(
-        &self,
-        frame_id: u64,
-        deadline: Option<Instant>,
-        fut: F,
-    ) -> Result<F::Output, String> {
-        let mut fut = std::pin::pin!(fut);
-        let thread = std::thread::current();
-        let waker = Waker::from(Arc::new(SyncThreadWaker(thread.clone())));
-        let mut cx = TaskContext::from_waker(&waker);
-        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-            return Ok(out);
-        }
-        self.parked_calls.lock().unwrap().insert(frame_id, thread);
-        let _parked = ParkedCall {
-            waiters: &self.parked_calls,
-            frame_id,
-        };
-        loop {
-            // Recheck *after* registration. An unpark before park is retained.
-            if self.dead.load(Ordering::Acquire) {
-                return Err("component process disconnected".into());
-            }
-            if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err("IPC invocation timed out".into());
-                }
-                std::thread::park_timeout(remaining.min(MAX_WAIT_SLICE));
-            } else {
-                std::thread::park();
-            }
-            if self.dead.load(Ordering::Acquire) || deadline.is_some_and(|d| d <= Instant::now()) {
-                continue;
-            }
-            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-                return Ok(out);
-            }
-        }
-    }
-
-    fn execute_host_call_with_ctx(
+    async fn execute_host_call_with_ctx(
         self: &Arc<Self>,
         call: HostCall,
         ctx_override: Option<&(u64, Context)>,
-        deadline: Option<Instant>,
-    ) -> Result<(Value, Vec<u8>), String> {
+    ) -> Result<HostReply, String> {
         if self.dead.load(Ordering::Acquire) {
             return Err("component process disconnected".to_owned());
         }
@@ -2006,14 +1985,14 @@ impl IpcSession {
             let target = call.params["target"].as_str().unwrap_or("yacordis/ipc");
             let message = call.params["message"].as_str().unwrap_or("");
             self.emit_log(level, target, message);
-            return Ok((Value::Null, Vec::new()));
+            return Ok(HostReply::json(Value::Null));
         }
 
         if op == "blob_release" {
             let handle = call.params["handle"]
                 .as_u64()
                 .ok_or_else(|| "blob_release requires numeric `handle`".to_owned())?;
-            return Ok((Value::Bool(blobs::release(handle)), Vec::new()));
+            return Ok(HostReply::json(Value::Bool(blobs::release(handle))));
         }
 
         if op == "blob_write_abort" {
@@ -2023,7 +2002,7 @@ impl IpcSession {
             if let Ok(transfers) = self.transfers(call.ctx_id) {
                 transfers.lock().unwrap().uploads.remove(&upload_id);
             }
-            return Ok((Value::Null, Vec::new()));
+            return Ok(HostReply::json(Value::Null));
         }
 
         if op == "blob_read_abort" {
@@ -2034,7 +2013,7 @@ impl IpcSession {
                 let removed = transfers.lock().unwrap().reads.remove(&read_id);
                 drop(removed);
             }
-            return Ok((Value::Null, Vec::new()));
+            return Ok(HostReply::json(Value::Null));
         }
 
         if op == "dispose_handle" {
@@ -2050,7 +2029,7 @@ impl IpcSession {
                 Some(LifecycleHandle::Fiber(fiber)) => fiber.dispose(),
                 None => false,
             };
-            return Ok((Value::Bool(disposed), Vec::new()));
+            return Ok(HostReply::json(Value::Bool(disposed)));
         }
 
         if op == "fiber_dispose" {
@@ -2066,7 +2045,7 @@ impl IpcSession {
                 }
                 None => false,
             };
-            return Ok((Value::Bool(disposed), Vec::new()));
+            return Ok(HostReply::json(Value::Bool(disposed)));
         }
 
         if op == "fiber_update" {
@@ -2082,7 +2061,7 @@ impl IpcSession {
                 }
             };
             fiber.update(config).map_err(|err| err.to_string())?;
-            return Ok((Value::Null, Vec::new()));
+            return Ok(HostReply::json(Value::Null));
         }
 
         if op == "fiber_state" {
@@ -2097,7 +2076,7 @@ impl IpcSession {
                 }
             };
             let label = state.as_str();
-            return Ok((Value::String(label.to_owned()), Vec::new()));
+            return Ok(HostReply::json(Value::String(label.to_owned())));
         }
 
         if op == "fiber_set_inject" {
@@ -2122,7 +2101,7 @@ impl IpcSession {
                 _ => self.resolve_ctx(call.ctx_id, ctx_override)?.fiber(),
             };
             fiber.set_inject(inject).map_err(|err| err.to_string())?;
-            return Ok((Value::Null, Vec::new()));
+            return Ok(HostReply::json(Value::Null));
         }
 
         if op == "middleware_next" {
@@ -2139,13 +2118,13 @@ impl IpcSession {
                 let value = call.params.get("value").cloned().unwrap_or(Value::Null);
                 ctx.set(&name, Arc::new(value))
                     .map_err(|err| err.to_string())?;
-                Ok((Value::Null, Vec::new()))
+                Ok(HostReply::json(Value::Null))
             }
             "intercept" => {
                 let name = required_str(&call.params, "name")?;
                 let value = call.params.get("value").cloned().unwrap_or(Value::Null);
                 ctx.intercept(&name, value).map_err(|err| err.to_string())?;
-                Ok((Value::Null, Vec::new()))
+                Ok(HostReply::json(Value::Null))
             }
             "get" => {
                 let name = required_str(&call.params, "name")?;
@@ -2153,13 +2132,13 @@ impl IpcSession {
                     .get_raw(&name)
                     .and_then(|any| any.downcast::<Value>().ok());
                 match found {
-                    Some(val) => Ok((json!({ "found": true, "value": *val }), Vec::new())),
-                    None => Ok((json!({ "found": false, "value": null }), Vec::new())),
+                    Some(val) => Ok(HostReply::json(json!({ "found": true, "value": *val }))),
+                    None => Ok(HostReply::json(json!({ "found": false, "value": null }))),
                 }
             }
             "has" => {
                 let name = required_str(&call.params, "name")?;
-                Ok((Value::Bool(ctx.has(&name)), Vec::new()))
+                Ok(HostReply::json(Value::Bool(ctx.has(&name))))
             }
             "isolate" => {
                 let name = required_str(&call.params, "name")?;
@@ -2172,7 +2151,7 @@ impl IpcSession {
                     None => ctx.isolate(&name),
                 };
                 resources.derive(call.ctx_id, new_ctx_id, derived)?;
-                Ok((Value::Null, Vec::new()))
+                Ok(HostReply::json(Value::Null))
             }
             "on" | "once" | "set" => {
                 let name = required_str(&call.params, "name")?;
@@ -2269,7 +2248,7 @@ impl IpcSession {
                         ctx.set_rpc_event(&name, metadata, sync_fn, async_fn)
                             .map_err(|err| err.to_string())?;
                     }
-                    return Ok((Value::Null, Vec::new()));
+                    return Ok(HostReply::json(Value::Null));
                 }
                 let handle_id = call.params["handle_id"]
                     .as_u64()
@@ -2286,39 +2265,37 @@ impl IpcSession {
                         .map_err(|err| err.to_string())?
                 };
                 self.track_effect(call.ctx_id, handle_id, handle);
-                Ok((Value::Null, Vec::new()))
+                Ok(HostReply::json(Value::Null))
             }
             "emit" => {
                 let name = required_str(&call.params, "name")?;
                 let args = call.params.get("args").cloned().unwrap_or(Value::Null);
                 ctx.emit(&name, &args);
-                Ok((Value::Null, Vec::new()))
+                Ok(HostReply::json(Value::Null))
             }
             "bail" => {
                 let name = required_str(&call.params, "name")?;
                 let args = call.params.get("args").cloned().unwrap_or(Value::Null);
                 match ctx.bail(&name, &args) {
-                    Some(value) => Ok((json!({ "bailed": true, "value": value }), Vec::new())),
-                    None => Ok((json!({ "bailed": false, "value": null }), Vec::new())),
+                    Some(value) => Ok(HostReply::json(json!({ "bailed": true, "value": value }))),
+                    None => Ok(HostReply::json(json!({ "bailed": false, "value": null }))),
                 }
             }
             "serial" => {
                 let name = required_str(&call.params, "name")?;
                 let args = call.params.get("args").cloned().unwrap_or(Value::Null);
-                match self.wait_host(call.frame_id, deadline, ctx.serial(&name, &args))? {
-                    Some(value) => Ok((json!({ "bailed": true, "value": value }), Vec::new())),
-                    None => Ok((json!({ "bailed": false, "value": null }), Vec::new())),
+                match ctx.serial(&name, &args).await {
+                    Some(value) => Ok(HostReply::json(json!({ "bailed": true, "value": value }))),
+                    None => Ok(HostReply::json(json!({ "bailed": false, "value": null }))),
                 }
             }
             "parallel" => {
                 let name = required_str(&call.params, "name")?;
                 let args = call.params.get("args").cloned().unwrap_or(Value::Null);
-                self.wait_host(call.frame_id, deadline, ctx.parallel(&name, &args))?;
-                Ok((Value::Null, Vec::new()))
+                ctx.parallel(&name, &args).await;
+                Ok(HostReply::json(Value::Null))
             }
-            "call_rpc" | "call_rpc_positional" => {
-                self.wait_host(call.frame_id, deadline, call.invoke_rpc(&ctx))?
-            }
+            "call_rpc" | "call_rpc_positional" => call.invoke_rpc(&ctx).await,
             "middleware" => {
                 let scope = call.params["scope"].as_str().unwrap_or("global");
                 let name = required_str(&call.params, "name")?;
@@ -2385,7 +2362,7 @@ impl IpcSession {
                         .map_err(|err| err.to_string())?
                 };
                 self.track_effect(call.ctx_id, handle_id, handle);
-                Ok((Value::Null, Vec::new()))
+                Ok(HostReply::json(Value::Null))
             }
             "waterfall" => {
                 let scope = call.params["scope"].as_str().unwrap_or("global");
@@ -2399,7 +2376,7 @@ impl IpcSession {
                     ctx.waterfall(&name, init, |v| v)
                         .map_err(|err| err.to_string())?
                 };
-                Ok((result, Vec::new()))
+                Ok(HostReply::json(result))
             }
             "provide_schema" => {
                 let name = required_str(&call.params, "name")?;
@@ -2410,7 +2387,7 @@ impl IpcSession {
                 let schema = parse_schema(schema_val).map_err(|err| err.to_string())?;
                 ctx.provide_schema(&name, schema)
                     .map_err(|err| err.to_string())?;
-                Ok((Value::Null, Vec::new()))
+                Ok(HostReply::json(Value::Null))
             }
             "effect" => {
                 let label = call.params["label"]
@@ -2436,7 +2413,7 @@ impl IpcSession {
                     })
                     .map_err(|err| err.to_string())?;
                 self.track_effect(call.ctx_id, handle_id, handle);
-                Ok((Value::Null, Vec::new()))
+                Ok(HostReply::json(Value::Null))
             }
             "component" => {
                 let manifest_val = call
@@ -2465,12 +2442,14 @@ impl IpcSession {
                 let fiber_id = handle.id();
                 let state = handle.state().as_str();
                 self.publish_child(call.ctx_id, handle_id, PendingChild(Some(handle)))?;
-                Ok((json!({ "fiber_id": fiber_id, "state": state }), Vec::new()))
+                Ok(HostReply::json(
+                    json!({ "fiber_id": fiber_id, "state": state }),
+                ))
             }
             "blob_write" => {
                 let reference = blobs::mint(&ctx, call.binary)
                     .ok_or_else(|| "cannot mint blob on this context".to_owned())?;
-                Ok((reference, Vec::new()))
+                Ok(HostReply::json(reference))
             }
             "blob_write_begin" => {
                 let total_len = match call.params.get("total_len") {
@@ -2491,12 +2470,13 @@ impl IpcSession {
                     })?;
                 }
                 let upload_id = self.next_blob_transfer_id.fetch_add(1, Ordering::Relaxed);
-                self.transfers(call.ctx_id)?
+                let transfers = self.transfers(call.ctx_id)?;
+                transfers
                     .lock()
                     .unwrap()
                     .uploads
                     .insert(upload_id, PendingBlobUpload { total_len, buf });
-                Ok((json!({ "upload_id": upload_id }), Vec::new()))
+                Ok(HostReply::json(json!({ "upload_id": upload_id })))
             }
             "blob_write_chunk" => {
                 let upload_id = call.params["upload_id"]
@@ -2526,7 +2506,7 @@ impl IpcSession {
                     ));
                 }
                 upload.buf.extend_from_slice(&call.binary);
-                Ok((Value::Null, Vec::new()))
+                Ok(HostReply::json(Value::Null))
             }
             "blob_write_finish" => {
                 let upload_id = call.params["upload_id"]
@@ -2549,7 +2529,7 @@ impl IpcSession {
                 }
                 let reference = blobs::mint(&ctx, upload.buf)
                     .ok_or_else(|| "cannot mint blob on this context".to_owned())?;
-                Ok((reference, Vec::new()))
+                Ok(HostReply::json(reference))
             }
             "blob_read" => {
                 let reference = call
@@ -2563,7 +2543,7 @@ impl IpcSession {
                         if len <= chunk_limit {
                             let bytes = data.as_slice().to_vec();
                             blobs::release(minted_id);
-                            Ok((
+                            Ok(HostReply::binary(
                                 json!({ "found": true, "len": len, "complete": true }),
                                 bytes,
                             ))
@@ -2572,12 +2552,9 @@ impl IpcSession {
                             let read_id =
                                 self.next_blob_transfer_id.fetch_add(1, Ordering::Relaxed);
                             let read = PendingBlobRead { minted_id, data };
-                            self.transfers(call.ctx_id)?
-                                .lock()
-                                .unwrap()
-                                .reads
-                                .insert(read_id, read);
-                            Ok((
+                            let transfers = self.transfers(call.ctx_id)?;
+                            transfers.lock().unwrap().reads.insert(read_id, read);
+                            Ok(HostReply::binary(
                                 json!({
                                     "found": true,
                                     "len": len,
@@ -2588,7 +2565,7 @@ impl IpcSession {
                             ))
                         }
                     }
-                    None => Ok((json!({ "found": false }), Vec::new())),
+                    None => Ok(HostReply::json(json!({ "found": false }))),
                 }
             }
             "blob_read_chunk" => {
@@ -2633,7 +2610,7 @@ impl IpcSession {
                     (slice, complete, finished_read)
                 };
                 drop(finished_read);
-                Ok((json!({ "complete": complete }), slice))
+                Ok(HostReply::binary(json!({ "complete": complete }), slice))
             }
             other => Err(format!("unknown host_call op `{other}`")),
         }
@@ -2650,10 +2627,7 @@ impl IpcSession {
         // waiter. A wake can synchronously re-enter the host.
         let senders = std::mem::take(&mut *self.active_frames.lock().unwrap());
         let load_waiters = std::mem::take(&mut *self.pending_load_modules.lock().unwrap());
-        let parked = std::mem::take(&mut *self.parked_calls.lock().unwrap());
-        for thread in parked.into_values() {
-            thread.unpark();
-        }
+        self.background.close();
         for tx in senders.into_values() {
             let _ = tx.send(FrameEvent::Disconnected(reason.clone()));
         }
@@ -2758,12 +2732,12 @@ impl IpcSession {
         match worker {
             Ok(_) => {
                 let result = std::future::poll_fn(|cx| {
-                    let mut state = done.lock().unwrap();
-                    if let Some(result) = state.0.take() {
-                        return Poll::Ready(result);
-                    }
-                    state.1 = Some(cx.waker().clone());
-                    Poll::Pending
+                    poll_with_waker(
+                        &done,
+                        cx.waker(),
+                        |s| &mut s.1,
+                        |s| s.0.take().map_or(Poll::Pending, Poll::Ready),
+                    )
                 })
                 .await;
                 if let Err(payload) = result {
@@ -2871,6 +2845,7 @@ struct BackgroundHostCall {
 }
 
 fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<BackgroundHostCall>) {
+    let wait = SyncWait::new(None);
     while let Ok(bg) = rx.recv() {
         let req_id = bg.call.req_id;
         let is_blob_mint = matches!(bg.call.op.as_str(), "blob_write" | "blob_write_finish");
@@ -2880,13 +2855,7 @@ fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<BackgroundHostCall>) {
         let outcome = {
             let Some(_gate) = session.lease.enter("background host_call") else {
                 drop(bg);
-                session.send_reply(
-                    req_id,
-                    false,
-                    None,
-                    Some("component host is unloaded".to_owned()),
-                    &[],
-                );
+                session.send_reply(req_id, Err("component host is unloaded".to_owned()), None);
                 continue;
             };
             let mut blob_frame = BlobFrame::enter();
@@ -2895,20 +2864,23 @@ fn bg_worker_loop(session: Arc<IpcSession>, rx: Receiver<BackgroundHostCall>) {
                 ctx_override,
                 _caller,
             } = bg;
-            let outcome = session.execute_host_call_with_ctx(call, ctx_override.as_ref(), None);
+            let Some(Some(outcome)) = wait.block_on(
+                session
+                    .background
+                    .run_nested(session.execute_host_call_with_ctx(call, ctx_override.as_ref())),
+            ) else {
+                break;
+            };
             if is_blob_mint {
-                if let Ok((ref value, _)) = outcome {
-                    blob_frame.keep_returned(Some(value));
+                if let Ok(reply) = &outcome {
+                    blob_frame.keep_returned(Some(&reply.value));
                 }
             }
             drop(_caller);
             drop(ctx_override);
             outcome
         };
-        match outcome {
-            Ok((value, binary)) => session.send_reply(req_id, true, Some(value), None, &binary),
-            Err(error) => session.send_reply(req_id, false, None, Some(error), &[]),
-        }
+        session.send_reply(req_id, outcome, None);
     }
 }
 
@@ -2971,10 +2943,8 @@ fn dispatch_frame(
                 // through to the background worker for a scoped host call.
                 session.send_reply(
                     req_id,
-                    false,
+                    Err("invocation frame already ended".to_owned()),
                     None,
-                    Some("invocation frame already ended".to_owned()),
-                    &[],
                 );
                 return None;
             }
@@ -3157,10 +3127,175 @@ mod tests {
         }
     }
 
+    fn queued_call(req_id: u64) -> FrameEvent {
+        FrameEvent::HostCall(HostCall {
+            req_id,
+            frame_id: 1,
+            ctx_id: 1,
+            op: "call_rpc".into(),
+            params: Value::Null,
+            binary: vec![],
+        })
+    }
+
+    fn listener_result() -> FrameEvent {
+        FrameEvent::InvokeResult(InvokeResult {
+            ok: true,
+            bailed: true,
+            value: Some(json!("done")),
+            disposers: None,
+            error: None,
+        })
+    }
+
+    fn check_frame_reentry(test: impl FnOnce() + Send + 'static) {
+        // Bound a lock regression without relying on any scheduling delay.
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            test();
+            done.send(()).unwrap();
+        });
+        assert_ne!(
+            finished.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Timeout),
+            "executor reentry deadlocked the frame"
+        );
+        worker.join().unwrap();
+    }
+
+    fn frame_wait(ch: &FrameChannel, nested: bool) -> BoxFuture<'_, Option<FrameEvent>> {
+        if nested {
+            Box::pin(ch.run_nested(std::future::pending()))
+        } else {
+            Box::pin(ch.recv())
+        }
+    }
+
+    fn replace_frame_waker(nested: bool) {
+        struct EndOnDrop {
+            frame: Weak<FrameChannel>,
+            nested: bool,
+        }
+        impl Wake for EndOnDrop {
+            fn wake(self: Arc<Self>) {
+                panic!("the retired task was woken");
+            }
+        }
+        impl Drop for EndOnDrop {
+            fn drop(&mut self) {
+                let Some(frame) = self.frame.upgrade() else {
+                    return;
+                };
+                if self.nested {
+                    let _ = frame.send(listener_result());
+                } else {
+                    frame.close();
+                }
+            }
+        }
+
+        struct CountWake(AtomicU64);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        check_frame_reentry(move || {
+            let ch = FrameChannel::new();
+            let mut wait = frame_wait(&ch, nested);
+            let old = Waker::from(Arc::new(EndOnDrop {
+                frame: Arc::downgrade(&ch),
+                nested,
+            }));
+            assert!(
+                wait.as_mut()
+                    .poll(&mut TaskContext::from_waker(&old))
+                    .is_pending()
+            );
+            drop(old); // The frame now owns the last reference to the old task.
+
+            let wakes = Arc::new(CountWake(AtomicU64::new(0)));
+            let next = Waker::from(wakes.clone());
+            let mut cx = TaskContext::from_waker(&next);
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+            assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Ready(None)));
+            if nested {
+                let Some(FrameEvent::InvokeResult(result)) = block_on_sync(ch.recv()) else {
+                    panic!("lost the result sent by the old task's destructor");
+                };
+                assert_eq!(result.value, Some(json!("done")));
+            }
+            assert!(block_on_sync(ch.recv()).is_none());
+        });
+    }
+
+    #[test]
+    fn replacing_recv_waker_can_close_the_frame_in_drop() {
+        replace_frame_waker(false);
+    }
+
+    #[test]
+    fn replacing_nested_waker_can_deliver_the_result_in_drop() {
+        replace_frame_waker(true);
+    }
+
+    #[test]
+    fn timeout_during_waker_clone_is_observed_without_a_second_wake() {
+        use std::task::{RawWaker, RawWakerVTable};
+
+        // Arc<impl Wake> cannot intercept clone. Deliver the timeout exactly
+        // between checking readiness and storing the new registration.
+        thread_local! {
+            static EXPIRING: std::cell::Cell<Option<Arc<FrameChannel>>> = const { std::cell::Cell::new(None) };
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(
+            |data| {
+                if let Some(ch) = EXPIRING.take() {
+                    assert!(ch.send(FrameEvent::TimedOut));
+                }
+                RawWaker::new(data, &VTABLE)
+            },
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        check_frame_reentry(|| {
+            // SAFETY: No operation dereferences or owns the null data pointer.
+            // Clones use the same static vtable and access only thread-local state.
+            let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+            let mut cx = TaskContext::from_waker(&waker);
+            for nested in [false, true] {
+                let ch = FrameChannel::new();
+                EXPIRING.set(Some(ch.clone()));
+                let mut wait = frame_wait(&ch, nested);
+                let Poll::Ready(event) = wait.as_mut().poll(&mut cx) else {
+                    panic!("missed a timeout during waker registration");
+                };
+                if nested {
+                    assert!(event.is_none());
+                    assert!(matches!(
+                        block_on_sync(ch.recv()),
+                        Some(FrameEvent::TimedOut)
+                    ));
+                } else {
+                    assert!(matches!(event, Some(FrameEvent::TimedOut)));
+                }
+                assert!(ch.state.lock().unwrap().waker.is_none());
+            }
+        });
+    }
+
     #[test]
     fn termination_preempts_a_ready_nested_continuation_and_queued_calls() {
-        for exit in [false, true] {
-            let ch = AsyncFrameChannel::new();
+        for terminal in [
+            FrameEvent::Disconnected("exit".into()),
+            FrameEvent::TimedOut,
+            listener_result(),
+        ] {
+            let expected = std::mem::discriminant(&terminal);
+            let ch = FrameChannel::new();
             let mut polls = 0;
             let mut task = Box::pin(ch.run_nested(std::future::poll_fn(|_| {
                 polls += 1;
@@ -3172,34 +3307,50 @@ mod tests {
             })));
             let mut cx = TaskContext::from_waker(Waker::noop());
             assert!(task.as_mut().poll(&mut cx).is_pending());
-            let queued = || {
-                FrameEvent::HostCall(HostCall {
-                    req_id: 9,
-                    frame_id: 1,
-                    ctx_id: 1,
-                    op: "set".into(),
-                    params: Value::Null,
-                    binary: vec![],
-                })
-            };
-            assert!(ch.send(queued()));
-            assert!(ch.send(if exit {
-                FrameEvent::Disconnected("exit".into())
-            } else {
-                FrameEvent::TimedOut
-            }));
-            assert!(!ch.send(queued()));
+            assert!(ch.send(queued_call(9)));
+            assert!(ch.send(terminal));
+            assert!(!ch.send(queued_call(10)));
             assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(None));
             drop(task);
             assert_eq!(polls, 1);
-            match block_on_sync(ch.recv()) {
-                Some(FrameEvent::Disconnected(_)) => assert!(exit),
-                Some(FrameEvent::TimedOut) => assert!(!exit),
-                _ => panic!("lost termination or executed stale work"),
-            }
+            let event = block_on_sync(ch.recv()).expect("lost termination");
+            assert_eq!(std::mem::discriminant(&event), expected);
             assert!(block_on_sync(ch.recv()).is_none());
             assert!(block_on_sync(ch.run_nested(std::future::ready(()))).is_none());
         }
+    }
+
+    #[test]
+    fn buffered_result_allows_inline_work_but_never_waits_for_a_suspended_call() {
+        let ch = FrameChannel::new();
+        for id in 1..=3 {
+            assert!(ch.send(queued_call(id)));
+        }
+        assert!(ch.send(listener_result()));
+        assert!(!ch.send(FrameEvent::TimedOut));
+
+        let next_id = || match block_on_sync(ch.recv()) {
+            Some(FrameEvent::HostCall(call)) => call.req_id,
+            _ => panic!("lost a preceding call"),
+        };
+        assert_eq!(next_id(), 1);
+        assert_eq!(
+            block_on_sync(ch.run_nested(std::future::ready(42))),
+            Some(42)
+        );
+        assert_eq!(next_id(), 2);
+        let mut polls = 0;
+        let pending = std::future::poll_fn(|_| {
+            polls += 1;
+            Poll::<()>::Pending
+        });
+        assert_eq!(block_on_sync(ch.run_nested(pending)), None);
+        assert_eq!(polls, 1);
+        let Some(FrameEvent::InvokeResult(result)) = block_on_sync(ch.recv()) else {
+            panic!("expected the result ahead of the abandoned third call");
+        };
+        assert_eq!(result.value, Some(json!("done")));
+        assert!(block_on_sync(ch.recv()).is_none());
     }
 
     #[test]
@@ -3231,7 +3382,7 @@ mod tests {
 
     #[test]
     fn single_timeout_wakes_without_scheduling_a_successor() {
-        let ch = AsyncFrameChannel::new();
+        let ch = FrameChannel::new();
         let mut recv = std::pin::pin!(ch.recv());
         let waker = Waker::from(Arc::new(SyncThreadWaker(std::thread::current())));
         let mut cx = TaskContext::from_waker(&waker);
@@ -3252,7 +3403,7 @@ mod tests {
 
     #[test]
     fn dropping_a_completed_frame_retires_its_deadline() {
-        let ch = AsyncFrameChannel::new();
+        let ch = FrameChannel::new();
         let registration = TimeoutWheel::schedule(Some(MAX_WAIT_SLICE * 2), &ch)
             .unwrap()
             .unwrap();
@@ -3269,7 +3420,7 @@ mod tests {
 
     #[test]
     fn unrepresentable_timeouts_do_not_register_async_timers() {
-        let ch = AsyncFrameChannel::new();
+        let ch = FrameChannel::new();
         for timeout in [Duration::MAX, Duration::from_secs(u64::MAX - 1)] {
             assert!(
                 TimeoutWheel::schedule(Some(timeout), &ch)
@@ -3689,18 +3840,14 @@ mod tests {
     fn abandoned_invoke_results_release_their_disposers() {
         let (session, mut guest) = mock_tcp_session(None);
         let mut reader = BufReader::new(guest.try_clone().unwrap());
-        let ch = AsyncFrameChannel::new();
+        let ch = FrameChannel::new();
+        session.active_frames.lock().unwrap().insert(2, ch.clone());
+        let barrier = FrameChannel::new();
         session
             .active_frames
             .lock()
             .unwrap()
-            .insert(2, FrameSink::Async(ch.clone()));
-        let (tx, rx) = mpsc::channel();
-        session
-            .active_frames
-            .lock()
-            .unwrap()
-            .insert(3, FrameSink::Sync(tx));
+            .insert(3, barrier.clone());
         // Frame 1 already ended. Frame 2 has a result enqueued but its
         // future is dropped before consuming it. Frame 3 is a barrier.
         for id in 1..=3 {
@@ -3714,7 +3861,7 @@ mod tests {
             )
             .unwrap();
         }
-        let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let received = block_on_sync(barrier.recv()).unwrap();
         session.active_frames.lock().unwrap().remove(&2);
         drop(ch);
         session.send_drop_callback(99);
