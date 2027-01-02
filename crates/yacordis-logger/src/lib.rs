@@ -238,6 +238,11 @@ struct SinkEntry {
     sink: Arc<dyn LogSink>,
 }
 
+// Either the registry or a snapshot can release the last reference.
+fn drop_sink_guarded(sink: Arc<dyn LogSink>) {
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(sink)));
+}
+
 #[derive(Default)]
 struct LevelState {
     base: Option<LogLevel>,
@@ -352,14 +357,10 @@ impl LoggerService {
             timestamp: SystemTime::now(),
         };
         for sink in sinks {
-            // Move `sink` into `catch_unwind` so a panicking `Drop` on a
-            // concurrently removed sink cannot skip the remaining sinks or
-            // unwind into callers.
-            let record_ref = &record;
-            let _ = catch_unwind(AssertUnwindSafe(move || {
-                sink.write(record_ref);
-                drop(sink);
-            }));
+            // Keep the Arc alive until write has finished unwinding. A second
+            // panic from Drop during that unwind would abort the process.
+            let _ = catch_unwind(AssertUnwindSafe(|| sink.write(&record)));
+            drop_sink_guarded(sink);
         }
     }
 }
@@ -384,7 +385,9 @@ impl SinkHandle {
             };
             // Drop the sink outside the lock so its destructor may
             // re-enter the service without deadlocking.
-            drop(removed);
+            if let Some(entry) = removed {
+                drop_sink_guarded(entry.sink);
+            }
         }
     }
 

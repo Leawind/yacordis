@@ -269,6 +269,97 @@ fn panicking_sink_does_not_block_other_sinks() {
 }
 
 #[test]
+fn removed_sink_panics_in_both_write_and_drop() {
+    use std::sync::{OnceLock, mpsc};
+
+    // A regression aborts the process before the test harness can catch it.
+    const CHILD: &str = "YACORDIS_LOGGER_DOUBLE_PANIC_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "removed_sink_panics_in_both_write_and_drop";
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .env("RUST_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains(name),
+            "isolated logger test exited with {}\n{}\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        return;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Removal {
+        InWrite,
+        OnAnotherThread,
+        AfterWrite,
+    }
+
+    struct BrokenSink {
+        handle: OnceLock<SinkHandle>,
+        removal: Removal,
+        events: mpsc::Sender<&'static str>,
+    }
+
+    impl LogSink for BrokenSink {
+        fn write(&self, _: &LogRecord) {
+            let handle = self.handle.get().unwrap();
+            match self.removal {
+                Removal::InWrite => handle.remove(),
+                Removal::OnAnotherThread => std::thread::scope(|scope| {
+                    scope.spawn(|| handle.remove()).join().unwrap();
+                }),
+                Removal::AfterWrite => {}
+            }
+            self.events.send("write").unwrap();
+            panic!("write failed");
+        }
+    }
+
+    impl Drop for BrokenSink {
+        fn drop(&mut self) {
+            self.events.send("drop").unwrap();
+            panic!("drop failed");
+        }
+    }
+
+    for removal in [
+        Removal::InWrite,
+        Removal::OnAnotherThread,
+        Removal::AfterWrite,
+    ] {
+        let service = LoggerService::new();
+        let (events, observed) = mpsc::channel();
+        let sink = Arc::new(BrokenSink {
+            handle: OnceLock::new(),
+            removal,
+            events,
+        });
+        let handle = service.add_arc_sink(sink.clone());
+        assert!(sink.handle.set(handle.clone()).is_ok());
+        drop(sink);
+        let tail = Arc::new(MemorySink::new());
+        service.add_arc_sink(tail.clone());
+
+        service.log(LogLevel::Info, "test", "first");
+        if matches!(removal, Removal::AfterWrite) {
+            handle.remove();
+        }
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(), ["write", "drop"]);
+        handle.remove();
+        service.log(LogLevel::Info, "test", "second");
+        let records = tail.records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].message, "first");
+        assert_eq!(records[1].message, "second");
+    }
+}
+
+#[test]
 fn a_sink_may_reenter_the_service_without_deadlocking() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
