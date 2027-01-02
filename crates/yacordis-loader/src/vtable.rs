@@ -8,11 +8,10 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::task::Waker;
 use std::time::{Duration, Instant};
@@ -739,53 +738,100 @@ where
 // Shared host sleep wheel for `v_sleep_async`
 // ---------------------------------------------------------------------
 
-struct SleepEntry {
-    deadline: Instant,
-    id: u64,
-    state: Arc<SleepState>,
+type SleepKey = (Instant, u64);
+type SleepQueue = BTreeMap<SleepKey, Arc<Mutex<SleepState>>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SleepOutcome {
+    Elapsed,
+    Cancelled,
 }
 
-impl PartialEq for SleepEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline && self.id == other.id
-    }
-}
-impl Eq for SleepEntry {}
-impl PartialOrd for SleepEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for SleepEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.deadline
-            .cmp(&other.deadline)
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
-
+#[derive(Default)]
 struct SleepState {
-    done: AtomicBool,
-    cancelled: AtomicBool,
-    waker: Mutex<Option<Waker>>,
+    outcome: Option<SleepOutcome>,
+    waker: Option<Waker>,
 }
 
 impl SleepState {
-    fn complete(&self, cancelled: bool) {
-        if cancelled {
-            self.cancelled.store(true, Ordering::Release);
-        }
-        self.done.store(true, Ordering::Release);
-        if let Some(waker) = self.waker.lock().unwrap().take() {
-            waker.wake();
-        }
+    // Only the path that removed the key can complete a sleep. Return the
+    // waker so that no executor code runs under the wheel or waiter lock.
+    fn complete(&mut self, outcome: SleepOutcome) -> Option<Waker> {
+        debug_assert!(self.outcome.is_none());
+        self.outcome = Some(outcome);
+        self.waker.take()
     }
 }
 
+#[derive(Default)]
 struct HostSleepWheel {
     next_id: AtomicU64,
-    heap: Mutex<BinaryHeap<Reverse<SleepEntry>>>,
+    queue: Mutex<SleepQueue>,
     cv: Condvar,
+}
+
+impl HostSleepWheel {
+    fn schedule(&self, deadline: Instant, state: Arc<Mutex<SleepState>>) -> SleepKey {
+        let key = (deadline, self.next_id.fetch_add(1, Ordering::Relaxed));
+        let mut queue = self.queue.lock().unwrap();
+        queue.insert(key, state);
+        if queue
+            .first_key_value()
+            .is_some_and(|(&first, _)| first == key)
+        {
+            self.cv.notify_one();
+        }
+        key
+    }
+
+    fn cancel(&self, key: SleepKey) {
+        let mut queue = self.queue.lock().unwrap();
+        let first = queue
+            .first_key_value()
+            .is_some_and(|(&first, _)| first == key);
+        let Some(state) = queue.remove(&key) else {
+            return;
+        };
+        let waker = state.lock().unwrap().complete(SleepOutcome::Cancelled);
+        drop(queue);
+        if first {
+            self.cv.notify_one();
+        }
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn fire_next_batch(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        let now = loop {
+            let Some((&(deadline, _), _)) = queue.first_key_value() else {
+                queue = self.cv.wait(queue).unwrap();
+                continue;
+            };
+            let now = Instant::now();
+            if deadline <= now {
+                break now;
+            }
+            let wait = (deadline - now).min(MAX_WAIT_SLICE);
+            queue = self.cv.wait_timeout(queue, wait).unwrap().0;
+        };
+
+        let mut ready = Vec::new();
+        while let Some(entry) = queue.first_entry() {
+            if entry.key().0 > now {
+                break;
+            }
+            let state = entry.remove();
+            if let Some(waker) = state.lock().unwrap().complete(SleepOutcome::Elapsed) {
+                ready.push(waker);
+            }
+        }
+        drop(queue);
+        for waker in ready {
+            waker.wake();
+        }
+    }
 }
 
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
@@ -811,108 +857,82 @@ fn safe_deadline(duration: Duration) -> Instant {
 fn host_sleep_wheel() -> &'static HostSleepWheel {
     static WHEEL: OnceLock<HostSleepWheel> = OnceLock::new();
     WHEEL.get_or_init(|| {
-        let wheel = HostSleepWheel {
-            next_id: AtomicU64::new(1),
-            heap: Mutex::new(BinaryHeap::new()),
-            cv: Condvar::new(),
-        };
         // Spawn a single shared daemon timer thread on first use.
         let _ = std::thread::Builder::new()
             .name("yacordis-loader-sleep".into())
             .spawn(|| {
                 let wheel = host_sleep_wheel();
                 loop {
-                    let now = Instant::now();
-                    let ready: Vec<Arc<SleepState>> = {
-                        let mut heap = wheel.heap.lock().unwrap();
-                        let mut expired = Vec::new();
-                        loop {
-                            match heap.peek() {
-                                Some(Reverse(top)) if top.deadline <= now => {
-                                    let Reverse(entry) = heap.pop().unwrap();
-                                    expired.push(entry.state);
-                                }
-                                Some(Reverse(top)) => {
-                                    if !expired.is_empty() {
-                                        break;
-                                    }
-                                    let wait = top
-                                        .deadline
-                                        .saturating_duration_since(now)
-                                        .min(MAX_WAIT_SLICE);
-                                    drop(wheel.cv.wait_timeout(heap, wait).unwrap());
-                                    break;
-                                }
-                                None => {
-                                    if !expired.is_empty() {
-                                        break;
-                                    }
-                                    drop(wheel.cv.wait(heap).unwrap());
-                                    break;
-                                }
-                            }
-                        }
-                        expired
-                    };
-                    for state in ready {
-                        state.complete(false);
-                    }
+                    wheel.fire_next_batch();
                 }
             });
-        wheel
+        HostSleepWheel::default()
     })
 }
 
 struct HostSleepFuture {
-    state: Arc<SleepState>,
-    effect: Option<yacordis::EffectHandle>,
-}
-
-impl HostSleepFuture {
-    fn cleanup(&mut self) {
-        *self.state.waker.lock().unwrap() = None;
-        if let Some(effect) = self.effect.take() {
-            effect.dispose();
-        }
-    }
+    state: Arc<Mutex<SleepState>>,
+    effect: yacordis::EffectHandle,
 }
 
 impl Drop for HostSleepFuture {
     fn drop(&mut self) {
-        self.cleanup();
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            // Only the disposer publishes cancellation. Its wake can wait
+            // for this very poll and drop to finish on another thread.
+            if state.outcome == Some(SleepOutcome::Cancelled) {
+                return;
+            }
+            // Dropping a pending ABI future withdraws its waiter silently.
+            state.waker.take()
+        };
+        self.effect.dispose();
+        drop(waker);
     }
 }
 
-impl std::future::Future for HostSleepFuture {
+impl Future for HostSleepFuture {
     type Output = RawFutureOutput;
 
     fn poll(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let this = self.as_mut().get_mut();
-        if this.state.done.load(Ordering::Acquire) {
-            let cancelled = this.state.cancelled.load(Ordering::Acquire);
-            this.cleanup();
-            if cancelled {
-                return std::task::Poll::Ready(RawFutureOutput::Error(
-                    "sleep cancelled: fiber disposed".into(),
-                ));
+        use std::task::Poll;
+
+        let mut outcome = {
+            let state = self.state.lock().unwrap();
+            if state
+                .waker
+                .as_ref()
+                .is_some_and(|w| w.will_wake(cx.waker()))
+            {
+                return Poll::Pending;
             }
-            return std::task::Poll::Ready(RawFutureOutput::Empty);
-        }
-        *this.state.waker.lock().unwrap() = Some(cx.waker().clone());
-        if this.state.done.load(Ordering::Acquire) {
-            let cancelled = this.state.cancelled.load(Ordering::Acquire);
-            this.cleanup();
-            if cancelled {
-                return std::task::Poll::Ready(RawFutureOutput::Error(
-                    "sleep cancelled: fiber disposed".into(),
-                ));
+            state.outcome
+        };
+        if outcome.is_none() {
+            // Clone and drop can both re-enter the host. Completion may
+            // win during clone, so recheck before replacing the waiter.
+            let mut candidate = Some(cx.waker().clone());
+            {
+                let mut state = self.state.lock().unwrap();
+                outcome = state.outcome;
+                if outcome.is_none() {
+                    std::mem::swap(&mut state.waker, &mut candidate);
+                }
             }
-            return std::task::Poll::Ready(RawFutureOutput::Empty);
+            drop(candidate);
         }
-        std::task::Poll::Pending
+        // The ABI drops the erased future immediately after a ready poll.
+        match outcome {
+            None => Poll::Pending,
+            Some(SleepOutcome::Elapsed) => Poll::Ready(RawFutureOutput::Empty),
+            Some(SleepOutcome::Cancelled) => Poll::Ready(RawFutureOutput::Error(
+                "sleep cancelled: fiber disposed".into(),
+            )),
+        }
     }
 }
 
@@ -950,32 +970,18 @@ unsafe extern "C" fn v_sleep_async(ctx_handle: u64, duration_ms: u64) -> RawFutu
     let Some(ctx) = handles().get_context(ctx_handle) else {
         return RawFuture::ready_err(&HOST_VTABLE, "yacordis: context handle is not live");
     };
-    let state = Arc::new(SleepState {
-        done: AtomicBool::new(false),
-        cancelled: AtomicBool::new(false),
-        waker: Mutex::new(None),
-    });
-    let cancel_state = Arc::clone(&state);
+    let state = Arc::new(Mutex::new(SleepState::default()));
+    let queued = Arc::clone(&state);
     let effect = match ctx.effect("ffi:sleep", move |_| {
-        Ok(EffectOutcome::One(Box::new(move || {
-            cancel_state.complete(true);
-        })))
+        // Schedule inside setup. If teardown already claimed this effect,
+        // finish_setup runs the returned disposer against this exact key.
+        let wheel = host_sleep_wheel();
+        let key = wheel.schedule(safe_deadline(Duration::from_millis(duration_ms)), queued);
+        Ok(EffectOutcome::One(Box::new(move || wheel.cancel(key))))
     }) {
-        Ok(handle) => Some(handle),
+        Ok(handle) => handle,
         Err(err) => return RawFuture::ready_err(&HOST_VTABLE, err.to_string()),
     };
-    let wheel = host_sleep_wheel();
-    let id = wheel.next_id.fetch_add(1, Ordering::Relaxed);
-    let deadline = safe_deadline(Duration::from_millis(duration_ms));
-    {
-        let mut heap = wheel.heap.lock().unwrap();
-        heap.push(Reverse(SleepEntry {
-            deadline,
-            id,
-            state: Arc::clone(&state),
-        }));
-        wheel.cv.notify_one();
-    }
     host_raw_future(HostSleepFuture { state, effect })
 }
 
@@ -1157,9 +1163,257 @@ pub(crate) static HOST_VTABLE: HostVTable = HostVTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOST_VTABLE, handles, slice_to_json, slice_to_str};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::task::{Context as TaskContext, Poll, Wake, Waker};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        HOST_VTABLE, HostObject, HostSleepFuture, HostSleepWheel, Invocation, SendFuture,
+        SleepOutcome, SleepState, handles, host_sleep_wheel, slice_to_json, slice_to_str,
+    };
     use serde_json::{Value, json};
-    use yacordis_component_api::{AsyncCallback, Callback, RawSlice};
+    use yacordis::{ComponentResult, Context, EffectOutcome};
+    use yacordis_component_api::{AsyncCallback, Callback, RawFutureOutput, RawSlice};
+
+    #[derive(Default)]
+    struct CountWake(AtomicUsize);
+
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn abi_sleep(ctx: &Context, ms: u64) -> SendFuture {
+        let id = handles().insert(HostObject::Context(ctx.clone()));
+        // SAFETY: the context handle is live for the call. SendFuture owns
+        // the returned host future and invokes its ABI drop function once.
+        let raw = unsafe { (HOST_VTABLE.sleep_async)(id, ms) };
+        assert!(handles().remove_context(id));
+        SendFuture::new(raw, None)
+    }
+
+    #[test]
+    fn abi_sleep_reclaims_far_deadlines_on_drop_and_component_unload() {
+        let _serial = crate::blobs::serial_blob_tests();
+        let queued = || host_sleep_wheel().queue.lock().unwrap().len();
+        let baseline = queued();
+        let root = Context::new();
+        let mut active = abi_sleep(&root, 3_600_000);
+        let wakes = Arc::new(CountWake::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(Pin::new(&mut active).poll(&mut cx).is_pending());
+        for n in 0..128 {
+            let mut sleep = abi_sleep(&root, u64::MAX);
+            if n % 2 == 0 {
+                assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+            }
+            drop(sleep);
+        }
+        let after_drop = queued();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+
+        let (tx, rx) = mpsc::channel();
+        let component = root
+            .component(
+                move |scope: &Context, _: &Value| -> ComponentResult {
+                    tx.send(scope.clone()).unwrap();
+                    Ok(())
+                },
+                Value::Null,
+            )
+            .unwrap();
+        let scope = rx.try_recv().unwrap();
+        let mut pending: Vec<_> = (0..32).map(|_| abi_sleep(&scope, u64::MAX)).collect();
+        for sleep in &mut pending {
+            assert!(Pin::new(sleep).poll(&mut cx).is_pending());
+        }
+        assert_eq!(queued(), after_drop + pending.len());
+        assert!(component.dispose());
+        // The ABI futures are still held by the component here.
+        let after_unload = queued();
+        for sleep in &mut pending {
+            assert!(
+                matches!(Pin::new(sleep).poll(&mut cx), Poll::Ready(Invocation::Failed(error)) if error.contains("sleep cancelled"))
+            );
+        }
+        assert!(Pin::new(&mut active).poll(&mut cx).is_pending());
+        drop(active);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), pending.len());
+        assert_eq!(
+            (after_drop, after_unload, queued()),
+            (baseline + 1, baseline + 1, baseline)
+        );
+    }
+
+    // No daemon thread. Tests decide exactly when the driver sees a deadline.
+    fn local_sleep(
+        ctx: &Context,
+        wheel: &Arc<HostSleepWheel>,
+        deadline: Instant,
+    ) -> HostSleepFuture {
+        let state = Arc::new(Mutex::new(SleepState::default()));
+        let key = wheel.schedule(deadline, state.clone());
+        let owner = wheel.clone();
+        let effect = ctx
+            .effect("sleep", move |_| {
+                Ok(EffectOutcome::One(Box::new(move || owner.cancel(key))))
+            })
+            .unwrap();
+        HostSleepFuture { state, effect }
+    }
+
+    #[test]
+    fn sleep_expiry_and_cancellation_claim_one_wake_outside_both_locks() {
+        struct PausedWake {
+            entered: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Wake for PausedWake {
+            fn wake(self: Arc<Self>) {
+                self.entered.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+            }
+        }
+
+        for cancel_first in [false, true] {
+            let ctx = Context::new();
+            let wheel = Arc::new(HostSleepWheel::default());
+            let (entered, started) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            let waker = Waker::from(Arc::new(PausedWake {
+                entered,
+                resume: Mutex::new(paused),
+            }));
+            let now = Instant::now();
+            let mut sleep = local_sleep(&ctx, &wheel, now);
+            let effect = sleep.effect.clone();
+            let state = sleep.state.clone();
+            assert!(
+                Pin::new(&mut sleep)
+                    .poll(&mut TaskContext::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(waker); // Only the pending wake can accept the resume signal.
+            // Equal deadlines still have separate identities. The sibling
+            // also keeps the driver's next batch ready if cancellation wins.
+            let sibling = Arc::new(Mutex::new(SleepState::default()));
+            wheel.schedule(now, sibling.clone());
+            let compete = |cancel| {
+                if cancel {
+                    effect.dispose();
+                } else {
+                    wheel.fire_next_batch();
+                }
+            };
+            std::thread::scope(|threads| {
+                threads.spawn(|| compete(cancel_first));
+                started.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(
+                    wheel.queue.try_lock().unwrap().len(),
+                    usize::from(cancel_first)
+                );
+                assert!(state.try_lock().unwrap().waker.is_none());
+                compete(!cancel_first);
+                // A waker may hand off polling to another thread and wait
+                // for it to finish. The ABI drops a ready sleep immediately.
+                let result = Pin::new(&mut sleep).poll(&mut TaskContext::from_waker(Waker::noop()));
+                assert!(result.is_ready());
+                drop(sleep);
+                resume
+                    .send(())
+                    .expect("dropping the sleep waited for its own wake");
+            });
+            assert!(started.try_recv().is_err());
+            let expected = if cancel_first {
+                SleepOutcome::Cancelled
+            } else {
+                SleepOutcome::Elapsed
+            };
+            assert_eq!(state.lock().unwrap().outcome, Some(expected));
+            assert_eq!(sibling.lock().unwrap().outcome, Some(SleepOutcome::Elapsed));
+            assert!(wheel.queue.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn sleep_waker_clone_replacement_and_drop_allow_reentrant_cancellation() {
+        use std::cell::Cell;
+        use std::task::{RawWaker, RawWakerVTable};
+
+        type Action = Box<dyn FnOnce()>;
+        thread_local! {
+            static ON_CLONE: Cell<Option<Action>> = const { Cell::new(None) };
+            static ON_DROP: Cell<Option<Action>> = const { Cell::new(None) };
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(
+            |data| {
+                if let Some(cancel) = ON_CLONE.take() {
+                    cancel();
+                }
+                RawWaker::new(data, &VTABLE)
+            },
+            |_| {},
+            |_| {},
+            |_| {
+                if let Some(cancel) = ON_DROP.take() {
+                    cancel();
+                }
+            },
+        );
+        // SAFETY: the static vtable ignores the null data pointer and only
+        // accesses actions installed on the thread executing the callback.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = TaskContext::from_waker(&waker);
+        let ctx = Context::new();
+        let wheel = Arc::new(HostSleepWheel::default());
+        let schedule = || {
+            let future = local_sleep(&ctx, &wheel, Instant::now());
+            let state = future.state.clone();
+            let effect = future.effect.clone();
+            let cancel: Action = Box::new(move || {
+                assert!(state.try_lock().is_ok());
+                effect.dispose();
+            });
+            (future, cancel)
+        };
+
+        let (mut sleep, cancel) = schedule();
+        ON_CLONE.set(Some(cancel));
+        assert!(matches!(
+            Pin::new(&mut sleep).poll(&mut cx),
+            Poll::Ready(RawFutureOutput::Error(_))
+        ));
+        assert!(sleep.state.lock().unwrap().waker.is_none());
+
+        let (mut sleep, cancel) = schedule();
+        assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+        ON_DROP.set(Some(cancel));
+        let wakes = Arc::new(CountWake::default());
+        let next = Waker::from(wakes.clone());
+        let mut new_cx = TaskContext::from_waker(&next);
+        assert!(Pin::new(&mut sleep).poll(&mut new_cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            Pin::new(&mut sleep).poll(&mut new_cx),
+            Poll::Ready(RawFutureOutput::Error(_))
+        ));
+
+        let (mut sleep, cancel) = schedule();
+        assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+        ON_DROP.set(Some(cancel));
+        drop(sleep);
+        assert!(ON_DROP.take().is_none());
+        assert!(wheel.queue.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn dispatch_handles_cannot_register_effects_on_the_emitter() {
