@@ -1460,6 +1460,98 @@ fn outer_diamond_notification_cannot_retire_a_new_execution() {
 }
 
 #[test]
+fn withdrawal_snapshot_skips_a_consumer_rebound_by_an_earlier_disposer() {
+    use std::sync::{OnceLock, mpsc};
+
+    let root = Context::new();
+    let (record, events) = mpsc::channel();
+    let old = tracked_provider(&root, "old", Inject::none(), &record);
+    let new = tracked_provider(&root, "new", Inject::none(), &record);
+    let open = |ctx: &Context, name: &str| {
+        ctx.get::<AtomicBool>(name)
+            .is_some_and(|v| v.load(Ordering::SeqCst))
+    };
+    let target = Arc::new(OnceLock::<FiberHandle>::new());
+    let (switched, result) = mpsc::channel();
+    let first = root
+        .inject(Inject::required(&["old"]), {
+            let target = target.clone();
+            let record = record.clone();
+            move |ctx| {
+                let view = ctx.clone();
+                let target = target.clone();
+                let switched = switched.clone();
+                let record = record.clone();
+                ctx.effect("switch later subscriber", move |_| {
+                    Ok(Box::new(move || {
+                        let later = target.get().unwrap();
+                        let _ = record.send(("begin switch", later.is_active()));
+                        let outcome = later.set_inject(Inject::required(&["new"]));
+                        let _ = switched.send((outcome, later.state(), later.signal()));
+                        let _ = record.send(("first", open(&view, "old")));
+                    }) as Disposer)
+                })?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let later = root
+        .inject(Inject::required(&["old"]), move |ctx| {
+            let (name, start, end) = if ctx.has("old") {
+                ("old", "start old", "end old")
+            } else {
+                ("new", "start new", "end new")
+            };
+            record.send((start, open(ctx, name))).unwrap();
+            let record = record.clone();
+            let view = ctx.clone();
+            ctx.effect("later subscriber", move |_| {
+                Ok(Box::new(move || {
+                    // Both providers withdraw from the store before cleanup.
+                    // Only the committed binding can still supply this value.
+                    let _ = record.send((end, open(&view, name)));
+                }) as Disposer)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(target.set(later.clone()).is_ok());
+    assert!(first.is_active() && later.is_active());
+    let original = later.signal();
+    assert!(finish_transition(async move { old.dispose() }));
+    let (outcome, during, replacement) = result.try_recv().unwrap();
+    outcome.unwrap();
+    // The new execution is already bound, but the outer withdrawal still
+    // owns publication until the rest of its subscribers have advanced.
+    assert_eq!(during, FiberState::Loading);
+    assert!(original.is_cancelled());
+    assert!(later.is_active() && !replacement.is_cancelled());
+    assert!(!root.has("old") && open(&root, "new"));
+    assert_eq!(first.state(), FiberState::Pending);
+    assert_eq!(first.snapshot().missing, ["old"]);
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [
+            ("start old", true),
+            ("begin switch", true),
+            ("end old", true),
+            ("start new", true),
+            ("first", true),
+            ("old", true)
+        ]
+    );
+
+    assert!(finish_transition(async move { new.dispose() }));
+    assert!(replacement.is_cancelled());
+    assert_eq!(later.state(), FiberState::Pending);
+    assert_eq!(later.snapshot().missing, ["new"]);
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [("end new", true), ("new", true)]
+    );
+}
+
+#[test]
 fn both_providers_wait_for_the_same_consumer_cleanup() {
     use std::sync::{Barrier, mpsc};
 

@@ -6,6 +6,8 @@
 //! dependents.
 
 use std::any::Any;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -19,6 +21,7 @@ use crate::error::CordisError;
 use crate::events;
 use crate::fiber::{Fiber, InterceptValue, ServiceImpl, drive_ops};
 use crate::isolate::{IsolateLabel, ServiceKey, ServiceKeyRef, ServiceLookup};
+use crate::provision::Withdrawal;
 use crate::service::InterceptableService;
 
 pub(crate) struct Publication {
@@ -200,7 +203,8 @@ pub(crate) fn revoke(ctx: &Context, name: &str, receipt: &Weak<Publication>) {
     drop(inner);
     drop(replaced);
     if removed && ready {
-        notify_publications(ctx, &[(name.to_owned(), label)]);
+        ctx.notify_service(name);
+        events::emit_publication(ctx, name);
     }
 }
 
@@ -546,22 +550,146 @@ fn apply_intercepts(
     Some(Arc::new(merged))
 }
 
-/// Activation and withdrawal affect both dependency readiness and the
-/// publication visible to observers. A manual readiness check only affects
-/// the former.
-pub(crate) fn notify_publications(ctx: &Context, touched: &[(String, IsolateLabel)]) {
-    notify(ctx, touched);
+// Nested synchronous notifications share the outermost batch of their
+// runtime. Independent threads never have to wait on another callback.
+thread_local! {
+    static BATCHES: RefCell<Vec<Batch>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Batch {
+    core: *const Core,
+    queue: VecDeque<Change>,
+}
+
+enum Change {
+    Activate(Arc<Fiber>, u64),
+    Withdraw(Arc<Withdrawal>),
+}
+
+impl Withdrawal {
+    pub(crate) fn announce(&self) {
+        let ctx = self.owner.ctx();
+        batch(&ctx.core, || announce(&ctx, &self.touched, false));
+    }
+}
+
+fn current_batch<T>(core: &Core, f: impl FnOnce(&mut Batch) -> T) -> Option<T> {
+    BATCHES.with_borrow_mut(|batches| {
+        batches
+            .iter_mut()
+            .rev()
+            .find(|batch| std::ptr::eq(batch.core, core))
+            .map(f)
+    })
+}
+
+pub(crate) fn in_batch(core: &Core) -> bool {
+    current_batch(core, |_| ()).is_some()
+}
+
+pub(crate) fn queue_activation(core: &Arc<Core>, fiber: &Fiber, generation: u64) -> bool {
+    current_batch(core, |batch| {
+        batch
+            .queue
+            .push_back(Change::Activate(fiber.strong(), generation));
+    })
+    .is_some()
+}
+
+fn batch(core: &Arc<Core>, notify: impl FnOnce()) {
+    if in_batch(core) {
+        return notify();
+    }
+    struct Guard<'a>(&'a Core);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            // Release the index for discarded entries on unwind. Drop all
+            // captures outside the thread-local borrow.
+            if let Some(batch) = BATCHES.with_borrow_mut(Vec::pop) {
+                for change in batch.queue {
+                    if let Change::Withdraw(withdrawal) = change {
+                        withdrawal.claim(self.0);
+                    }
+                }
+            }
+        }
+    }
+    BATCHES.with_borrow_mut(|batches| {
+        batches.push(Batch {
+            core: Arc::as_ptr(core),
+            queue: VecDeque::new(),
+        })
+    });
+    let guard = Guard(core);
+    notify();
+    while let Some(change) = current_batch(core, |batch| batch.queue.pop_front()).flatten() {
+        match change {
+            Change::Activate(fiber, generation) => fiber.publish_queued(core, generation),
+            Change::Withdraw(withdrawal) => {
+                if withdrawal.claim(core) {
+                    withdrawal.announce();
+                }
+            }
+        }
+    }
+    drop(guard);
+    crate::diagnose::report_cycles(core);
+}
+
+fn announce(ctx: &Context, touched: &[(String, IsolateLabel)], refresh: bool) {
     for (name, _) in touched {
+        events::emit_readiness(ctx, name);
+    }
+    if refresh {
+        refresh_subscribers(&ctx.core, touched);
+    }
+    for (name, _) in touched {
+        events::emit_service(ctx, name);
         events::emit_publication(ctx, name);
     }
 }
 
-/// Recompute dependencies of every fiber injecting any of the touched
-/// `(name, label)` services, drive their activation transitions, and
-/// announce each change on `internal/service`. Fibers in other isolation
-/// groups are never disturbed.
+pub(crate) fn notify_withdrawal(
+    core: &Arc<Core>,
+    owner: &Fiber,
+    touched: Vec<(String, IsolateLabel)>,
+) {
+    if in_batch(core) {
+        // Consumers must release committed bindings before a synchronous
+        // provider can return. Observers receive the withdrawal in FIFO order.
+        let withdrawal = Withdrawal::enqueue(core, owner, touched);
+        current_batch(core, |batch| {
+            batch.queue.push_back(Change::Withdraw(withdrawal.clone()))
+        });
+        refresh_subscribers(core, &withdrawal.touched);
+    } else {
+        notify_publications(&owner.ctx(), &touched);
+    }
+}
+
+/// Activation and withdrawal affect both dependency readiness and the
+/// publication visible to observers. A manual readiness check only affects
+/// the former.
+pub(crate) fn notify_publications(ctx: &Context, touched: &[(String, IsolateLabel)]) {
+    batch(&ctx.core, || {
+        invalidate(&ctx.core, touched);
+        announce(ctx, touched, true);
+    });
+}
+
+/// A readiness check belongs to the host's service stream. Only transitions
+/// into and out of the ready set produce Cordis `internal/service` events.
 pub(crate) fn notify(ctx: &Context, touched: &[(String, IsolateLabel)]) {
-    let core = &ctx.core;
+    batch(&ctx.core, || {
+        invalidate(&ctx.core, touched);
+        refresh_subscribers(&ctx.core, touched);
+        for (name, _) in touched {
+            events::emit_service(ctx, name);
+        }
+    });
+}
+
+fn invalidate(core: &Arc<Core>, touched: &[(String, IsolateLabel)]) {
     // Activation changes readiness without replacing the implementation.
     // Invalidate observations made before that transition, including those
     // suspended in a user-supplied check on another dependency.
@@ -570,6 +698,9 @@ pub(crate) fn notify(ctx: &Context, touched: &[(String, IsolateLabel)]) {
             binding.check_revision.fetch_add(1, Ordering::AcqRel);
         }
     }
+}
+
+pub(crate) fn refresh_subscribers(core: &Arc<Core>, touched: &[(String, IsolateLabel)]) {
     // Each key already has subscribers ordered by fiber id. For a batch,
     // gather only the exact bindings touched on each fiber and refresh once.
     let mut targets = {
@@ -600,10 +731,6 @@ pub(crate) fn notify(ctx: &Context, touched: &[(String, IsolateLabel)]) {
         drive_ops(fiber.refresh_ops());
     }
     drop(targets);
-
-    for (name, _) in touched {
-        events::emit_service(ctx, name);
-    }
 
     // Service availability changed: pending fibers may now form (or
     // break) a declared-provides dependency cycle.

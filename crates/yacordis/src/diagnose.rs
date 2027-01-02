@@ -148,6 +148,11 @@ fn cycle_groups(core: &Arc<Core>) -> (Vec<Arc<Fiber>>, Vec<Vec<usize>>) {
 /// Report newly-detected cycles through the component error event, once
 /// per group shape (so a persisting loop does not spam on every notify).
 pub(crate) fn report_cycles(core: &Arc<Core>) {
+    // A synchronous publication batch can still satisfy pending dependencies.
+    // Its outermost caller checks the final graph once the queue is empty.
+    if crate::reflect::in_batch(core) {
+        return;
+    }
     if !can_have_cycles(core) {
         if core.has_reported_cycles.swap(false, Ordering::AcqRel) {
             core.reported_cycles.lock().unwrap().clear();

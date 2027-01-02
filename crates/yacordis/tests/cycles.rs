@@ -147,6 +147,49 @@ fn declared_cycle_is_reported_once_and_clears_when_broken() {
 }
 
 #[test]
+fn publication_reports_only_cycles_that_survive_the_batch() {
+    for resolve in [true, false] {
+        let root = Context::new();
+        let reports = Capture::default();
+        let errors = reports.clone();
+        root.on_component_error(move |_, _, error| {
+            errors.0.lock().unwrap().push(error.to_owned());
+        })
+        .unwrap();
+        let host = root.clone();
+        root.inject(Inject::required(&["start"]), move |_| {
+            let a = host.component(
+                Declared {
+                    name: "A",
+                    inject: Inject::required(&["b"]),
+                    provides: vec!["a"],
+                },
+                Value::Null,
+            )?;
+            host.component(
+                Declared {
+                    name: "B",
+                    inject: Inject::required(&["a"]),
+                    provides: vec!["b"],
+                },
+                Value::Null,
+            )?;
+            if resolve {
+                a.set_inject(Inject::none())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        root.provide(&["start"], |_| Ok(())).unwrap();
+        let expected = usize::from(!resolve);
+        assert_eq!(root.dependency_cycles().len(), expected);
+        assert_eq!(reports.lines().len(), expected);
+        root.dispose_all();
+    }
+}
+
+#[test]
 fn cycle_membership_follows_required_flags_and_replacement() {
     let ctx = Context::new();
     let a = Arc::new(Declared {

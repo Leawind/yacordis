@@ -678,14 +678,13 @@ const HOST_PUBLICATION: &str = "publication";
 const HOST_REPLACE: &str = "replace";
 const FIBER_UPDATE: &str = "update";
 
-/// Route an event name on the legacy `Context` interface to the host that
-/// owns it, adapting the deprecated `internal/*` names (#448/#478).
+/// Keep lifecycle notifications on their owning event buses.
 pub(crate) fn route<'a>(core: &'a Arc<Core>, name: &'a str) -> (&'a Arc<EventBus>, &'a str) {
     match name {
         INTERNAL_FIBER => (&core.registry_events, HOST_FIBER),
         INTERNAL_REPLACE => (&core.registry_events, HOST_REPLACE),
         INTERNAL_STATUS => (&core.registry_events, HOST_STATUS),
-        INTERNAL_SERVICE => (core.service_events(), HOST_SERVICE),
+        INTERNAL_SERVICE => (core.service_events(), INTERNAL_SERVICE),
         _ => (&core.events, name),
     }
 }
@@ -2928,7 +2927,15 @@ pub(crate) fn emit_status(core: &Arc<Core>, fiber: &Fiber, old: crate::fiber::Fi
 /// observe the event — the same per-group visibility as resolution
 /// itself (upstream dispatches with an equivalent filter).
 pub(crate) fn emit_service(ctx: &Context, name: &str) {
-    emit_service_event(ctx, name, HOST_SERVICE, |ctx| {
+    emit_service_value(ctx, name, HOST_SERVICE);
+}
+
+pub(crate) fn emit_readiness(ctx: &Context, name: &str) {
+    emit_service_value(ctx, name, INTERNAL_SERVICE);
+}
+
+fn emit_service_value(ctx: &Context, name: &str, event: &str) {
+    emit_service_event(ctx, name, event, |ctx| {
         let value = crate::reflect::resolve(&ctx.core, ctx, name)
             .and_then(|slot| slot.get_value())
             .and_then(|value| value.downcast::<Value>().ok());

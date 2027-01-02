@@ -875,6 +875,8 @@ impl Context {
     /// Re-evaluate dependencies in this service's isolation group after an
     /// internal readiness change (for example, a connection recovering).
     /// A changed [`Service::check`] result can start or stop consumers.
+    /// This emits the host's `service` event. Cordis `internal/service`
+    /// announces only provider activation and withdrawal.
     pub fn notify_service(&self, name: &str) {
         crate::reflect::notify(self, &[(name.to_owned(), self.isolate_label(name))]);
     }
@@ -1591,6 +1593,7 @@ impl Core {
         // completion callback to finish installing a child.
         !crate::fiber::executing_op_on_this_thread()
             && !crate::fiber::in_fiber_lifecycle()
+            && !crate::reflect::in_batch(self)
             && !crate::work::in_completion_callback()
             && !self.must_yield()
     }

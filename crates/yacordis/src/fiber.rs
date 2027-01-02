@@ -260,6 +260,29 @@ impl InFlightTask {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PublicationPhase {
+    #[default]
+    Hidden,
+    /// The body returned inside another notification batch.
+    Queued,
+    /// Status listeners can invalidate the execution before any announcement.
+    Activating,
+    /// Service listeners and subscribers are still being notified.
+    Publishing,
+    Published,
+}
+
+impl PublicationPhase {
+    fn pending(self) -> bool {
+        matches!(self, Self::Queued | Self::Activating | Self::Publishing)
+    }
+
+    fn announced(self) -> bool {
+        matches!(self, Self::Publishing | Self::Published)
+    }
+}
+
 pub(crate) struct FiberInner {
     pub state: FiberState,
     /// The raw config source retained for this fiber, after
@@ -291,6 +314,7 @@ pub(crate) struct FiberInner {
     pub claims: crate::provision::Claims,
     /// The execution retains its publications throughout dependent and local cleanup.
     pub provisions: Vec<Arc<ServiceImpl>>,
+    publication: PublicationPhase,
     /// Effects owned by this fiber, disposed in reverse order.
     pub batches: Vec<EffectHandle>,
     /// The effect that installs this fiber into its parent's cascade;
@@ -358,7 +382,12 @@ impl FiberInner {
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        if self.loading || self.unloading || self.disposed || self.validating {
+        if self.loading
+            || self.publication == PublicationPhase::Queued
+            || self.unloading
+            || self.disposed
+            || self.validating
+        {
             return false;
         }
         self.state == FiberState::Active && (self.updating > 0 || !self.dispose_requested)
@@ -375,7 +404,7 @@ impl FiberInner {
         if self.validating {
             return FiberState::Validating;
         }
-        if self.loading {
+        if self.loading || self.publication == PublicationPhase::Queued {
             return FiberState::Loading;
         }
         if self.updating > 0 && self.state == FiberState::Active {
@@ -387,6 +416,7 @@ impl FiberInner {
     fn is_settled(&self) -> bool {
         !self.validating
             && !self.loading
+            && !self.publication.pending()
             && !self.unloading
             && self.updating == 0
             && !(self.dispose_requested && !self.disposed)
@@ -412,7 +442,7 @@ impl FiberInner {
             Some(FiberTransition::Validating)
         } else if self.unloading {
             Some(FiberTransition::Unloading)
-        } else if self.loading {
+        } else if self.loading || self.publication.pending() {
             Some(FiberTransition::Loading)
         } else if self.updating > 0 {
             Some(FiberTransition::Updating)
@@ -1239,6 +1269,7 @@ fn fresh_inner(
         claims: crate::provision::Claims::new(!provides.is_empty()),
         provides,
         provisions: Vec::new(),
+        publication: PublicationPhase::Hidden,
         batches: Vec::new(),
         disposal: None,
         works: Vec::new(),
@@ -1656,7 +1687,7 @@ impl Fiber {
                 .core
                 .get()
                 .and_then(Weak::upgrade)
-                .is_some_and(|c| c.must_yield())
+                .is_some_and(|c| c.must_yield() || crate::reflect::in_batch(&c))
         {
             return self.snapshot();
         }
@@ -1717,7 +1748,7 @@ impl Fiber {
             .core
             .get()
             .and_then(Weak::upgrade)
-            .is_some_and(|c| c.must_yield())
+            .is_some_and(|c| c.must_yield() || crate::reflect::in_batch(&c))
         {
             return self.state() == target;
         }
@@ -2454,19 +2485,20 @@ impl Fiber {
             if let Ok(previous) = inner.deps.try_commit_active() {
                 inner.epoch = inner.deps.committed_epoch();
                 inner.state = FiberState::Active;
-                let provided: Vec<_> = inner
-                    .provisions
-                    .iter()
-                    .map(|binding| (binding.name.clone(), binding.label))
-                    .collect();
+                let queued = crate::reflect::queue_activation(core, self, stamp.generation);
+                let deferred = queued || inner.claims.has_pending_withdrawal();
+                inner.publication = if deferred {
+                    PublicationPhase::Queued
+                } else {
+                    PublicationPhase::Activating
+                };
                 drop(inner);
                 drop(previous);
-                self.notify_waiters();
-                events::emit_status(core, self, FiberState::Loading);
-                if !provided.is_empty() {
-                    crate::reflect::notify_publications(&self.ctx(), &provided);
+                if !deferred {
+                    self.publish(core, stamp.generation);
+                } else if !queued {
+                    self.publish_queued(core, stamp.generation);
                 }
-                drive_ops(self.refresh());
                 return;
             }
         }
@@ -2495,6 +2527,70 @@ impl Fiber {
                 fiber.after_load_rollback(core, error);
             });
         }
+    }
+
+    pub(crate) fn publish_queued(&self, core: &Arc<Core>, generation: u64) {
+        let _activity = FiberActivityGuard::enter(self);
+        let mut inner = self.lock_inner();
+        loop {
+            if inner.load_generation != generation
+                || inner.publication != PublicationPhase::Queued
+                || inner.is_disposing()
+            {
+                return;
+            }
+            // Preserve withdrawal-before-activation without waiting on the
+            // other thread. A listener can invalidate this execution again.
+            let Some(withdrawal) = inner.claims.take_withdrawal(core) else {
+                break;
+            };
+            drop(inner);
+            withdrawal.announce();
+            drop(withdrawal);
+            inner = self.lock_inner();
+        }
+        // A dependency may have entered Unloading since this body returned.
+        let Ok(previous) = inner.deps.try_commit_active() else {
+            drop(inner);
+            drive_ops(self.refresh());
+            return;
+        };
+        inner.publication = PublicationPhase::Activating;
+        drop(inner);
+        drop(previous);
+        self.publish(core, generation);
+    }
+
+    fn publish(&self, core: &Arc<Core>, generation: u64) {
+        self.notify_waiters();
+        events::emit_status(core, self, FiberState::Loading);
+        if self.has_provisions() {
+            // A status listener can dispose or restart this execution.
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.is_ready() || inner.load_generation != generation {
+                return;
+            }
+            inner.publication = PublicationPhase::Publishing;
+            let provided: Vec<_> = inner
+                .provisions
+                .iter()
+                .map(|binding| (binding.name.clone(), binding.label))
+                .collect();
+            drop(inner);
+            crate::reflect::notify_publications(&self.ctx(), &provided);
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.load_generation != generation
+                || inner.is_disposing()
+                || !inner.publication.pending()
+            {
+                return;
+            }
+            inner.publication = PublicationPhase::Published;
+        }
+        self.notify_waiters();
+        drive_ops(self.refresh());
     }
 
     fn after_load_rollback(&self, core: &Arc<Core>, error: Option<ComponentError>) {
@@ -2607,10 +2703,22 @@ impl Fiber {
     }
 
     fn withdraw_services(&self, core: &Arc<Core>) -> Vec<Arc<ServiceImpl>> {
-        let provisions = self.inner.lock().unwrap().provisions.clone();
+        let (provisions, published) = {
+            let mut inner = self.inner.lock().unwrap();
+            (
+                inner.provisions.clone(),
+                std::mem::take(&mut inner.publication).announced(),
+            )
+        };
         let touched = crate::reflect::withdraw_provisions(core, &provisions);
         if !touched.is_empty() {
-            crate::reflect::notify_publications(&self.ctx(), &touched);
+            if published {
+                crate::reflect::notify_withdrawal(core, self, touched);
+            } else {
+                // A status callback could already have installed a consumer.
+                // Release its binding without announcing a phantom withdrawal.
+                crate::reflect::refresh_subscribers(core, &touched);
+            }
         }
         provisions
     }

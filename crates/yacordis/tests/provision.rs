@@ -385,6 +385,48 @@ fn contested_replacement_releases_even_the_common_names() {
 }
 
 #[test]
+fn replacement_releases_pending_claims_before_its_new_service_is_ready() {
+    struct Suspended(mpsc::Sender<()>);
+    impl AsyncComponent for Suspended {
+        fn provides(&self) -> Vec<String> {
+            vec!["new".into()]
+        }
+        fn apply(&self, ctx: Context, config: Value) -> BoxFuture<'static, ComponentResult> {
+            let started = self.0.clone();
+            Box::pin(async move {
+                ctx.set("new", Arc::new(config))?;
+                started.send(()).unwrap();
+                std::future::pending().await
+            })
+        }
+    }
+    let root = Context::new();
+    let old = Arc::new(Provider {
+        names: &["old"],
+        dependencies: Inject::required(&["missing"]),
+    });
+    let owner = root.component_dyn(old.clone(), json!("owner")).unwrap();
+    let waiter = root
+        .component_dyn(provider(&["old"]), json!("waiter"))
+        .unwrap();
+    assert_eq!(waiter.snapshot().conflicts, ["old"]);
+    let (send, started) = mpsc::channel();
+    root.replace_component(old, Arc::new(AsyncAdapter::new(Suspended(send))))
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(owner.state(), FiberState::Loading);
+    assert!(!root.has("new"));
+    assert!(waiter.is_ready());
+    assert_eq!(*root.get::<Value>("old").unwrap(), json!("waiter"));
+    owner.dispose();
+    assert_eq!(
+        owner.settle(Duration::from_secs(3)).state,
+        FiberState::Disposed
+    );
+    assert!(waiter.is_ready());
+}
+
+#[test]
 fn replacement_keeps_the_old_reservation_through_its_last_disposer() {
     let ctx = Context::new();
     let (started_tx, started_rx) = mpsc::channel();
@@ -525,6 +567,48 @@ fn typed_requirements_track_type_changes_while_dynamic_consumers_remain_compatib
 }
 
 #[test]
+fn restored_readiness_invalidates_queued_unloads_for_later_consumers() {
+    let root = Context::new();
+    let (tx, rx) = mpsc::channel();
+    let provider = root
+        .provide(&["count"], move |ctx| {
+            ctx.set_service::<Count>(Arc::new(1))?;
+            tx.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let owner = rx.try_recv().unwrap();
+    let deps = Inject::new().req_service::<Count>();
+    let first = root
+        .inject(deps.clone(), {
+            let owner = owner.clone();
+            move |ctx| {
+                let owner = owner.clone();
+                ctx.effect("restore count", |_| {
+                    Ok(Box::new(move || {
+                        if owner.fiber().is_ready() {
+                            owner.set_service::<Count>(Arc::new(2)).unwrap();
+                        }
+                    }) as Disposer)
+                })?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let second = root.inject(deps, |_| Ok(())).unwrap();
+    let first_signal = first.signal();
+    let second_signal = second.signal();
+    owner.set("count", Arc::new(0u64)).unwrap();
+    assert_eq!(*root.service::<Count>().unwrap(), 2);
+    assert!(first.is_active() && first_signal.is_cancelled());
+    assert!(second.is_active() && !second_signal.is_cancelled());
+    provider.dispose();
+    assert!(second_signal.is_cancelled());
+    assert_eq!(second.state(), FiberState::Pending);
+    root.dispose_all();
+}
+
+#[test]
 fn incompatible_types_for_the_same_name_are_rejected() {
     struct Other;
     impl ServiceSpec for Other {
@@ -535,6 +619,436 @@ fn incompatible_types_for_the_same_name_are_rejected() {
     let deps = Inject::new().req_service::<Count>().req_service::<Other>();
     assert!(ctx.inject(deps, |_| Ok(())).is_err());
     assert!(ctx.installed_components().is_empty());
+}
+
+#[test]
+fn nested_publications_wait_for_the_outer_batch_and_run_in_fifo_order() {
+    let root = Context::new();
+    let other = Context::new();
+    let old = root
+        .component_dyn(provider(&["old"]), json!("old"))
+        .unwrap();
+    let (send, observed) = mpsc::channel();
+    root.on("internal/service", move |_, args| {
+        send.send(args.clone()).unwrap();
+        None
+    })
+    .unwrap();
+    let (state, seen) = mpsc::channel();
+    let waiting = root.inject(Inject::required(&["a"]), |_| Ok(())).unwrap();
+    let watcher = waiting.clone();
+    let host = root.clone();
+    root.inject(Inject::required(&["start"]), move |_| {
+        let first = host.component_dyn(provider(&["a"]), json!("first"))?;
+        let second = host.component_dyn(provider(&["b"]), json!("second"))?;
+        let late = host.inject(Inject::required(&["a"]), |_| Ok(()))?;
+        let independent = other.component_dyn(provider(&["a"]), json!("other"))?;
+        old.dispose();
+        state
+            .send((
+                first.snapshot(),
+                second.state(),
+                first.is_ready(),
+                host.has("a"),
+                watcher.state(),
+                late.state(),
+                independent.state(),
+                first,
+                late,
+            ))
+            .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let host = root.clone();
+    root.inject(Inject::required(&["a"]), move |_| {
+        host.component_dyn(provider(&["c"]), json!("third"))?;
+        Ok(())
+    })
+    .unwrap();
+    root.component_dyn(provider(&["start"]), json!("start"))
+        .unwrap();
+    let (snap, second, ready, visible, early_state, late_state, isolated, first, late) =
+        seen.try_recv().unwrap();
+    assert_eq!(snap.state, FiberState::Loading);
+    assert!(!snap.is_settled() && !ready && !visible);
+    assert_eq!(second, FiberState::Loading);
+    assert_eq!(
+        (early_state, late_state),
+        (FiberState::Pending, FiberState::Pending)
+    );
+    assert_eq!(isolated, FiberState::Active);
+    assert!(first.is_active() && waiting.is_active() && late.is_active());
+    assert_eq!(
+        observed.try_iter().collect::<Vec<_>>(),
+        [
+            json!(["start", "start"]),
+            json!(["a", "first"]),
+            json!(["b", "second"]),
+            json!(["old", null]),
+            json!(["c", "third"]),
+        ]
+    );
+    root.dispose_all();
+}
+
+fn observe_data(root: &Context) -> mpsc::Receiver<(&'static str, Value)> {
+    let (log, events) = mpsc::channel();
+    let host_log = log.clone();
+    root.on("internal/service", move |_, args| {
+        if args[0] == "data" {
+            log.send(("service", args[1].clone())).unwrap();
+        }
+        None
+    })
+    .unwrap();
+    root.service_events()
+        .on("publication", move |ctx, args| {
+            if args[0] == "data" {
+                let current = ctx
+                    .get::<Value>("data")
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                host_log.send(("publication", current)).unwrap();
+            }
+            None
+        })
+        .unwrap();
+    events
+}
+
+fn pause_after_withdrawals(root: Context, owners: Vec<FiberHandle>) -> impl FnOnce() {
+    let timeout = Duration::from_secs(5);
+    let (pause, paused) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    // A manual notification opens a batch without holding a synchronous
+    // installation open. The other thread can return from component_dyn.
+    root.service_events()
+        .once("service", move |_, _| {
+            for owner in &owners {
+                owner.dispose();
+                assert_eq!(owner.state(), FiberState::Disposed);
+            }
+            pause.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(timeout * 2).unwrap();
+            None
+        })
+        .unwrap();
+    let (finish, drained) = mpsc::channel();
+    std::thread::spawn(move || {
+        root.notify_service("start");
+        finish.send(()).unwrap();
+    });
+    paused.recv_timeout(timeout).unwrap();
+    move || {
+        resume.send(()).unwrap();
+        drained.recv_timeout(timeout).unwrap();
+    }
+}
+
+#[test]
+fn cross_thread_service_name_handoff_orders_withdrawal_before_the_new_owner() {
+    let timeout = Duration::from_secs(5);
+    let root = Context::new();
+    let scope = root.isolate("data");
+    let old = scope
+        .component_dyn(provider(&["data"]), json!("old"))
+        .unwrap();
+    let old_id = old.id();
+    let old_binding = scope.bind_service("data").unwrap();
+    let events = observe_data(&scope);
+    let (bind, seen) = mpsc::channel();
+    let consumer = scope
+        .inject(Inject::required(&["data"]), move |ctx| {
+            bind.send((*ctx.get::<Value>("data").unwrap()).clone())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen.try_recv().unwrap(), json!("old"));
+    let resume = pause_after_withdrawals(root.clone(), vec![old]);
+    assert_eq!(consumer.state(), FiberState::Pending);
+    assert!(!old_binding.is_current());
+
+    let other = root
+        .component_dyn(provider(&["data"]), json!("other"))
+        .unwrap();
+    assert!(other.is_ready());
+    assert!(events.try_recv().is_err() && seen.try_recv().is_err());
+    let host = scope.clone();
+    let (install, installed) = mpsc::channel();
+    std::thread::spawn(move || {
+        install
+            .send(host.component_dyn(provider(&["data"]), json!("new")))
+            .unwrap();
+    });
+    let new = installed.recv_timeout(timeout).unwrap().unwrap();
+    assert_ne!(new.id(), old_id);
+    assert!(new.is_ready() && consumer.is_active());
+    let binding = scope.bind_service("data").unwrap();
+    let before = events.try_iter().collect::<Vec<_>>();
+    resume();
+    assert_eq!(
+        (before, events.try_iter().collect::<Vec<_>>()),
+        (
+            vec![
+                ("service", Value::Null),
+                ("publication", Value::Null),
+                ("service", json!("new")),
+                ("publication", json!("new")),
+            ],
+            Vec::new()
+        )
+    );
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [json!("new")]);
+    assert_eq!(*binding.get::<Value>().unwrap(), json!("new"));
+    assert_eq!(*root.get::<Value>("data").unwrap(), json!("other"));
+    new.dispose();
+    assert_eq!(consumer.state(), FiberState::Pending);
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [("service", Value::Null), ("publication", Value::Null)]
+    );
+    assert!(other.is_ready());
+    root.dispose_all();
+}
+
+#[test]
+fn cross_thread_handoff_claims_each_previous_batch_once_and_leaves_later_entries_alone() {
+    let root = Context::new();
+    let pair = root
+        .component_dyn(provider(&["a", "b"]), json!("pair"))
+        .unwrap();
+    let single = root
+        .component_dyn(provider(&["c"]), json!("single"))
+        .unwrap();
+    let (record, events) = mpsc::channel();
+    root.on("internal/service", move |_, args| {
+        record.send(args.clone()).unwrap();
+        None
+    })
+    .unwrap();
+    let resume_old = pause_after_withdrawals(root.clone(), vec![pair, single]);
+    let new = root
+        .component_dyn(provider(&["b", "c", "a"]), json!("all"))
+        .unwrap();
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [
+            json!(["a", null]),
+            json!(["b", null]),
+            json!(["c", null]),
+            json!(["b", "all"]),
+            json!(["c", "all"]),
+            json!(["a", "all"]),
+        ]
+    );
+    let resume_new = pause_after_withdrawals(root.clone(), vec![new]);
+    resume_old();
+    assert!(events.try_recv().is_err());
+    resume_new();
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [json!(["b", null]), json!(["c", null]), json!(["a", null]),]
+    );
+    root.dispose_all();
+}
+
+#[test]
+fn queued_publication_can_be_invalidated_before_it_becomes_visible() {
+    for dispose_self in [false, true] {
+        let root = Context::new();
+        let dep = root
+            .component_dyn(provider(&["dep"]), json!("dep"))
+            .unwrap();
+        let (tx, events) = mpsc::channel();
+        root.on("internal/service", move |_, args| {
+            if args[0] == "a" {
+                tx.send(args.clone()).unwrap();
+            }
+            None
+        })
+        .unwrap();
+        let (send, recv) = mpsc::channel();
+        let host = root.clone();
+        root.inject(Inject::required(&["start"]), move |_| {
+            let item = host.component_dyn(
+                Arc::new(Provider {
+                    names: &["a"],
+                    dependencies: Inject::required(&["dep"]),
+                }),
+                json!("test"),
+            )?;
+            let signal = item.signal();
+            if dispose_self {
+                item.dispose();
+            } else {
+                dep.dispose();
+            }
+            send.send((item, signal)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        root.component_dyn(provider(&["start"]), json!("start"))
+            .unwrap();
+        let (item, signal) = recv.try_recv().unwrap();
+        assert!(signal.is_cancelled());
+        assert_eq!(
+            item.state(),
+            if dispose_self {
+                FiberState::Disposed
+            } else {
+                FiberState::Pending
+            }
+        );
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), Vec::<Value>::new());
+        root.dispose_all();
+    }
+}
+
+#[test]
+fn publication_announces_all_names_before_a_new_consumer_can_subscribe() {
+    let root = Context::new();
+    let (record, events) = mpsc::channel();
+    let host = record.clone();
+    root.on("internal/service", move |_, args| {
+        host.send(args.clone()).unwrap();
+        None
+    })
+    .unwrap();
+    let consumer = root
+        .inject(Inject::required(&["a"]), move |ctx| {
+            let record = record.clone();
+            ctx.on("internal/service", move |_, _| {
+                record.send(json!("late listener")).unwrap();
+                None
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    root.component_dyn(provider(&["a", "b"]), json!("live"))
+        .unwrap();
+    assert!(consumer.is_active());
+    let mut published = events.try_iter().collect::<Vec<_>>();
+    published.sort_by_key(Value::to_string);
+    assert_eq!(published, [json!(["a", "live"]), json!(["b", "live"])]);
+}
+
+#[test]
+fn notification_checks_all_subscribers_before_loading_the_first() {
+    #[derive(Default)]
+    struct Ready {
+        enabled: AtomicBool,
+        checked: Mutex<std::collections::HashSet<u64>>,
+    }
+    impl ServiceSpec for Ready {
+        const NAME: &'static str = "ready";
+        type Value = Self;
+    }
+    impl Service for Ready {
+        fn check(&self, caller: &Context) -> bool {
+            if !self.enabled.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.checked
+                .lock()
+                .unwrap()
+                .insert(caller.fiber().id().unwrap());
+            true
+        }
+    }
+    let root = Context::new();
+    let ready = Arc::new(Ready::default());
+    root.register_service(ready.clone(), Value::Null).unwrap();
+    let (send, seen) = mpsc::channel();
+    for _ in 0..2 {
+        let ready = ready.clone();
+        let send = send.clone();
+        root.inject(Inject::required(&["ready"]), move |_| {
+            send.send(ready.checked.lock().unwrap().len()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
+    ready.enabled.store(true, Ordering::SeqCst);
+    root.notify_service("ready");
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [2, 2]);
+}
+
+#[test]
+fn loading_cannot_publish_after_a_checked_provider_enters_unloading() {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    struct Barrier {
+        armed: AtomicBool,
+        dispose: mpsc::Sender<()>,
+        unloading: Mutex<mpsc::Receiver<()>>,
+    }
+    impl ServiceSpec for Barrier {
+        const NAME: &'static str = "barrier";
+        type Value = Self;
+    }
+    impl Service for Barrier {
+        fn check(&self, _: &Context) -> bool {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.dispose.send(()).unwrap();
+                self.unloading
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(TIMEOUT)
+                    .unwrap();
+            }
+            true
+        }
+    }
+    let root = Context::new();
+    let owner = root.component_dyn(provider(&["a"]), json!("live")).unwrap();
+    let id = owner.id().unwrap();
+    let (dispose, requested) = mpsc::channel();
+    let (entered, unloading) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let (published, events) = mpsc::channel();
+    root.on("internal/status", move |_, args| {
+        if args[0]["id"] == id && args[0]["state"] == "unloading" {
+            entered.send(()).unwrap();
+            resume.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+        }
+        None
+    })
+    .unwrap();
+    root.on("internal/service", move |_, args| {
+        if args[0] == "b" {
+            published.send(args.clone()).unwrap();
+        }
+        None
+    })
+    .unwrap();
+    let barrier = Arc::new(Barrier {
+        armed: AtomicBool::new(false),
+        dispose,
+        unloading: Mutex::new(unloading),
+    });
+    root.register_service(barrier.clone(), Value::Null).unwrap();
+    let worker = std::thread::spawn(move || {
+        requested.recv_timeout(TIMEOUT).unwrap();
+        owner.dispose()
+    });
+    let consumer = root
+        .inject_provide(Inject::required(&["a", "barrier"]), &["b"], move |ctx| {
+            ctx.set("b", Arc::new(json!("transient")))?;
+            // The final readiness pass has examined a when it reaches barrier.
+            barrier.armed.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    let state = consumer.state();
+    release.send(()).unwrap();
+    assert!(worker.join().unwrap());
+    assert_eq!(state, FiberState::Pending);
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), Vec::<Value>::new());
+    assert_eq!(consumer.snapshot().missing, ["a"]);
 }
 
 #[test]

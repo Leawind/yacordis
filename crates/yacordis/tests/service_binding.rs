@@ -128,6 +128,13 @@ fn active_rewrites_invalidate_only_local_bindings_without_notifying_injectors() 
         })
         .unwrap();
     let (notify, notifications) = mpsc::channel();
+    let (ready, transitions) = mpsc::channel();
+    group
+        .on("internal/service", move |_, args| {
+            ready.send(args.clone()).unwrap();
+            None
+        })
+        .unwrap();
     group
         .service_events()
         .on("service", move |_, args| {
@@ -154,9 +161,14 @@ fn active_rewrites_invalidate_only_local_bindings_without_notifying_injectors() 
     }
     group.notify_service("tool");
     assert_eq!(notifications.try_recv().unwrap(), json!(["tool", null]));
+    assert!(transitions.try_recv().is_err());
     assert!(observed.try_recv().is_err());
     consumer.dispose();
     owner.dispose();
+    assert_eq!(
+        transitions.try_iter().collect::<Vec<_>>(),
+        [json!(["tool", null])]
+    );
     assert!(observed.try_recv().unwrap().1.is_none());
     assert!(global.try_recv().is_err());
 }

@@ -41,9 +41,67 @@ type Candidates = BTreeMap<u64, Weak<Fiber>>;
 pub(crate) struct Table {
     owners: HashMap<ServiceKey, (u64, Arc<str>)>,
     waiters: HashMap<ServiceKey, Candidates>,
+    // A queued notification can outlive the reservation. Only the queue
+    // owns the record, so the index cannot keep an old provider alive.
+    withdrawals: HashMap<ServiceKey, Weak<Withdrawal>>,
+}
+
+pub(crate) struct Withdrawal {
+    pub owner: Arc<Fiber>,
+    pub touched: Vec<(String, IsolateLabel)>,
+}
+
+impl Withdrawal {
+    pub(crate) fn enqueue(
+        core: &Core,
+        owner: &Fiber,
+        touched: Vec<(String, IsolateLabel)>,
+    ) -> Arc<Self> {
+        let notification = Arc::new(Self {
+            owner: owner.strong(),
+            touched,
+        });
+        let mut inner = owner.inner.lock().unwrap();
+        let mut table = core.claims.lock().unwrap();
+        for (name, label) in &notification.touched {
+            let lookup = ServiceLookup(name, *label);
+            let (key, _) = table
+                .owners
+                .get_key_value(&lookup as &dyn ServiceKeyRef)
+                .expect("withdrawal precedes reservation release");
+            let key = key.clone();
+            table.withdrawals.insert(key, Arc::downgrade(&notification));
+        }
+        inner.claims.withdrawal_cursor = 0;
+        notification
+    }
+
+    /// Either the original batch or a successor claims the entire notification.
+    /// An old queue entry must never consume a later withdrawal of the same name.
+    pub(crate) fn claim(&self, core: &Core) -> bool {
+        let mut table = core.claims.lock().unwrap();
+        let (name, label) = &self.touched[0];
+        let key = ServiceLookup(name, *label);
+        if !table
+            .withdrawals
+            .get(&key as &dyn ServiceKeyRef)
+            .is_some_and(|pending| std::ptr::eq(pending.as_ptr(), self))
+        {
+            return false;
+        }
+        table.remove_withdrawal(self);
+        true
+    }
 }
 
 impl Table {
+    fn remove_withdrawal(&mut self, withdrawal: &Withdrawal) {
+        for (name, label) in &withdrawal.touched {
+            let key = ServiceLookup(name, *label);
+            self.withdrawals.remove(&key as &dyn ServiceKeyRef);
+        }
+    }
+
     pub(crate) fn owner(&self, key: &ServiceKey) -> Option<u64> {
         self.owners.get(key).map(|(id, _)| *id)
     }
@@ -76,6 +134,9 @@ pub(crate) struct Claims {
     keys: Vec<ServiceKey>,
     granted: bool,
     dirty: bool,
+    // Resume the scan after each callback. A single provider may take over
+    // names from several earlier providers in the same activation.
+    withdrawal_cursor: usize,
 }
 
 impl Claims {
@@ -84,6 +145,7 @@ impl Claims {
             keys: Vec::new(),
             granted: !has_names,
             dirty: has_names,
+            withdrawal_cursor: 0,
         }
     }
 
@@ -98,6 +160,25 @@ impl Claims {
     pub(crate) fn granted_keys(&self) -> &[ServiceKey] {
         debug_assert!(self.granted());
         &self.keys
+    }
+
+    pub(crate) fn has_pending_withdrawal(&self) -> bool {
+        self.withdrawal_cursor < self.keys.len()
+    }
+
+    pub(crate) fn take_withdrawal(&mut self, core: &Core) -> Option<Arc<Withdrawal>> {
+        if !self.has_pending_withdrawal() {
+            return None;
+        }
+        let mut table = core.claims.lock().unwrap();
+        while let Some(key) = self.keys.get(self.withdrawal_cursor) {
+            self.withdrawal_cursor += 1;
+            if let Some(record) = table.withdrawals.get(key).and_then(Weak::upgrade) {
+                table.remove_withdrawal(&record);
+                return Some(record);
+            }
+        }
+        None
     }
 
     pub(crate) fn conflicts(&self, fiber: &Fiber) -> Vec<String> {
@@ -181,10 +262,18 @@ pub(crate) fn reconcile(core: &Arc<Core>, fiber: &Fiber) -> bool {
                     .insert(fiber.id, weak.clone());
             }
         }
+        let withdrawal_cursor = if granted && !table.withdrawals.is_empty() {
+            keys.iter()
+                .position(|key| table.withdrawals.contains_key(key))
+                .unwrap_or(keys.len())
+        } else {
+            keys.len()
+        };
         inner.claims = Claims {
             keys,
             granted,
             dirty: false,
+            withdrawal_cursor,
         };
         granted && !inner.disposed
     };
