@@ -6,10 +6,12 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{self, Arc};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread::{self, Thread};
-use std::time::{Duration, Instant};
+
+mod signal;
+pub(crate) use signal::AsyncSignal;
 
 /// Heap-allocated, pinned, `Send` future used across erased trait boundaries
 /// (`Component`, `EventBus`, `Service`, `WorkExecutor`).
@@ -58,127 +60,6 @@ impl<'a, T> MaybeAsync<'a, T> {
         match self {
             Self::Ready(value) => Box::pin(async move { value }),
             Self::Pending(fut) => fut,
-        }
-    }
-}
-
-struct SignalState {
-    generation: u64,
-    wakers: Vec<Waker>,
-}
-
-/// Generation-based notification primitive supporting both blocking
-/// (`Condvar`) and non-blocking async (`Waker`) waiters without lost wakeups
-/// or lock-order inversions.
-pub(crate) struct AsyncSignal {
-    state: Mutex<SignalState>,
-    cv: Condvar,
-}
-
-impl Default for AsyncSignal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AsyncSignal {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: Mutex::new(SignalState {
-                generation: 0,
-                wakers: Vec::new(),
-            }),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// Wake all synchronous and asynchronous waiters.
-    pub(crate) fn notify_all(&self) {
-        let wakers = {
-            let mut state = self.state.lock().unwrap();
-            state.generation = state.generation.wrapping_add(1);
-            self.cv.notify_all();
-            std::mem::take(&mut state.wakers)
-        };
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-
-    /// Block until `check()` returns `Some(value)` or `timeout` elapses.
-    /// `check` is never invoked while holding `AsyncSignal`'s internal lock.
-    pub(crate) fn wait_sync_until<R>(
-        &self,
-        mut check: impl FnMut() -> Option<R>,
-        timeout: Duration,
-    ) -> Option<R> {
-        if let Some(value) = check() {
-            return Some(value);
-        }
-        let started = Instant::now();
-        loop {
-            let gen_before = self.state.lock().unwrap().generation;
-            if let Some(value) = check() {
-                return Some(value);
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
-                return None;
-            }
-            let remaining = timeout
-                .saturating_sub(elapsed)
-                .min(Duration::from_secs(3600));
-            let state = self.state.lock().unwrap();
-            if state.generation != gen_before {
-                continue;
-            }
-            let (_guard, _) = self.cv.wait_timeout(state, remaining).unwrap();
-        }
-    }
-
-    /// Asynchronously wait until `check()` returns `Some(value)`.
-    /// `check` is never invoked while holding `AsyncSignal`'s internal lock.
-    pub(crate) fn wait_async_until<'a, F, R>(&'a self, check: F) -> WaitSignal<'a, F>
-    where
-        F: FnMut() -> Option<R> + Unpin,
-    {
-        WaitSignal {
-            signal: self,
-            check,
-        }
-    }
-}
-
-pub(crate) struct WaitSignal<'a, F> {
-    signal: &'a AsyncSignal,
-    check: F,
-}
-
-impl<F, R> Future for WaitSignal<'_, F>
-where
-    F: FnMut() -> Option<R> + Unpin,
-{
-    type Output = R;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        loop {
-            let gen_before = self.signal.state.lock().unwrap().generation;
-            if let Some(value) = (self.check)() {
-                return Poll::Ready(value);
-            }
-            let mut state = self.signal.state.lock().unwrap();
-            if state.generation != gen_before {
-                continue;
-            }
-            let waker = cx.waker();
-            if !state
-                .wakers
-                .iter()
-                .any(|existing| existing.will_wake(waker))
-            {
-                state.wakers.push(waker.clone());
-            }
-            return Poll::Pending;
         }
     }
 }

@@ -961,9 +961,8 @@ pub(crate) struct Fiber {
     /// Serializes top-level lifecycle calls across threads (reload/update/
     /// restart/dispose). Re-entrant on the owning thread.
     lifecycle: LifecycleGate,
-    /// Wakes both synchronous (`settle`) and asynchronous (`settled().await`)
-    /// waiters when a lifecycle phase ends or disposal completes.
-    settle_signal: AsyncSignal,
+    /// Waiters can retain the signal without owning the execution or its resources.
+    settle_signal: OnceLock<Arc<AsyncSignal>>,
     /// The isolation group map this fiber was installed under.
     pub(crate) isolate: IsolateMap,
     /// Lazily-allocated intercept table for JSON and typed service overrides.
@@ -1143,7 +1142,7 @@ impl Drop for UpdateGuard {
             }
         };
         if !should_dispose {
-            self.fiber.settle_signal.notify_all();
+            self.fiber.notify_waiters();
         } else if let Some(core) = self.fiber.core.get().and_then(Weak::upgrade) {
             if core.must_yield() {
                 let fiber = Arc::clone(&self.fiber);
@@ -1379,6 +1378,9 @@ impl Drop for Fiber {
         self.committed.store(None);
         // A whole context can go away without an explicit dispose.
         let inner = self.inner.get_mut().unwrap();
+        if let Some(signal) = inner.signal.take() {
+            signal.cancel();
+        }
         if let Some(owner) = inner.owner.take() {
             owner.unbind(self.id, inner.component_generation);
         }
@@ -1401,6 +1403,7 @@ impl Drop for Fiber {
             }
         }
         LIVE_FIBERS.fetch_sub(1, Ordering::Relaxed);
+        self.notify_waiters();
     }
 }
 
@@ -1433,7 +1436,7 @@ impl Fiber {
             schedule: Mutex::new(ScheduleState::default()),
             scheduling: AtomicBool::new(false),
             lifecycle: LifecycleGate::new(),
-            settle_signal: AsyncSignal::new(),
+            settle_signal: OnceLock::new(),
             isolate: IsolateMap::default(),
             intercepts: OnceLock::new(),
             events: OnceLock::new(),
@@ -1487,7 +1490,7 @@ impl Fiber {
             schedule: Mutex::new(ScheduleState::default()),
             scheduling: AtomicBool::new(false),
             lifecycle: LifecycleGate::new(),
-            settle_signal: AsyncSignal::new(),
+            settle_signal: OnceLock::new(),
             isolate,
             intercepts: OnceLock::new(),
             events: OnceLock::new(),
@@ -1651,6 +1654,22 @@ impl Fiber {
         self.inner.lock().unwrap().snapshot(self)
     }
 
+    fn wait_signal(&self) -> &Arc<AsyncSignal> {
+        if let Some(signal) = self.settle_signal.get() {
+            return signal;
+        }
+        // Serialize first registration with state publication. Either the
+        // notifier sees this signal or the waiter's first check sees its state.
+        let _inner = self.inner.lock().unwrap();
+        self.settle_signal.get_or_init(Default::default)
+    }
+
+    fn notify_waiters(&self) {
+        if let Some(signal) = self.settle_signal.get() {
+            signal.notify_all();
+        }
+    }
+
     /// Wait until this fiber's in-flight load, unload or disposal finishes,
     /// or `timeout` elapses, then return its snapshot. A pending fiber is
     /// already settled. Called from this fiber's own lifecycle thread or an
@@ -1674,7 +1693,7 @@ impl Fiber {
         {
             return self.snapshot();
         }
-        self.settle_signal
+        self.wait_signal()
             .wait_sync_until(
                 || {
                     let inner = self.inner.lock().unwrap();
@@ -1696,11 +1715,14 @@ impl Fiber {
         self: &Arc<Fiber>,
         generation: Option<u64>,
     ) -> BoxFuture<'static, FiberSnapshot> {
-        let fiber = Arc::clone(self);
+        let fiber = Arc::downgrade(self);
+        let signal = self.wait_signal().clone();
         Box::pin(async move {
-            fiber
-                .settle_signal
+            signal
                 .wait_async_until(|| {
+                    let Some(fiber) = fiber.upgrade() else {
+                        return Some(FiberSnapshot::disposed());
+                    };
                     let inner = fiber.inner.lock().unwrap();
                     (inner.is_settled()
                         || generation.is_some_and(|g| g != inner.component_generation))
@@ -1710,9 +1732,20 @@ impl Fiber {
         })
     }
 
-    /// Wait until this fiber's visible state equals `target`, or `timeout`
-    /// elapses.
-    pub(crate) fn wait_for(&self, target: FiberState, timeout: Duration) -> bool {
+    // Disposal is terminal even when an operation still holds the allocation.
+    fn wait_for_result(fiber: &Weak<Fiber>, target: FiberState) -> Option<bool> {
+        let state = fiber.upgrade().map_or(FiberState::Disposed, |f| f.state());
+        if state == target {
+            Some(true)
+        } else if state == FiberState::Disposed {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Wait until the fiber reaches `target`, is disposed, or times out.
+    pub(crate) fn wait_for(self: Arc<Self>, target: FiberState, timeout: Duration) -> bool {
         if self
             .core
             .get()
@@ -1721,9 +1754,12 @@ impl Fiber {
         {
             return self.state() == target;
         }
-        self.settle_signal
-            .wait_sync_until(|| (self.state() == target).then_some(()), timeout)
-            .is_some()
+        let fiber = Arc::downgrade(&self);
+        let signal = self.wait_signal().clone();
+        drop(self);
+        signal
+            .wait_sync_until(|| Self::wait_for_result(&fiber, target), timeout)
+            .unwrap_or(false)
     }
 
     /// Non-blocking async counterpart of [`Fiber::wait_for`].
@@ -1731,20 +1767,11 @@ impl Fiber {
         self: &Arc<Fiber>,
         target: FiberState,
     ) -> BoxFuture<'static, bool> {
-        let fiber = Arc::clone(self);
+        let fiber = Arc::downgrade(self);
+        let signal = self.wait_signal().clone();
         Box::pin(async move {
-            fiber
-                .settle_signal
-                .wait_async_until(|| {
-                    let state = fiber.state();
-                    if state == target {
-                        Some(true)
-                    } else if state == FiberState::Disposed {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                })
+            signal
+                .wait_async_until(|| Self::wait_for_result(&fiber, target))
                 .await
         })
     }
@@ -1771,7 +1798,7 @@ impl Fiber {
             }
         };
         if cleared {
-            self.settle_signal.notify_all();
+            self.notify_waiters();
         }
     }
 
@@ -1940,7 +1967,7 @@ impl Fiber {
         };
         drop(deferred);
         if let Some(old) = old_state {
-            self.settle_signal.notify_all();
+            self.notify_waiters();
             events::emit_status(core, self, old);
         }
         self.clear_rechecking();
@@ -2197,7 +2224,7 @@ impl Fiber {
         if let Some(prev) = prev {
             prev.abort();
         }
-        self.settle_signal.notify_all();
+        self.notify_waiters();
         if old_state != FiberState::Validating {
             events::emit_status(core, self, old_state);
         }
@@ -2479,7 +2506,7 @@ impl Fiber {
                     .collect();
                 drop(inner);
                 drop(previous);
-                self.settle_signal.notify_all();
+                self.notify_waiters();
                 events::emit_status(core, self, FiberState::Loading);
                 if !provided.is_empty() {
                     crate::reflect::notify_publications(&self.ctx(), &provided);
@@ -2586,7 +2613,7 @@ impl Fiber {
             }
             (std::mem::take(&mut inner.batches), old)
         };
-        self.settle_signal.notify_all();
+        self.notify_waiters();
         if old_state != FiberState::Unloading {
             events::emit_status(core, self, old_state);
         }
@@ -2756,7 +2783,7 @@ impl Fiber {
             result
         };
         crate::provision::reconcile(core, self);
-        self.settle_signal.notify_all();
+        self.notify_waiters();
         if old_state != new_state {
             events::emit_status(core, self, old_state);
         }
@@ -2792,7 +2819,7 @@ impl Fiber {
         if let Some(task) = load {
             task.abort();
         }
-        self.settle_signal.notify_all();
+        self.notify_waiters();
         Some(deferred)
     }
 
@@ -2898,7 +2925,7 @@ impl Fiber {
                 std::mem::take(&mut inner.batches),
             )
         };
-        self.settle_signal.notify_all();
+        self.notify_waiters();
         if old_state != FiberState::Unloading {
             events::emit_status(core, self, old_state);
         }
@@ -2964,7 +2991,7 @@ impl Fiber {
         if inner.state == FiberState::Failed {
             inner.state = FiberState::Pending;
             drop(inner);
-            self.settle_signal.notify_all();
+            self.notify_waiters();
             events::emit_status(core, self, FiberState::Failed);
         }
         Ok(RestartAction::Activate)
@@ -2982,7 +3009,7 @@ impl Fiber {
             inner.state = FiberState::Active;
             inner.epoch = Some(Vec::new());
             drop(inner);
-            self.settle_signal.notify_all();
+            self.notify_waiters();
             return Ok(());
         }
         self.reconcile_after_unload(core);
@@ -3085,7 +3112,7 @@ impl Fiber {
         };
         drop(deferred);
         if let Some(old) = old_state {
-            self.settle_signal.notify_all();
+            self.notify_waiters();
             events::emit_status(core, self, old);
         }
         self.clear_rechecking();
@@ -3134,7 +3161,7 @@ impl Fiber {
             (was_validating, action)
         };
         if was_validating {
-            self.settle_signal.notify_all();
+            self.notify_waiters();
             events::emit_status(&self.ctx().core, self, FiberState::Validating);
         }
         Ok(action)
@@ -3268,7 +3295,7 @@ impl Fiber {
             if !need_wait {
                 return Ok(());
             }
-            self.settle_signal
+            self.wait_signal()
                 .wait_async_until(|| {
                     let inner = self.inner.lock().unwrap();
                     (inner.is_dispose_requested()
@@ -3590,7 +3617,7 @@ impl Fiber {
                 inner.config_revision,
             )
         };
-        self.settle_signal.notify_all();
+        self.notify_waiters();
         if let Some(task) = validation {
             task.abort();
         }
@@ -3633,7 +3660,7 @@ impl Fiber {
                     }
                     if loading {
                         fiber
-                            .settle_signal
+                            .wait_signal()
                             .wait_async_until(|| {
                                 let inner = fiber.inner.lock().unwrap();
                                 (!inner.loading && !inner.unloading).then_some(())

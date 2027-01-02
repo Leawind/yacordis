@@ -16,6 +16,7 @@ yacordis-macros = { path = "../yacordis-macros", version = "0.3.1" }
 
 [dev-dependencies]
 criterion = { workspace = true }
+loom = "0.7"
 
 [[bench]]
 name = "core_bench"

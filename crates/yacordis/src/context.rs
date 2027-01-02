@@ -1724,8 +1724,16 @@ impl FiberHandle {
         self.fiber.upgrade()
     }
 
-    fn require(&self, action: &'static str) -> Result<Arc<Fiber>, CordisError> {
-        self.upgrade().ok_or(CordisError::InactiveContext {
+    // Another reader can hold the allocation past the last Context. Pin the
+    // runtime before a lifecycle operation constructs any callback contexts.
+    fn target(&self) -> Option<(Arc<Fiber>, Arc<Core>)> {
+        let fiber = self.upgrade()?;
+        let core = fiber.core.get()?.upgrade()?;
+        Some((fiber, core))
+    }
+
+    fn require(&self, action: &'static str) -> Result<(Arc<Fiber>, Arc<Core>), CordisError> {
+        self.target().ok_or(CordisError::InactiveContext {
             action,
             fiber: None,
         })
@@ -1767,8 +1775,8 @@ impl FiberHandle {
 
     /// Cancellation token for the current execution of this fiber,
     /// cancelled as soon as the fiber starts unloading (or fails and rolls
-    /// back). Returns an already-cancelled token when the fiber is not
-    /// live.
+    /// back). Dropping the fiber with its runtime also cancels the token.
+    /// Returns an already-cancelled token when the fiber is not live.
     pub fn signal(&self) -> crate::work::CancellationToken {
         let Some(fiber) = self.upgrade() else {
             return crate::work::CancellationToken::cancelled();
@@ -1864,7 +1872,10 @@ impl FiberHandle {
         self.upgrade().map(|f| f.is_disposed()).unwrap_or(true)
     }
 
-    /// Block until the fiber reaches `state`, or `false` on timeout.
+    /// Return `true` when the fiber reaches `state`. Return `false` on timeout
+    /// or when the fiber is disposed while waiting for a different state.
+    /// This wait does not keep the fiber alive. A dropped fiber counts as
+    /// [`FiberState::Disposed`].
     /// The eventually-consistent counterpart of `state()` for use under
     /// concurrent lifecycle activity (sync counterpart of awaiting v4's
     /// fiber `inertia`).
@@ -1899,12 +1910,13 @@ impl FiberHandle {
     /// validated and resolved first; a rejected config is an error and
     /// the fiber keeps its previous config and state.
     pub fn update(&self, config: impl Into<Value>) -> Result<(), CordisError> {
-        let fiber = self.require("update a fiber")?;
+        let (fiber, _core) = self.require("update a fiber")?;
         fiber.update_config(config.into())
     }
 
     /// Non-blocking async counterpart of [`FiberHandle::settle`]: awaits until
     /// all in-flight validation, loading, updating, or unloading finishes.
+    /// If the fiber is dropped, the snapshot reports [`FiberState::Disposed`].
     pub fn settled(&self) -> BoxFuture<'static, FiberSnapshot> {
         match self.upgrade() {
             Some(fiber) => fiber.settled(),
@@ -1912,7 +1924,8 @@ impl FiberHandle {
         }
     }
 
-    /// Non-blocking async counterpart of [`FiberHandle::wait_for`].
+    /// Non-blocking async counterpart of [`FiberHandle::wait_for`], without
+    /// a timeout. Disposal ends the wait even when another state was requested.
     pub fn wait_for_async(&self, state: FiberState) -> BoxFuture<'static, bool> {
         match self.upgrade() {
             Some(fiber) => fiber.wait_for_async(state),
@@ -1927,7 +1940,7 @@ impl FiberHandle {
     ) -> BoxFuture<'static, Result<(), CordisError>> {
         let config = config.into();
         match self.require("update a fiber") {
-            Ok(fiber) => fiber.update_config_async(config),
+            Ok((fiber, _core)) => fiber.update_config_async(config),
             Err(err) => Box::pin(async move { Err(err) }),
         }
     }
@@ -1935,10 +1948,7 @@ impl FiberHandle {
     /// Non-blocking async counterpart of [`FiberHandle::set_inject`].
     pub fn set_inject_async(&self, inject: Inject) -> BoxFuture<'static, Result<(), CordisError>> {
         match self.require("set inject on a fiber") {
-            Ok(fiber) => {
-                let core = fiber.ctx().core;
-                fiber.set_inject_async(&core, inject)
-            }
+            Ok((fiber, core)) => fiber.set_inject_async(&core, inject),
             Err(err) => Box::pin(async move { Err(err) }),
         }
     }
@@ -1946,10 +1956,7 @@ impl FiberHandle {
     /// Non-blocking async counterpart of [`FiberHandle::restart`].
     pub fn restart_async(&self) -> BoxFuture<'static, Result<(), CordisError>> {
         match self.require("restart a fiber") {
-            Ok(fiber) => {
-                let core = fiber.ctx().core;
-                fiber.restart_async(&core)
-            }
+            Ok((fiber, core)) => fiber.restart_async(&core),
             Err(err) => Box::pin(async move { Err(err) }),
         }
     }
@@ -1958,11 +1965,8 @@ impl FiberHandle {
     /// this waiter leaves cleanup running. Concurrent callers wait for the
     /// same teardown and only the first request returns `true`.
     pub fn dispose_async(&self) -> BoxFuture<'static, bool> {
-        match self.upgrade() {
-            Some(fiber) => {
-                let core = fiber.ctx().core;
-                fiber.dispose_async(&core)
-            }
+        match self.target() {
+            Some((fiber, core)) => fiber.dispose_async(&core),
             None => Box::pin(async { false }),
         }
     }
@@ -1975,8 +1979,7 @@ impl FiberHandle {
     /// are available. A failed fiber stays failed; a disposed fiber is
     /// rejected with [`CordisError::InactiveContext`].
     pub fn set_inject(&self, inject: Inject) -> Result<(), CordisError> {
-        let fiber = self.require("set inject on a fiber")?;
-        let core = fiber.ctx().core;
+        let (fiber, core) = self.require("set inject on a fiber")?;
         let result = fiber.set_inject(&core, inject);
         core.quiesce_sync_only();
         result
@@ -1984,8 +1987,7 @@ impl FiberHandle {
 
     /// Stop and start the fiber with the current config.
     pub fn restart(&self) -> Result<(), CordisError> {
-        let fiber = self.require("restart a fiber")?;
-        let core = fiber.ctx().core;
+        let (fiber, core) = self.require("restart a fiber")?;
         let result = fiber.restart(&core);
         core.quiesce_sync_only();
         result
@@ -1999,9 +2001,8 @@ impl FiberHandle {
     /// request was accepted while cleanup continues. Use
     /// [`FiberHandle::dispose_async`] or [`FiberHandle::settled`] for completion.
     pub fn dispose(&self) -> bool {
-        match self.upgrade() {
-            Some(fiber) => {
-                let core = fiber.ctx().core;
+        match self.target() {
+            Some((fiber, core)) => {
                 let disposed = fiber.dispose(&core);
                 core.quiesce_sync_only();
                 disposed

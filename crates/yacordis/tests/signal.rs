@@ -1,7 +1,9 @@
 //! Execution-time cancellation signal (upstream cordis #441/#480) and
 //! work-registration lifecycle interactions.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,6 +11,153 @@ use serde_json::{Value, json};
 use yacordis::prelude::*;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A real executor's waker may own an entire task, including request buffers.
+#[derive(Default)]
+struct Task(AtomicBool);
+
+impl Wake for Task {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn watch_state(
+    fiber: &FiberHandle,
+    target: FiberState,
+) -> impl Fn() -> (bool, Poll<bool>) + 'static {
+    let task = Arc::new(Task::default());
+    let waker = Waker::from(task.clone());
+    let mut wait = fiber.wait_for_async(target);
+    assert!(
+        wait.as_mut()
+            .poll(&mut TaskContext::from_waker(&waker))
+            .is_pending()
+    );
+    let wait = Mutex::new(wait);
+    move || {
+        let woke = task.0.load(Ordering::Acquire);
+        let poll = wait
+            .lock()
+            .unwrap()
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(&waker));
+        (woke, poll)
+    }
+}
+
+#[test]
+fn abandoning_waits_does_not_retain_tasks_until_the_next_transition() {
+    let root = Context::new();
+    let owner = root.provide(&[], |_| Ok(())).unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..64 {
+        let task = Arc::new(Task::default());
+        tasks.push(Arc::downgrade(&task));
+        let mut wait = owner.wait_for_async(FiberState::Disposed);
+        let waker = Waker::from(task);
+        assert!(
+            wait.as_mut()
+                .poll(&mut TaskContext::from_waker(&waker))
+                .is_pending()
+        );
+    }
+    assert!(owner.is_active());
+    assert_eq!(tasks.iter().filter(|t| t.strong_count() != 0).count(), 0);
+}
+
+#[test]
+fn repolling_with_a_new_waker_releases_the_old_task_while_still_pending() {
+    let root = Context::new();
+    let owner = root.provide(&[], |_| Ok(())).unwrap();
+    let mut wait = owner.wait_for_async(FiberState::Disposed);
+    let old = Arc::new(Task::default());
+    let weak = Arc::downgrade(&old);
+    let old = Waker::from(old);
+    assert!(
+        wait.as_mut()
+            .poll(&mut TaskContext::from_waker(&old))
+            .is_pending()
+    );
+    drop(old);
+    let next = Arc::new(Task::default());
+    let waker = Waker::from(next.clone());
+    let mut cx = TaskContext::from_waker(&waker);
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert!(weak.upgrade().is_none());
+    assert!(owner.dispose());
+    assert!(next.0.load(Ordering::Acquire));
+    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(true));
+}
+
+#[test]
+fn moving_and_cancelling_one_waiter_preserves_its_sibling() {
+    let root = Context::new();
+    let owner = root.provide(&[], |_| Ok(())).unwrap();
+    let mut first = owner.wait_for_async(FiberState::Disposed);
+    let mut second = owner.wait_for_async(FiberState::Pending);
+    let shared = Arc::new(Task::default());
+    let waker = Waker::from(shared.clone());
+    let mut cx = TaskContext::from_waker(&waker);
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    let moved = Arc::new(Task::default());
+    let other = Waker::from(moved.clone());
+    assert!(
+        first
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(&other))
+            .is_pending()
+    );
+    drop(first);
+    drop(other);
+    assert_eq!(Arc::strong_count(&moved), 1);
+    assert!(owner.dispose());
+    assert!(shared.0.load(Ordering::Acquire));
+    assert!(!moved.0.load(Ordering::Acquire));
+    assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(false));
+}
+
+#[test]
+fn state_waiters_release_the_fiber_when_the_runtime_goes_away() {
+    let root = Context::new();
+    let owner = root.provide(&[], |_| Ok(())).unwrap();
+    let token = owner.signal();
+    let disposed = watch_state(&owner, FiberState::Disposed);
+    let pending = watch_state(&owner, FiberState::Pending);
+    let mut snapshot = owner.settled();
+    drop(root);
+    assert!(token.is_cancelled());
+    assert_eq!(disposed(), (true, Poll::Ready(true)));
+    assert_eq!(pending(), (true, Poll::Ready(false)));
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    let Poll::Ready(view) = snapshot.as_mut().poll(&mut cx) else {
+        panic!("a dropped runtime cannot make further progress");
+    };
+    assert_eq!(view.state, FiberState::Disposed);
+    assert!(view.is_settled());
+    assert!(owner.name().is_none());
+    assert!(!owner.dispose());
+}
+
+#[test]
+fn disposal_ends_impossible_waits_even_when_an_operation_keeps_the_fiber_alive() {
+    let root = Context::new();
+    let owner = root.provide(&[], |_| Ok(())).unwrap();
+    let _unpolled_restart = owner.restart_async();
+    let mut wait = owner.wait_for_async(FiberState::Pending);
+    assert!(owner.dispose());
+    assert!(owner.name().is_some(), "exercise the live allocation path");
+    assert!(owner.wait_for(FiberState::Disposed, Duration::ZERO));
+    let start = Instant::now();
+    assert!(!owner.wait_for(FiberState::Pending, TIMEOUT * 2));
+    assert!(start.elapsed() < TIMEOUT, "waited for an unreachable state");
+    assert_eq!(
+        wait.as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop())),
+        Poll::Ready(false)
+    );
+}
 
 #[test]
 fn root_is_active_and_non_live_fibers_return_cancelled() {
