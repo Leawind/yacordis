@@ -1510,6 +1510,15 @@ impl Context {
         registry.summaries()
     }
 
+    /// Snapshot the registered fibers across all isolation groups in
+    /// installation order, excluding the root. Handles observe later state
+    /// changes without keeping a component or its runtime alive.
+    pub fn fibers(&self) -> Vec<FiberHandle> {
+        let mut handles = self.core.registry.lock().unwrap().handles();
+        handles.sort_unstable_by_key(|handle| handle.id);
+        handles
+    }
+
     /// Introspection: every currently-provided service, across all
     /// isolation groups (labels are not part of the summary; compare by
     /// owner instead).

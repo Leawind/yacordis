@@ -67,6 +67,40 @@ impl Component for WithSchema {
 }
 
 #[test]
+fn fibers_snapshot_freezes_membership_but_observes_live_state() {
+    let root = Context::new();
+    assert!(root.fibers().is_empty());
+    let pending = root.inject(Inject::required(&["db"]), |_| Ok(())).unwrap();
+    let local = root.isolate("db").provide(&["db"], |_| Ok(())).unwrap();
+    let failed = root
+        .component(
+            |_: &Context, _: &Value| Err(ComponentError::new("failed")),
+            Value::Null,
+        )
+        .unwrap();
+    let snapshot = root.fibers();
+    assert_eq!(
+        snapshot.iter().map(FiberHandle::id).collect::<Vec<_>>(),
+        [pending.id(), local.id(), failed.id()]
+    );
+    assert_eq!(snapshot[0].state(), FiberState::Pending);
+    assert_eq!(snapshot[2].state(), FiberState::Failed);
+    let provider = root.provide(&["db"], |_| Ok(())).unwrap();
+    assert!(snapshot[0].is_active());
+    assert!(snapshot[1].dispose());
+    assert_eq!(snapshot[1].state(), FiberState::Disposed);
+    assert_eq!(
+        root.fibers()
+            .iter()
+            .map(FiberHandle::id)
+            .collect::<Vec<_>>(),
+        [pending.id(), failed.id(), provider.id()]
+    );
+    drop(root);
+    assert!(snapshot.iter().all(|h| h.name().is_none()));
+}
+
+#[test]
 fn snapshot_missing_tracks_partial_withdrawal_in_declaration_order() {
     let ctx = Context::new();
     let provider_b = ctx

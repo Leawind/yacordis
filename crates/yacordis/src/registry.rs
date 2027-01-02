@@ -200,10 +200,20 @@ impl Registry {
             .flat_map(|list| list.values().filter_map(Weak::upgrade))
     }
 
+    fn fibers(&self) -> impl Iterator<Item = &Arc<Fiber>> {
+        self.map.values().flat_map(|members| &members.fibers)
+    }
+
     pub fn all_fibers(&self) -> Vec<Arc<Fiber>> {
-        self.map
-            .values()
-            .flat_map(|members| members.fibers.iter().cloned())
+        self.fibers().cloned().collect()
+    }
+
+    pub fn handles(&self) -> Vec<FiberHandle> {
+        self.fibers()
+            .map(|fiber| FiberHandle {
+                id: fiber.id,
+                fiber: Arc::downgrade(fiber),
+            })
             .collect()
     }
 
