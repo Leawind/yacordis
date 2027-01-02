@@ -1824,21 +1824,21 @@ impl Fiber {
     }
 
     pub(crate) fn push_effect_batch(&self, handle: EffectHandle) {
-        let revert_now = {
+        {
             let mut inner = self.lock_inner();
-            if inner.disposed || inner.unloading {
-                true
-            } else {
-                if self.batches_dirty.swap(false, Ordering::AcqRel) {
-                    inner.batches.retain(|batched| !batched.is_finished());
-                }
-                inner.batches.push(handle.clone());
-                false
+            if inner.is_live() {
+                self.append_effect_batch(&mut inner, handle);
+                return;
             }
-        };
-        if revert_now {
-            handle.dispose();
         }
+        handle.dispose();
+    }
+
+    pub(crate) fn append_effect_batch(&self, inner: &mut FiberInner, handle: EffectHandle) {
+        if self.batches_dirty.swap(false, Ordering::AcqRel) {
+            inner.batches.retain(|batched| !batched.is_finished());
+        }
+        inner.batches.push(handle);
     }
 
     pub(crate) fn prune_finished_batches(&self) {
@@ -2127,6 +2127,11 @@ impl Fiber {
         events::emit_fiber(core, self);
         let (revision, component, raw) = {
             let inner = self.inner.lock().unwrap();
+            // An install observer may already have replaced, updated or
+            // disposed this member. That operation owns its own validation.
+            if inner.config_revision != 0 || inner.is_disposing() {
+                return;
+            }
             (
                 inner.config_revision,
                 inner.component.clone(),

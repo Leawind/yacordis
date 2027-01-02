@@ -387,7 +387,13 @@ impl WeakEffectHandle {
         let scope = EffectHandle {
             inner: self.0.upgrade()?,
         };
-        scope.is_collecting().then_some(scope)
+        // A suspended setup still carries its scope if the owning execution
+        // ended. Dropping that scope here would rebind an emitter to a successor.
+        scope
+            .inner
+            .collecting
+            .load(Ordering::Acquire)
+            .then_some(scope)
     }
 }
 
@@ -425,6 +431,12 @@ impl EffectHandle {
 
     pub(crate) fn is_collecting(&self) -> bool {
         self.inner.collecting.load(Ordering::Acquire) && !self.inner.started.load(Ordering::Acquire)
+    }
+
+    /// A completed setup releases its collection scope. Teardown that wins
+    /// before completion keeps it marked so late registrations are rejected.
+    pub(crate) fn setup_cancelled(&self) -> bool {
+        self.inner.started.load(Ordering::Acquire) && self.inner.collecting.load(Ordering::Acquire)
     }
 
     pub(crate) fn close_collection(&self) {
@@ -505,7 +517,6 @@ impl EffectHandle {
     /// return a `BoxFuture` if any disposer is asynchronous or another thread
     /// is currently disposing it.
     pub(crate) fn dispose_maybe_async(&self) -> MaybeAsync<'static, ()> {
-        self.close_collection();
         if self.inner.finished.load(Ordering::Acquire) {
             return MaybeAsync::Ready(());
         }
@@ -631,10 +642,40 @@ impl EffectHandle {
         }
     }
 
-    pub(crate) fn push_all_kinds(&self, disposers: Vec<DisposerKind>) {
-        if !disposers.is_empty() {
-            self.inner.data.lock().unwrap().disposers.extend(disposers);
+    /// Link a child component and its cascade handle as one registration.
+    /// The caller holds the registry lock, and commit only updates its indexes.
+    pub(crate) fn register_component(
+        &self,
+        parent: &Fiber,
+        handle: EffectHandle,
+        commit: impl FnOnce() -> Result<(), CordisError>,
+    ) -> Result<(), CordisError> {
+        let mut data = self.inner.data.lock().unwrap();
+        if data.started || !parent.is_live() {
+            return Err(CordisError::InactiveContext {
+                action: "install a component",
+                fiber: Some(parent.name.clone()),
+            });
         }
+        commit()?;
+        data.disposers.push(DisposerKind::Child(handle));
+        Ok(())
+    }
+
+    /// Commit the setup result against teardown. Disposers returned after the
+    /// batch was drained still need the normal panic-safe cleanup path.
+    fn finish_setup(&self, fiber: &Arc<Fiber>, outcome: EffectOutcome) -> Result<(), EffectHandle> {
+        let disposers = outcome.into_kinds();
+        let mut data = self.inner.data.lock().unwrap();
+        if data.started {
+            drop(data);
+            let late = Self::new(self.inner.label.clone(), fiber);
+            late.inner.data.lock().unwrap().disposers = disposers;
+            return Err(late);
+        }
+        data.disposers.extend(disposers);
+        self.close_collection();
+        Ok(())
     }
 }
 
@@ -661,24 +702,33 @@ pub(crate) fn attach_effect_ctx(ctx: &Context, fiber: &Arc<Fiber>, handle: Effec
 /// An explicit scope survives suspension. A synchronous nested effect may
 /// have been entered later through a captured context. Compare allocation
 /// identity because the root fiber in every runtime has id zero.
+pub(crate) fn collecting_scope(
+    scope: Option<&EffectHandle>,
+    fiber: &Arc<Fiber>,
+) -> Option<EffectHandle> {
+    SCOPES.with(|scopes| {
+        let scopes = scopes.borrow();
+        let local = scopes
+            .iter()
+            .rev()
+            .find(|s| s.belongs_to(fiber) && s.is_collecting());
+        // A scoped registration racing cancellation must go through push_child
+        // on the old scope, which rolls it back when disposal already started.
+        scope
+            .filter(|s| s.belongs_to(fiber) && s.inner.collecting.load(Ordering::Acquire))
+            .into_iter()
+            .chain(local)
+            .max_by_key(|scope| scope.id())
+            .cloned()
+    })
+}
+
 pub(crate) fn attach_effect(
     scope: Option<&EffectHandle>,
     fiber: &Arc<Fiber>,
     handle: EffectHandle,
 ) {
-    let matches =
-        |s: &&EffectHandle| s.inner.fiber.as_ptr() == Arc::as_ptr(fiber) && s.is_collecting();
-    let enclosing = SCOPES.with(|scopes| {
-        let scopes = scopes.borrow();
-        let local = scopes.iter().rev().find(matches);
-        scope
-            .filter(matches)
-            .into_iter()
-            .chain(local)
-            .max_by_key(|scope| scope.id())
-            .cloned()
-    });
-    match enclosing {
+    match collecting_scope(scope, fiber) {
         Some(enclosing) => enclosing.push_child(handle),
         None => fiber.push_effect_batch(handle),
     }
@@ -719,14 +769,31 @@ struct AsyncEffectCancelGuard {
 
 impl Drop for AsyncEffectCancelGuard {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.close_collection();
+        if let Some(handle) = self.handle.take().filter(EffectHandle::is_alive) {
             handle.dispose();
         }
     }
 }
 
 impl Context {
+    fn begin_effect(
+        &self,
+        label: impl Into<Cow<'static, str>>,
+    ) -> Result<(Arc<Fiber>, EffectHandle), CordisError> {
+        let fiber = self.active_fiber("register an effect")?;
+        let handle = EffectHandle::new_open(label, &fiber);
+        // Setup may suspend, replace its own component or trigger dependency
+        // withdrawal. Its nested resources belong to this execution immediately.
+        attach_effect_ctx(self, &fiber, handle.clone());
+        if !handle.is_alive() {
+            return Err(CordisError::InactiveContext {
+                action: "register an effect",
+                fiber: Some(fiber.name.clone()),
+            });
+        }
+        Ok((fiber, handle))
+    }
+
     /// Register a revertible effect on the current fiber.
     ///
     /// The setup runs immediately; every disposer it records — directly
@@ -738,7 +805,7 @@ impl Context {
     /// reverted; the error surfaces as [`CordisError::ComponentError`].
     ///
     /// Returns [`CordisError::InactiveContext`] if the current fiber is
-    /// disposed or unloading.
+    /// disposed or unloading, including when setup retires its own execution.
     pub fn effect<E>(
         &self,
         label: impl Into<Cow<'static, str>>,
@@ -747,21 +814,23 @@ impl Context {
     where
         E: Into<EffectOutcome>,
     {
-        let fiber = self.active_fiber("register an effect")?;
-        let handle = EffectHandle::new_open(label, &fiber);
+        let (fiber, handle) = self.begin_effect(label)?;
         let inner_ctx = self.with_scope(handle.clone());
 
         SCOPES.with(|s| s.borrow_mut().push(handle.clone()));
-        let outcome = catch_unwind(AssertUnwindSafe(|| setup(&inner_ctx)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| setup(&inner_ctx).map(Into::into)));
         SCOPES.with(|s| {
             s.borrow_mut().pop();
         });
-        handle.close_collection();
-
         match outcome {
             Ok(Ok(effect)) => {
-                handle.push_all_kinds(effect.into().into_kinds());
-                attach_effect_ctx(self, &fiber, handle.clone());
+                if let Err(late) = handle.finish_setup(&fiber, effect) {
+                    late.dispose();
+                    return Err(CordisError::InactiveContext {
+                        action: "finish an effect",
+                        fiber: Some(fiber.name.clone()),
+                    });
+                }
                 Ok(handle)
             }
             Ok(Err(err)) => {
@@ -781,7 +850,9 @@ impl Context {
     /// `setup` are collected into this effect across `.await` points and
     /// threads. If `setup` returns `Err`, panics, or its future is dropped
     /// before completion, everything already registered is rolled back in
-    /// reverse order.
+    /// reverse order. If the owning execution ends during setup, registrations
+    /// are revoked immediately. A later successful result runs its own cleanup
+    /// and returns [`CordisError::InactiveContext`].
     pub async fn effect_async<E, F, Fut>(
         &self,
         label: impl Into<Cow<'static, str>>,
@@ -792,21 +863,24 @@ impl Context {
         F: FnOnce(Context) -> Fut,
         Fut: Future<Output = Result<E, Box<dyn std::error::Error + Send + Sync>>> + Send,
     {
-        let fiber = self.active_fiber("register an async effect")?;
-        let handle = EffectHandle::new_open(label, &fiber);
+        let (fiber, handle) = self.begin_effect(label)?;
         let inner_ctx = self.with_scope(handle.clone());
         let mut cancel_guard = AsyncEffectCancelGuard {
             handle: Some(handle.clone()),
         };
 
         let outcome = CatchUnwindPoll(setup(inner_ctx)).await;
-        handle.close_collection();
-
         match outcome {
             Ok(Ok(effect)) => {
+                let finished = handle.finish_setup(&fiber, effect.into());
                 let _ = cancel_guard.handle.take();
-                handle.push_all_kinds(effect.into().into_kinds());
-                attach_effect_ctx(self, &fiber, handle.clone());
+                if let Err(late) = finished {
+                    late.dispose_async().await;
+                    return Err(CordisError::InactiveContext {
+                        action: "finish an async effect",
+                        fiber: Some(fiber.name.clone()),
+                    });
+                }
                 Ok(handle)
             }
             Ok(Err(err)) => {

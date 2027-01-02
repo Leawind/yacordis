@@ -19,6 +19,50 @@ impl Component for External {
 }
 
 #[test]
+fn replacement_observer_moving_the_first_member_cannot_orphan_the_second() {
+    let root = Context::new();
+    let old = Arc::new(External(ComponentOwner::default()));
+    let next = Arc::new(External(ComponentOwner::default()));
+    let last = Arc::new(External(ComponentOwner::default()));
+    let first = root.component_dyn(old.clone(), Value::Null).unwrap();
+    let second = root.component_dyn(old.clone(), Value::Null).unwrap();
+    let source = next.clone();
+    let target = last.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    root.component_events()
+        .once("replace", move |ctx, _| {
+            let _ = tx.send(ctx.replace_component(source.clone(), target.clone()));
+            None
+        })
+        .unwrap();
+
+    // The first move temporarily empties the group that the outer loop is
+    // still targeting. Its next member needs a current registry entry.
+    let outer = root.replace_component(old.clone(), next.clone());
+    let moved = rx.try_recv().unwrap().unwrap();
+    assert_eq!(moved.len(), 1);
+    assert!(outer.unwrap_err().to_string().contains("superseded"));
+    root.quiesce();
+    assert!(first.is_active() && second.is_active());
+    let mut tracked: Vec<_> = root
+        .installed_components()
+        .into_iter()
+        .flat_map(|entry| entry.fibers)
+        .map(|fiber| fiber.id)
+        .collect();
+    tracked.sort_unstable();
+    assert_eq!(tracked, [first.id().unwrap(), second.id().unwrap()]);
+    assert!(old.0.snapshot().is_empty());
+    assert_eq!(last.0.snapshot()[0].id(), moved[0].id().unwrap());
+    assert_eq!(next.0.snapshot().len(), 1);
+    root.replace_component_and_wait(next, last.clone()).unwrap();
+    assert_eq!(last.0.snapshot().len(), 2);
+    first.dispose();
+    second.dispose();
+    assert!(root.installed_components().is_empty());
+}
+
+#[test]
 fn a_snapshot_cannot_dispose_an_in_domain_replacement_or_a_returning_component() {
     let ctx = Context::new();
     let owner = ComponentOwner::default();
@@ -263,6 +307,52 @@ impl Component for InjectClosure2 {
     fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
         self.component.apply(ctx, config)
     }
+}
+
+#[test]
+fn dependency_replacement_during_setup_retires_the_old_scope_before_reactivation() {
+    let root = Context::new();
+    let previous = svc_provider("old");
+    let provider = root.component_dyn(previous.clone(), Value::Null).unwrap();
+    let (active, views) = std::sync::mpsc::channel();
+    let consumer = root
+        .component(
+            InjectClosure2 {
+                inject: Inject::required(&["svc"]),
+                component: Arc::new(move |ctx: &Context, _: &Value| {
+                    active.send(ctx.clone()).unwrap();
+                    Ok(())
+                }),
+            },
+            Value::Null,
+        )
+        .unwrap();
+    let view = views.try_recv().unwrap();
+    let (retire, retired) = std::sync::mpsc::channel();
+    let result = view.effect("external registration", |inner| {
+        let cleanup = inner.clone();
+        let nested = retire.clone();
+        inner.effect("already registered", |_| {
+            Ok(Box::new(move || nested.send(read_svc(&cleanup)).unwrap()) as Disposer)
+        })?;
+        inner.on("temporary", |_, _| Some(json!(true)))?;
+        root.replace_component(previous, svc_provider("new"))?;
+        assert_eq!(retired.try_recv().unwrap(), Some(json!("old")));
+        assert_eq!(root.bail("temporary", &Value::Null), None);
+        assert!(inner.events().on("too late", |_, _| None).is_err());
+        Ok(Box::new(move || retire.send(None).unwrap()) as Disposer)
+    });
+    assert!(matches!(result, Err(CordisError::InactiveContext { .. })));
+    assert_eq!(retired.try_recv().unwrap(), None);
+    let current = views.try_recv().unwrap();
+    assert_eq!(current.fiber().id(), consumer.id());
+    assert_eq!(read_svc(&current), Some(json!("new")));
+    view.on("fresh", |_, _| Some(json!(true))).unwrap();
+    assert_eq!(root.bail("fresh", &Value::Null), Some(json!(true)));
+    provider.dispose();
+    assert_eq!(root.bail("fresh", &Value::Null), None);
+    assert_eq!(consumer.state(), FiberState::Pending);
+    consumer.dispose();
 }
 
 #[test]
@@ -582,6 +672,103 @@ fn failed_replacement_after_reentrant_update_keeps_the_original_runtime_identity
         .expect("replace must resolve the still-active original component identity");
     assert_eq!(handle.state(), FiberState::Active);
     assert_eq!(read_svc(&ctx), Some(json!("after-update")));
+}
+
+#[test]
+fn installation_observer_replacement_owns_validation_and_activation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Target(AtomicUsize, AtomicUsize);
+    impl Component for Target {
+        fn schema(&self) -> Option<Schema> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+        fn apply(&self, _: &Context, _: &Value) -> ComponentResult {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let root = Context::new();
+    let old = svc_provider("before");
+    let target = Arc::new(Target::default());
+    let source = old.clone();
+    let next = target.clone();
+    let (send, recv) = std::sync::mpsc::channel();
+    root.component_events()
+        .once("fiber", move |ctx, _| {
+            let result = ctx.replace_component(source.clone(), next.clone());
+            let _ = send.send(result);
+            None
+        })
+        .unwrap();
+    let handle = root.component_dyn(old, Value::Null).unwrap();
+    assert_eq!(recv.try_recv().unwrap().unwrap()[0].id(), handle.id());
+    assert!(handle.is_active());
+    assert_eq!(target.0.load(Ordering::SeqCst), 1, "duplicate validation");
+    assert_eq!(target.1.load(Ordering::SeqCst), 1, "duplicate activation");
+    assert!(!root.has("svc"));
+    handle.dispose();
+}
+
+#[test]
+fn child_metadata_cannot_attach_across_a_parent_replacement() {
+    struct Child(Arc<dyn Component>, Arc<dyn Component>, Context);
+    impl Component for Child {
+        fn inject(&self) -> Inject {
+            self.2
+                .replace_component(self.0.clone(), self.1.clone())
+                .unwrap();
+            Inject::none()
+        }
+        fn provides(&self) -> Vec<String> {
+            vec!["child".into()]
+        }
+        fn apply(&self, ctx: &Context, _: &Value) -> ComponentResult {
+            ctx.set("child", Arc::new(1))?;
+            Ok(())
+        }
+    }
+    for scoped in [false, true] {
+        let root = Context::new();
+        let (send, recv) = std::sync::mpsc::channel();
+        let parent = Arc::new(move |ctx: &Context, _: &Value| {
+            send.send(ctx.clone()).unwrap();
+            Ok(())
+        });
+        let handle = root.component_dyn(parent.clone(), Value::Null).unwrap();
+        let view = recv.try_recv().unwrap();
+        let child = Child(parent, svc_provider("new"), root.clone());
+        let result = if scoped {
+            let mut installed = None;
+            let setup = view.effect("install child", |inner| {
+                installed = Some(inner.component(child, Value::Null));
+                Ok(())
+            });
+            assert!(matches!(setup, Err(CordisError::InactiveContext { .. })));
+            installed.unwrap()
+        } else {
+            view.component(child, Value::Null)
+        };
+        assert!(
+            !root.has("child"),
+            "the obsolete child ran on the new parent"
+        );
+        assert!(matches!(result, Err(CordisError::InactiveContext { .. })));
+        assert_eq!(read_svc(&root), Some(json!("new")));
+        assert_eq!(root.installed_components().len(), 1);
+        // The same context can start a fresh installation in the new execution.
+        let child = view
+            .provide(&["child"], |ctx| {
+                ctx.set("child", Arc::new(2))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(*root.get::<i32>("child").unwrap(), 2);
+        handle.dispose();
+        assert!(child.is_disposed());
+    }
 }
 
 #[test]

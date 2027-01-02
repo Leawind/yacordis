@@ -577,7 +577,7 @@ impl Context {
         action: &'static str,
     ) -> Result<(), CordisError> {
         let mut inner = fiber.lock_inner();
-        if !inner.is_live() {
+        if !inner.is_live() || self.setup_cancelled() {
             return Err(CordisError::InactiveContext {
                 action,
                 fiber: Some(fiber.name.clone()),

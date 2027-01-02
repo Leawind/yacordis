@@ -21,7 +21,7 @@ use crate::component::{
     TypedAsyncAdapter, TypedAsyncComponent, TypedComponent,
 };
 use crate::cow_map::CowMap;
-use crate::effect::{EffectHandle, WeakEffectHandle, attach_effect_ctx};
+use crate::effect::{EffectHandle, WeakEffectHandle, collecting_scope};
 use crate::error::{ComponentError, ComponentFrame, ComponentResult, CordisError};
 use crate::events;
 use crate::fiber::{
@@ -368,6 +368,12 @@ impl Context {
         self.fiber.upgrade()
     }
 
+    pub(crate) fn setup_cancelled(&self) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(EffectHandle::setup_cancelled)
+    }
+
     /// The current fiber, requiring it to be live: active or executing its
     /// body, not unloading, and not already subject to disposal. A load
     /// whose disposal started still accepts registrations for the current
@@ -375,7 +381,7 @@ impl Context {
     pub(crate) fn active_fiber(&self, action: &'static str) -> Result<Arc<Fiber>, CordisError> {
         match self.fiber.upgrade() {
             Some(fiber) => {
-                if fiber.is_live() {
+                if fiber.is_live() && !self.setup_cancelled() {
                     Ok(fiber)
                 } else {
                     Err(CordisError::InactiveContext {
@@ -504,6 +510,14 @@ impl Context {
         installed_at: &'static Location<'static>,
     ) -> Result<FiberHandle, CordisError> {
         let parent = self.active_fiber("install a component")?;
+        // Capture the actual collecting scope before metadata can re-enter.
+        // Outside a setup, the same parent handle can start a new execution.
+        let scope = collecting_scope(self.scope.as_ref(), &parent);
+        let generation = if scope.is_none() && parent.id != 0 {
+            parent.inner.lock().unwrap().load_generation
+        } else {
+            0
+        };
         let name = component.name().unwrap_or("anonymous").to_owned();
 
         let key = component_key(&component);
@@ -530,12 +544,25 @@ impl Context {
         fiber.lock_inner().disposal = Some(handle.clone());
         // Publish the membership, backlink and subscriptions together. Metadata
         // callbacks above may re-enter the registry, even to remove its last member.
-        self.core
-            .registry
-            .lock()
-            .unwrap()
-            .install(key, &fiber, owner)?;
-        attach_effect_ctx(self, &parent, handle);
+        // Lock order is registry, then parent or collecting scope, then the
+        // unpublished child. Teardown releases its locks before running disposers.
+        {
+            let mut registry = self.core.registry.lock().unwrap();
+            let commit = || registry.install(key, &fiber, owner);
+            if let Some(scope) = scope {
+                scope.register_component(&parent, handle, commit)?;
+            } else {
+                let mut inner = parent.inner.lock().unwrap();
+                if !inner.is_live() || inner.load_generation != generation {
+                    return Err(CordisError::InactiveContext {
+                        action: "install a component",
+                        fiber: Some(parent.name.clone()),
+                    });
+                }
+                commit()?;
+                parent.append_effect_batch(&mut inner, handle);
+            }
+        }
 
         fiber.run_install_effect(&self.core);
         Ok(FiberHandle {
@@ -677,10 +704,11 @@ impl Context {
             let deadline = Instant::now() + crate::fiber::QUIESCE_TIMEOUT;
             for (fiber, generation) in &members {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if !fiber
-                    .settle_generation(Some(*generation), remaining)
-                    .is_settled()
-                {
+                let snapshot = fiber.settle_generation(Some(*generation), remaining);
+                // A new binding wakes the waiter even if its own body is
+                // still loading. It must not be mistaken for a timeout.
+                fiber.check_replacement(*generation)?;
+                if !snapshot.is_settled() {
                     return Err(CordisError::ComponentError(ComponentError::new(
                         "component replacement did not settle before timeout",
                     )));

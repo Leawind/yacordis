@@ -98,7 +98,7 @@ pub(crate) fn publish(
         fiber: None,
     })?;
     let inner = fiber.lock_inner();
-    if !inner.is_live() || !inner.claims.granted() {
+    if !inner.is_live() || !inner.claims.granted() || ctx.setup_cancelled() {
         return Err(CordisError::InactiveContext {
             action: "set a service",
             fiber: Some(fiber.name.clone()),
@@ -119,7 +119,7 @@ pub(crate) fn publish(
     drop(inner);
     check_service_value(core, name, label, &value)?;
     let inner = fiber.lock_inner();
-    if !inner.is_live() || !inner.claims.granted() {
+    if !inner.is_live() || !inner.claims.granted() || ctx.setup_cancelled() {
         return Err(CordisError::InactiveContext {
             action: "set a service",
             fiber: Some(fiber.name.clone()),

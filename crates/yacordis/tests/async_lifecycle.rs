@@ -134,6 +134,127 @@ fn poll_once<F: Future + ?Sized>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
 }
 
 #[test]
+fn a_suspended_setup_cannot_attach_to_a_replacement_or_write_its_services() {
+    let root = Context::new();
+    let (send, recv) = std::sync::mpsc::channel();
+    let source = Arc::new(provider(&["svc"], move |ctx: &Context, _: &Value| {
+        send.send(ctx.clone()).unwrap();
+        Ok(())
+    }));
+    let target = Arc::new(provider(&["svc"], |ctx: &Context, _: &Value| {
+        ctx.set("svc", Arc::new(json!("replacement")))?;
+        Ok(())
+    }));
+    let fiber = root.component_dyn(source.clone(), Value::Null).unwrap();
+    let ctx = recv.recv_timeout(Duration::from_secs(3)).unwrap();
+    let gate = Gate::new();
+    let resume = gate.clone();
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut setup = Box::pin(ctx.effect_async("suspended", |inner| async move {
+        inner.on("temporary", |_, _| Some(json!(1)))?;
+        resume.wait().await;
+        let wrote = inner.set("svc", Arc::new(json!("stale"))).is_ok();
+        let attached = inner.on("late", |_, _| Some(json!(2))).is_ok();
+        Ok(Box::new(move || send.send((wrote, attached)).unwrap()) as Disposer)
+    }));
+    assert!(poll_once(setup.as_mut()).is_pending());
+    assert_eq!(root.bail("temporary", &Value::Null), Some(json!(1)));
+    root.replace_component(source, target).unwrap();
+    let survived = root.bail("temporary", &Value::Null);
+    gate.open();
+    let result = block_on(setup);
+    assert_eq!(*root.get::<Value>("svc").unwrap(), "replacement");
+    assert_eq!(survived, None);
+    assert!(matches!(result, Err(CordisError::InactiveContext { .. })));
+    assert_eq!(recv.try_recv().unwrap(), (false, false));
+    assert_eq!(root.bail("late", &Value::Null), None);
+    assert!(fiber.is_active());
+    fiber.dispose();
+}
+
+#[test]
+fn late_async_cleanup_survives_dropping_the_setup_waiter() {
+    let root = Context::new();
+    let (send, recv) = std::sync::mpsc::channel();
+    let owner = root
+        .component(
+            move |ctx: &Context, _: &Value| {
+                send.send(ctx.clone()).unwrap();
+                Ok(())
+            },
+            Value::Null,
+        )
+        .unwrap();
+    let view = recv.try_recv().unwrap();
+    let paused = Gate::new();
+    let finish = Gate::new();
+    let ready = paused.clone();
+    let release = finish.clone();
+    let (send, done) = std::sync::mpsc::channel();
+    let mut setup = Box::pin(view.effect_async("pending", |inner| async move {
+        inner.provide(&["transient"], |ctx| {
+            ctx.set("transient", Arc::new(1))?;
+            Ok(())
+        })?;
+        ready.wait().await;
+        let cleanup: yacordis::AsyncDisposer = Box::new(move || {
+            Box::pin(async move {
+                release.wait().await;
+                send.send(()).unwrap();
+            })
+        });
+        Ok(cleanup)
+    }));
+    assert!(poll_once(setup.as_mut()).is_pending());
+    assert!(root.has("transient"));
+    owner.dispose();
+    assert!(!root.has("transient"));
+    paused.open();
+    assert!(poll_once(setup.as_mut()).is_pending());
+    drop(setup);
+    finish.open();
+    done.recv_timeout(Duration::from_secs(3)).unwrap();
+    block_on(root.quiesce_async());
+    assert!(root.installed_components().is_empty());
+}
+
+#[test]
+fn blocking_replacement_reports_supersession_while_the_successor_is_still_loading() {
+    struct Suspended(std::sync::mpsc::Sender<()>);
+    impl AsyncComponent for Suspended {
+        fn apply(&self, _: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            let send = self.0.clone();
+            Box::pin(async move {
+                let _ = send.send(());
+                std::future::pending().await
+            })
+        }
+    }
+    let root = Context::new();
+    let old: Arc<dyn Component> = Arc::new(|_: &Context, _: &Value| Ok(()));
+    let fiber = root.component_dyn(old.clone(), Value::Null).unwrap();
+    let (send, entered) = std::sync::mpsc::channel();
+    let waiting = Arc::new(AsyncAdapter::new(Suspended(send.clone())));
+    let next = Arc::new(AsyncAdapter::new(Suspended(send)));
+    let (complete, result) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(3);
+    let observed = thread::scope(|scope| {
+        scope.spawn(|| {
+            let status = root.replace_component_and_wait(old, waiting.clone());
+            let _ = complete.send(status);
+        });
+        entered.recv_timeout(timeout).unwrap();
+        root.replace_component(waiting.clone(), next).unwrap();
+        entered.recv_timeout(timeout).unwrap();
+        let observed = result.recv_timeout(timeout);
+        fiber.dispose();
+        observed
+    });
+    let error = observed.unwrap().unwrap_err();
+    assert!(error.to_string().contains("superseded"), "{error}");
+}
+
+#[test]
 fn pure_rust_disposal_while_awaiting_replace_should_report_supersession() {
     struct Pending;
     impl AsyncComponent for Pending {
