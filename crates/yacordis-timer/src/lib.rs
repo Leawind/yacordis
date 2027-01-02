@@ -35,13 +35,12 @@
 
 use std::any::TypeId;
 use std::cell::Cell;
-use std::cmp::Ordering as CmpOrdering;
-use std::collections::BinaryHeap;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -123,10 +122,18 @@ fn complete_sleep_waiter(waiter: &Mutex<SleepWaiter>, elapsed: bool) {
     }
 }
 
+type QueueKey = (Instant, u64);
+
+struct Registration {
+    wheel: Weak<TimerWheelInner>,
+    key: QueueKey,
+}
+
 struct Task {
     id: u64,
     cancelled: AtomicBool,
     finished: AtomicBool,
+    registration: Mutex<Option<Registration>>,
     callback: Mutex<Option<Box<dyn FnMut() + Send>>>,
     interval: Option<Duration>,
     done: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -145,21 +152,33 @@ struct Task {
 impl Task {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        // Enqueue holds the wheel lock before the registration lock. Release
+        // the latter before removing the entry or running any user code.
+        let registration = self.registration.lock().unwrap().take();
+        if let Some(registration) = registration {
+            if let Some(wheel) = registration.wheel.upgrade() {
+                wheel.remove(registration.key);
+            }
+        }
         let sender = self.done.lock().unwrap().take();
         let waiter = self.sleep_waiter.lock().unwrap().take();
-        // Release captured callback resources immediately on cancel instead of
-        // keeping them alive until a far-future deadline. Only take when not
-        // currently executing (otherwise `drive` owns and drops it).
-        let callback = if self.inflight.try_lock().is_ok_and(|g| !*g) {
-            self.callback.lock().unwrap().take()
-        } else {
-            None
-        };
+        // The driver takes the callback out of the slot before invoking it.
+        // A callback already back in the slot belongs to the next tick.
+        let callback = self.callback.lock().unwrap().take();
         drop(sender);
         if let Some(waiter) = waiter {
             complete_sleep_waiter(&waiter, false);
         }
         drop_callback_guarded(callback);
+    }
+
+    fn cancel_and_retire(&self) {
+        self.cancel();
+        // A concurrent disposer may already be waiting for this callback.
+        // Let the driver retire the effect after it drops the in-flight guard.
+        if !self.is_inflight() {
+            self.retire_effect();
+        }
     }
 
     fn retire_effect(&self) {
@@ -207,37 +226,18 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-struct Entry {
-    deadline: Instant,
-    seq: u64,
-    task: Arc<Task>,
-}
-
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline && self.seq == other.seq
-    }
-}
-impl Eq for Entry {}
-impl PartialOrd for Entry {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Entry {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        // BinaryHeap is a max-heap: reverse so the earliest deadline pops first.
-        other
-            .deadline
-            .cmp(&self.deadline)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
 struct WheelState {
-    heap: BinaryHeap<Entry>,
+    // The sequence preserves FIFO order for equal deadlines and gives each
+    // arm of an interval a distinct key for O(log n) cancellation.
+    queue: BTreeMap<QueueKey, Arc<Task>>,
     seq: u64,
     shutdown: bool,
+}
+
+impl WheelState {
+    fn first_key(&self) -> Option<QueueKey> {
+        self.queue.first_key_value().map(|(&key, _)| key)
+    }
 }
 
 struct TimerWheelInner {
@@ -247,7 +247,41 @@ struct TimerWheelInner {
 }
 
 impl TimerWheelInner {
-    fn drive(&self) {
+    fn enqueue(self: &Arc<Self>, delay: Duration, task: &Arc<Task>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let mut registration = task.registration.lock().unwrap();
+        // A cancellation racing initial scheduling or an interval re-arm
+        // either wins this check or takes the key published below.
+        if state.shutdown || task.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        let key = (safe_deadline(Instant::now(), delay), state.seq);
+        state.seq = state.seq.wrapping_add(1);
+        *registration = Some(Registration {
+            wheel: Arc::downgrade(self),
+            key,
+        });
+        state.queue.insert(key, task.clone());
+        if state.first_key() == Some(key) {
+            self.signal.notify_one();
+        }
+        true
+    }
+
+    fn remove(&self, key: QueueKey) {
+        // Shutdown takes the entire queue before cancelling its contents.
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let first = state.first_key() == Some(key);
+        state.queue.remove(&key);
+        if first {
+            self.signal.notify_one();
+        }
+    }
+
+    fn drive(self: &Arc<Self>) {
         let mut due: Vec<Arc<Task>> = Vec::new();
         loop {
             {
@@ -256,12 +290,11 @@ impl TimerWheelInner {
                     if state.shutdown {
                         return;
                     }
-                    let earliest = state.heap.peek().map(|entry| entry.deadline);
-                    match earliest {
+                    match state.first_key() {
                         None => {
                             state = self.signal.wait(state).unwrap();
                         }
-                        Some(deadline) => {
+                        Some((deadline, _)) => {
                             let now = Instant::now();
                             if deadline <= now {
                                 break;
@@ -275,15 +308,15 @@ impl TimerWheelInner {
                     }
                 }
                 let now = Instant::now();
-                while let Some(entry) = state.heap.peek() {
-                    if entry.deadline > now {
+                while let Some(entry) = state.queue.first_entry() {
+                    if entry.key().0 > now {
                         break;
                     }
-                    let entry = state.heap.pop().expect("peeked");
-                    if entry.task.cancelled.load(Ordering::SeqCst) {
-                        continue;
+                    let task = entry.remove();
+                    task.registration.lock().unwrap().take();
+                    if !task.cancelled.load(Ordering::SeqCst) {
+                        due.push(task);
                     }
-                    due.push(entry.task);
                 }
             }
             // User code runs outside the lock, accounted as in flight so
@@ -297,7 +330,7 @@ impl TimerWheelInner {
                 if task.cancelled.load(Ordering::SeqCst) {
                     continue;
                 }
-                let (panicked, should_retire, callback_to_drop, done_sender, sleep_waiter) = {
+                let (callback_to_drop, done_sender, sleep_waiter) = {
                     let _guard = InflightGuard::enter(&task);
                     // User code runs with no framework lock held: a callback
                     // that panics must not poison the callback slot, and a
@@ -305,70 +338,33 @@ impl TimerWheelInner {
                     // against `drain`. Panics are contained here — an escaped
                     // one would kill the wheel thread and silence every timer.
                     let mut callback = task.callback.lock().unwrap().take();
-                    let mut panicked = false;
                     if let Some(cb) = callback.as_mut() {
                         let caught = catch_unwind(AssertUnwindSafe(&mut *cb));
                         if let Err(payload) = caught {
-                            panicked = true;
+                            task.cancelled.store(true, Ordering::SeqCst);
                             eprintln!(
                                 "[yacordis-timer] timer callback panicked: {}",
                                 panic_message(&payload)
                             );
                         }
                     }
-                    if panicked {
-                        // A broken callback would re-panic on every tick: stop
-                        // the timer instead of repeating the same failure.
-                        task.cancelled.store(true, Ordering::SeqCst);
-                    }
-                    let mut should_retire = false;
-                    let mut callback_to_drop = None;
                     let mut done_sender = None;
                     let mut sleep_waiter = None;
                     if let Some(period) = task.interval {
-                        if !panicked
-                            && !task.cancelled.load(Ordering::SeqCst)
-                            && !self.shutdown.load(Ordering::Acquire)
-                        {
-                            let mut state = self.state.lock().unwrap();
-                            if !state.shutdown && !task.cancelled.load(Ordering::SeqCst) {
-                                *task.callback.lock().unwrap() = callback;
-                                // Re-arm after the callback runs so a zero-duration
-                                // interval cannot livelock inside the state lock.
-                                let seq = state.seq;
-                                state.seq = state.seq.wrapping_add(1);
-                                state.heap.push(Entry {
-                                    deadline: safe_deadline(Instant::now(), period),
-                                    seq,
-                                    task: task.clone(),
-                                });
-                            } else {
-                                drop(state);
+                        if !task.cancelled.load(Ordering::SeqCst) {
+                            *task.callback.lock().unwrap() = callback.take();
+                            if !self.enqueue(period, &task) {
                                 task.cancelled.store(true, Ordering::SeqCst);
-                                callback_to_drop = callback;
-                                should_retire = true;
+                                callback = task.callback.lock().unwrap().take();
                             }
-                        } else {
-                            task.cancelled.store(true, Ordering::SeqCst);
-                            callback_to_drop = callback;
-                            should_retire = true;
                         }
                     } else {
                         task.finished.store(true, Ordering::SeqCst);
-                        callback_to_drop = callback;
                         done_sender = task.done.lock().unwrap().take();
                         sleep_waiter = task.sleep_waiter.lock().unwrap().take();
-                        should_retire = true;
                     }
-                    (
-                        panicked,
-                        should_retire,
-                        callback_to_drop,
-                        done_sender,
-                        sleep_waiter,
-                    )
+                    (callback, done_sender, sleep_waiter)
                 };
-                let _ = panicked;
                 drop_callback_guarded(callback_to_drop);
                 if let Some(sender) = done_sender {
                     let _ = sender.send(());
@@ -376,47 +372,21 @@ impl TimerWheelInner {
                 if let Some(waiter) = sleep_waiter {
                     complete_sleep_waiter(&waiter, true);
                 }
-                if should_retire {
+                // A concurrent cancel may have removed the next tick while
+                // the guard was still active and left retirement to us.
+                if task.interval.is_none() || task.cancelled.load(Ordering::SeqCst) {
                     task.retire_effect();
                 }
             }
         }
     }
 
-    fn schedule(&self, delay: Duration, task: Arc<Task>) {
-        if task.cancelled.load(Ordering::SeqCst) {
-            task.retire_effect();
-            return;
-        }
-        let mut state = self.state.lock().unwrap();
-        if state.shutdown || task.cancelled.load(Ordering::SeqCst) {
-            drop(state);
-            // Wheel gone or cancelled concurrently: ensure waiter/callback are
-            // released immediately so callers never see a live-looking timer.
-            task.cancel();
-            task.retire_effect();
-            return;
-        }
-        let seq = state.seq;
-        state.seq = state.seq.wrapping_add(1);
-        state.heap.push(Entry {
-            deadline: safe_deadline(Instant::now(), delay),
-            seq,
-            task,
-        });
-        self.signal.notify_all();
-    }
-
-    fn signal_shutdown(&self) -> Vec<Arc<Task>> {
+    fn signal_shutdown(&self) -> BTreeMap<QueueKey, Arc<Task>> {
         self.shutdown.store(true, Ordering::Release);
-        let mut cancelled = Vec::new();
         let mut state = self.state.lock().unwrap();
         state.shutdown = true;
-        while let Some(entry) = state.heap.pop() {
-            cancelled.push(entry.task);
-        }
         self.signal.notify_all();
-        cancelled
+        std::mem::take(&mut state.queue)
     }
 }
 
@@ -433,7 +403,7 @@ impl TimerWheel {
     fn new() -> Arc<Self> {
         let inner = Arc::new(TimerWheelInner {
             state: Mutex::new(WheelState {
-                heap: BinaryHeap::new(),
+                queue: BTreeMap::new(),
                 seq: 0,
                 shutdown: false,
             }),
@@ -451,14 +421,17 @@ impl TimerWheel {
         })
     }
 
-    fn schedule(&self, delay: Duration, task: Arc<Task>) {
-        self.inner.schedule(delay, task);
+    fn schedule(&self, delay: Duration, task: &Arc<Task>) {
+        if !self.inner.enqueue(delay, task) {
+            task.cancel();
+            task.retire_effect();
+        }
     }
 
     fn shutdown(&self) {
         let cancelled = self.inner.signal_shutdown();
-        for task in cancelled {
-            task.cancel();
+        for task in cancelled.into_values() {
+            task.cancel_and_retire();
         }
         let handle = self.thread.lock().unwrap().take();
         if let Some(handle) = handle {
@@ -484,14 +457,7 @@ pub struct CancelHandle {
 impl CancelHandle {
     /// Cancel the timer. Already-fired or cancelled timers ignore this.
     pub fn cancel(&self) {
-        self.task.cancel();
-        // Avoid AB-BA deadlock when cancelling from inside the callback itself
-        // or while the wheel thread is executing this task (where another thread
-        // may already hold the EffectHandle disposal waiting on `task.drain()`).
-        // `drive()` retires the effect immediately after leaving `InflightGuard`.
-        if TIMER_CURRENT.with(|cell| cell.get()) != Some(self.task.id) && !self.task.is_inflight() {
-            self.task.retire_effect();
-        }
+        self.task.cancel_and_retire();
     }
 
     /// Whether the timer has not fired and was not cancelled.
@@ -610,6 +576,7 @@ impl TimerWheel {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            registration: Mutex::new(None),
             callback: Mutex::new(Some(Box::new(move || {
                 complete_sleep_waiter(&cb_waiter, true);
             }))),
@@ -634,7 +601,7 @@ impl TimerWheel {
             Err(_) => return Box::pin(async { false }),
         };
         *task.effect.lock().unwrap() = Some(handle.clone());
-        self.schedule(delay, Arc::clone(&task));
+        self.schedule(delay, &task);
         if task.cancelled.load(Ordering::SeqCst) {
             complete_sleep_waiter(&waiter, false);
             task.retire_effect();
@@ -665,6 +632,7 @@ impl TimerContextExt for Context {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            registration: Mutex::new(None),
             callback: Mutex::new(Some(Box::new(move || {
                 if let Some(callback) = callback.take() {
                     callback();
@@ -694,7 +662,7 @@ impl TimerContextExt for Context {
             })
             .map_err(|e| e.to_string())?;
         *task.effect.lock().unwrap() = Some(handle);
-        wheel.schedule(delay, task.clone());
+        wheel.schedule(delay, &task);
         if (task.cancelled.load(Ordering::SeqCst) || task.finished.load(Ordering::SeqCst))
             && TIMER_CURRENT.with(|cell| cell.get()) != Some(task.id)
             && !task.is_inflight()
@@ -716,6 +684,7 @@ impl TimerContextExt for Context {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            registration: Mutex::new(None),
             callback: Mutex::new(Some(Box::new(callback))),
             interval: Some(period),
             done: Mutex::new(None),
@@ -737,7 +706,7 @@ impl TimerContextExt for Context {
             })
             .map_err(|e| e.to_string())?;
         *task.effect.lock().unwrap() = Some(handle);
-        wheel.schedule(period, task.clone());
+        wheel.schedule(period, &task);
         if (task.cancelled.load(Ordering::SeqCst) || task.finished.load(Ordering::SeqCst))
             && TIMER_CURRENT.with(|cell| cell.get()) != Some(task.id)
             && !task.is_inflight()
@@ -761,6 +730,7 @@ impl TimerContextExt for Context {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            registration: Mutex::new(None),
             callback: Mutex::new(None),
             interval: None,
             done: Mutex::new(Some(sender)),
@@ -782,7 +752,7 @@ impl TimerContextExt for Context {
                 Ok(Some(disposer))
             })
             .map_err(|e| e.to_string())?;
-        wheel.schedule(delay, task.clone());
+        wheel.schedule(delay, &task);
         let outcome = receiver
             .recv()
             .map(|_| SleepOutcome::Elapsed)
@@ -826,5 +796,123 @@ impl Component for TimerComponent {
         })
         .map_err(ComponentError::new)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COUNT: usize = 256;
+
+    fn wheel_with_earlier_timer() -> (Context, Arc<TimerWheel>, CancelHandle) {
+        let ctx = Context::new();
+        ctx.component(TimerComponent, Value::Null).unwrap();
+        let wheel = ctx.timer_wheel().unwrap();
+        // The driver cannot reclaim later entries by popping the queue head.
+        let earlier = ctx.set_timeout(Duration::from_secs(3600), || {}).unwrap();
+        (ctx, wheel, earlier)
+    }
+
+    fn queued(wheel: &TimerWheel) -> usize {
+        wheel.inner.state.lock().unwrap().queue.len()
+    }
+
+    #[test]
+    fn cancelling_later_timeouts_releases_the_queued_tasks() {
+        let (ctx, wheel, earlier) = wheel_with_earlier_timer();
+        let mut tasks = Vec::new();
+        for _ in 0..COUNT {
+            let handle = ctx.set_timeout(Duration::MAX, || {}).unwrap();
+            tasks.push(Arc::downgrade(&handle.task));
+            handle.cancel();
+            handle.cancel();
+        }
+        assert_eq!(queued(&wheel), 1);
+        assert!(tasks.iter().all(|task| task.upgrade().is_none()));
+        assert!(earlier.is_pending());
+        earlier.cancel();
+        assert_eq!(queued(&wheel), 0);
+    }
+
+    #[test]
+    fn dropping_later_sleeps_removes_their_deadlines() {
+        let (ctx, wheel, earlier) = wheel_with_earlier_timer();
+        let sleeps: Vec<_> = (0..COUNT).map(|_| ctx.sleep_async(Duration::MAX)).collect();
+        assert_eq!(queued(&wheel), COUNT + 1);
+        drop(sleeps);
+        assert_eq!(queued(&wheel), 1);
+        assert!(earlier.is_pending());
+    }
+
+    #[test]
+    fn cancelling_a_running_interval_retires_it_after_the_tick() {
+        use std::sync::mpsc;
+
+        let (ctx, wheel, earlier) = wheel_with_earlier_timer();
+        let (entered, tick) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        let interval = ctx
+            .set_interval(Duration::ZERO, move || {
+                entered.send(()).unwrap();
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            })
+            .unwrap();
+        tick.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume.send(()).unwrap();
+        tick.recv_timeout(Duration::from_secs(2)).unwrap();
+        let task = Arc::downgrade(&interval.task);
+        interval.cancel();
+        drop(interval);
+
+        // This marker runs on the same driver after the second tick exits.
+        let (finished, marker) = mpsc::channel();
+        ctx.set_timeout(Duration::ZERO, move || finished.send(()).unwrap())
+            .unwrap();
+        resume.send(()).unwrap();
+        marker.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(task.upgrade().is_none());
+        assert_eq!(queued(&wheel), 1);
+        assert!(earlier.is_pending());
+    }
+
+    #[test]
+    fn wheel_shutdown_releases_tasks_owned_by_a_surviving_scope() {
+        let ctx = Context::new();
+        let timer = ctx.component(TimerComponent, Value::Null).unwrap();
+        let handle = ctx.set_interval(Duration::MAX, || {}).unwrap();
+        let task = Arc::downgrade(&handle.task);
+        drop(handle);
+        assert!(timer.dispose());
+        assert!(!ctx.has(TIMER_SERVICE));
+        assert!(task.upgrade().is_none());
+    }
+
+    #[test]
+    fn disposing_a_scope_removes_its_timers_even_with_live_sleep_futures() {
+        let (ctx, wheel, earlier) = wheel_with_earlier_timer();
+        let mut sleeps = Vec::new();
+        let scope = ctx
+            .effect("timers", |scope| {
+                for _ in 0..COUNT {
+                    scope.set_timeout(Duration::MAX, || {})?;
+                    scope.set_interval(Duration::MAX, || {})?;
+                    sleeps.push(scope.sleep_async(Duration::MAX));
+                }
+                Ok(yacordis::EffectOutcome::None)
+            })
+            .unwrap();
+        assert_eq!(queued(&wheel), COUNT * 3 + 1);
+        scope.dispose();
+        assert_eq!(queued(&wheel), 1);
+        assert!(earlier.is_pending());
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        for mut sleep in sleeps {
+            assert_eq!(sleep.as_mut().poll(&mut cx), Poll::Ready(false));
+        }
     }
 }
