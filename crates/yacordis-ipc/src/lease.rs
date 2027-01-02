@@ -1,7 +1,7 @@
 //! Session lease and unload gate mirroring `yacordis-loader::lease`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use yacordis_loader::{FiberLedger, UnloadError};
 
@@ -22,6 +22,7 @@ pub(crate) struct SessionLease {
     caller_registrations: Arc<()>,
     adapters: Mutex<Vec<Weak<IpcComponent>>>,
     pub(crate) fibers: FiberLedger,
+    pub(crate) disconnect: OnceLock<crate::DisconnectInfo>,
 }
 
 impl SessionLease {
@@ -34,6 +35,7 @@ impl SessionLease {
             caller_registrations: Arc::new(()),
             adapters: Mutex::new(Vec::new()),
             fibers: FiberLedger::default(),
+            disconnect: OnceLock::new(),
         })
     }
 
@@ -100,7 +102,11 @@ impl SessionLease {
                 calls: format_in_flight(&gate.in_flight),
             });
         }
-        self.fibers.check_empty()?;
+        let bindings = self.fibers.snapshot();
+        if !bindings.is_empty() {
+            drop(gate);
+            return Err(FiberLedger::blockers(&bindings));
+        }
         let registrations = Arc::strong_count(&self.caller_registrations) - 1;
         if registrations != 0 {
             return Err(UnloadError::CallerRegistrationsAlive {
@@ -128,12 +134,17 @@ impl SessionLease {
                 return Err(UnloadError::ComponentsAlive { components: alive });
             }
         }
+        if let Err(bindings) = self.fibers.close_if_empty() {
+            drop(gate);
+            return Err(FiberLedger::blockers(&bindings));
+        }
         gate.closed = true;
         Ok(true)
     }
 
     /// Force the gate closed during drop cleanup without refusing.
     pub(crate) fn force_close(&self) {
+        self.fibers.seal();
         self.gate.lock().unwrap().closed = true;
     }
 }
@@ -226,18 +237,17 @@ mod tests {
                 let _ = closer.shutdown(std::net::Shutdown::Both);
             }),
             child,
-            None,
-            None,
-            Arc::new(Mutex::new(String::new())),
+            crate::session::GuestOutput::default(),
             1024,
             None,
             std::time::Duration::from_secs(1),
             None,
             None,
-        );
+        )
+        .unwrap();
         let root = IpcComponent::create_root(
             Some("root".into()),
-            Inject::none(),
+            Inject::required(&["absent"]),
             Vec::new(),
             Arc::clone(&session),
             &lease,
@@ -251,8 +261,9 @@ mod tests {
         drop(reg);
 
         let ctx = Context::new();
-        let fiber = ctx.provide(&["s"], |_| Ok(())).unwrap();
-        lease.fibers.register(fiber.clone(), Some("s".into()));
+        let fiber = ctx
+            .component_dyn(root.clone(), serde_json::Value::Null)
+            .unwrap();
         assert!(matches!(
             lease.try_close(&root),
             Err(UnloadError::FibersAlive { .. })

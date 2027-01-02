@@ -175,38 +175,31 @@ impl IpcComponentHost {
         let mut child = command.spawn().map_err(IpcError::Spawn)?;
         #[cfg(windows)]
         attach_to_kill_on_close_job(&child);
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
-        let mut stderr_thread = stderr.and_then(|err| {
-            IpcSession::spawn_stderr_drainer(
-                err,
-                Arc::clone(&stderr_tail),
-                options.log_sink.clone(),
-            )
-        });
-
-        let deadline = std::time::Instant::now() + options.startup_timeout;
-        let mut stream =
-            listener.accept_for_child(&mut child, deadline, &stderr_tail, &mut stderr_thread)?;
-
-        let cleanup_fail =
-            |mut child: std::process::Child, stderr_thread: Option<std::thread::JoinHandle<()>>| {
+        let output = match crate::session::GuestOutput::start(&mut child, options.log_sink.clone())
+        {
+            Ok(output) => output,
+            Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(t) = stderr_thread {
-                    let _ = t.join();
-                }
-            };
+                return Err(IpcError::Transport(err));
+            }
+        };
+        let deadline = std::time::Instant::now() + options.startup_timeout;
+        let mut stream = listener.accept_for_child(&mut child, deadline, &output)?;
+        let cleanup_fail = |mut child: std::process::Child| {
+            let _ = child.kill();
+            let _ = child.wait();
+            output.finish();
+        };
 
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            cleanup_fail(child, stderr_thread);
-            let stderr = stderr_tail.lock().unwrap().clone();
+            cleanup_fail(child);
+            let stderr = output.stderr_tail();
             return Err(IpcError::StartupTimeout { stderr });
         }
         if let Err(err) = stream.set_read_timeout(Some(remaining)) {
-            cleanup_fail(child, stderr_thread);
+            cleanup_fail(child);
             return Err(IpcError::Transport(err));
         }
 
@@ -216,10 +209,8 @@ impl IpcComponentHost {
             Ok(None) => {
                 let _ = child.kill();
                 let status = child.wait().ok().and_then(|s| s.code());
-                if let Some(t) = stderr_thread {
-                    let _ = t.join();
-                }
-                let stderr = stderr_tail.lock().unwrap().clone();
+                output.finish();
+                let stderr = output.stderr_tail();
                 return Err(IpcError::ProcessExited { status, stderr });
             }
             Err(err)
@@ -228,22 +219,22 @@ impl IpcComponentHost {
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 ) =>
             {
-                cleanup_fail(child, stderr_thread);
-                let stderr = stderr_tail.lock().unwrap().clone();
+                cleanup_fail(child);
+                let stderr = output.stderr_tail();
                 return Err(IpcError::StartupTimeout { stderr });
             }
             Err(err) => {
-                cleanup_fail(child, stderr_thread);
+                cleanup_fail(child);
                 return Err(IpcError::Transport(err));
             }
         };
         if let Err(err) = stream.set_read_timeout(None) {
-            cleanup_fail(child, stderr_thread);
+            cleanup_fail(child);
             return Err(IpcError::Transport(err));
         }
 
         if hello.header["type"].as_str() != Some("hello") {
-            cleanup_fail(child, stderr_thread);
+            cleanup_fail(child);
             return Err(IpcError::Protocol(
                 "expected `hello` as first message".to_owned(),
             ));
@@ -254,7 +245,7 @@ impl IpcComponentHost {
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
         if found_proto != PROTOCOL_VERSION {
-            cleanup_fail(child, stderr_thread);
+            cleanup_fail(child);
             return Err(IpcError::ProtocolMismatch {
                 found: found_proto,
                 expected: PROTOCOL_VERSION,
@@ -263,7 +254,7 @@ impl IpcComponentHost {
 
         let provided_token = hello.header["token"].as_str().unwrap_or("");
         if !constant_time_eq(provided_token, &token) {
-            cleanup_fail(child, stderr_thread);
+            cleanup_fail(child);
             return Err(IpcError::AuthFailed);
         }
 
@@ -275,7 +266,7 @@ impl IpcComponentHost {
         let manifest = match parse_manifest(&manifest_val) {
             Ok(m) => m,
             Err(err) => {
-                cleanup_fail(child, stderr_thread);
+                cleanup_fail(child);
                 return Err(err);
             }
         };
@@ -289,7 +280,7 @@ impl IpcComponentHost {
             }),
             &[],
         ) {
-            cleanup_fail(child, stderr_thread);
+            cleanup_fail(child);
             return Err(IpcError::Transport(err));
         }
 
@@ -300,18 +291,14 @@ impl IpcComponentHost {
             stream.writer,
             stream.closer,
             child,
-            stdout,
-            None,
-            stderr_tail,
+            output,
             options.max_frame_bytes,
             options.call_timeout,
             options.disposer_timeout,
             options.log_sink.clone(),
             options.on_disconnect.clone(),
-        );
-        if let Some(t) = stderr_thread {
-            session.adopt_thread(t);
-        }
+        )
+        .map_err(IpcError::Transport)?;
 
         let adapter = IpcComponent::create_root(
             manifest.name.clone(),
@@ -349,10 +336,6 @@ impl IpcComponentHost {
             });
         }
         let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.fibers.register(
-            handle.clone(),
-            handle.name().or_else(|| self.manifest.name.clone()),
-        );
         if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
             let _ = handle.settle(Duration::from_secs(30));
             ctx.quiesce();
@@ -374,10 +357,6 @@ impl IpcComponentHost {
             });
         }
         let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.fibers.register(
-            handle.clone(),
-            handle.name().or_else(|| self.manifest.name.clone()),
-        );
         let _ = handle.settled().await;
         Ok(handle)
     }
@@ -401,20 +380,7 @@ impl IpcComponentHost {
                 fiber: replacement.manifest.name.clone(),
             });
         }
-        let handles = ctx.replace_component(self.component(), replacement.component())?;
-        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement
-                .lease
-                .fibers
-                .adopt_from(&self.lease.fibers, &handles);
-        }
-        if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
-            for handle in &handles {
-                let _ = handle.settle(Duration::from_secs(30));
-            }
-            ctx.quiesce();
-        }
-        Ok(handles)
+        ctx.replace_component_and_wait(self.component(), replacement.component())
     }
 
     /// Async counterpart of [`IpcComponentHost::replace_in`]: replaces all
@@ -436,19 +402,8 @@ impl IpcComponentHost {
                 fiber: replacement.manifest.name.clone(),
             });
         }
-        let handles = ctx
-            .replace_component_async(self.component(), replacement.component())
-            .await?;
-        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement
-                .lease
-                .fibers
-                .adopt_from(&self.lease.fibers, &handles);
-        }
-        for handle in &handles {
-            let _ = handle.settled().await;
-        }
-        Ok(handles)
+        ctx.replace_component_async(self.component(), replacement.component())
+            .await
     }
 
     /// Prove quiet state, close the entry gate, shut down the subprocess, and
@@ -500,6 +455,14 @@ impl IpcComponentHost {
         self.lease.is_closed()
     }
 
+    /// Evidence from an unexpected disconnect, available before the
+    /// disconnect callback and retained after unloading. Normal shutdown
+    /// produces no report.
+    #[must_use]
+    pub fn disconnect_info(&self) -> Option<crate::DisconnectInfo> {
+        self.lease.disconnect.get().cloned()
+    }
+
     /// Number of live host context and lifecycle handle entries, including
     /// derived contexts. Useful for auditing a long-lived guest before shutdown.
     #[doc(hidden)]
@@ -525,6 +488,12 @@ impl IpcComponentHost {
     /// Dynamically load an additional component module inside this running
     /// subprocess (used by shared multi-component workers such as `NodeWorker`).
     pub fn load_module(&self, entry: impl AsRef<Path>) -> Result<IpcModuleComponent, IpcError> {
+        // Hold admission through publication of the returned adapter. An
+        // unload must see either the import or the resulting component.
+        let _gate = self
+            .lease
+            .enter("load_module")
+            .ok_or_else(|| IpcError::Protocol("component host is unloaded".to_owned()))?;
         let session = self
             .session
             .lock()
@@ -532,6 +501,11 @@ impl IpcComponentHost {
             .clone()
             .ok_or_else(|| IpcError::Protocol("component host is unloaded".to_owned()))?;
         let (callback_id, manifest) = session.load_module(entry.as_ref())?;
+        if !session.is_alive() {
+            return Err(IpcError::Protocol(
+                "component process disconnected during load_module".into(),
+            ));
+        }
         let adapter = IpcComponent::create_child(
             manifest.name.clone(),
             inject_of(&manifest),
@@ -577,10 +551,6 @@ impl IpcModuleComponent {
             });
         }
         let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.fibers.register(
-            handle.clone(),
-            handle.name().or_else(|| self.manifest.name.clone()),
-        );
         if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
             let _ = handle.settle(Duration::from_secs(30));
             ctx.quiesce();
@@ -601,10 +571,6 @@ impl IpcModuleComponent {
             });
         }
         let handle = ctx.component_dyn(self.component(), config)?;
-        self.lease.fibers.register(
-            handle.clone(),
-            handle.name().or_else(|| self.manifest.name.clone()),
-        );
         let _ = handle.settled().await;
         Ok(handle)
     }
@@ -621,20 +587,7 @@ impl IpcModuleComponent {
                 fiber: self.manifest.name.clone(),
             });
         }
-        let handles = ctx.replace_component(self.component(), replacement.component())?;
-        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement
-                .lease
-                .fibers
-                .adopt_from(&self.lease.fibers, &handles);
-        }
-        if !ctx.work_executor().is_executor_thread() && !yacordis::executing_lifecycle_op() {
-            for handle in &handles {
-                let _ = handle.settle(Duration::from_secs(30));
-            }
-            ctx.quiesce();
-        }
-        Ok(handles)
+        ctx.replace_component_and_wait(self.component(), replacement.component())
     }
 
     /// Async counterpart of [`IpcModuleComponent::replace_in`].
@@ -649,19 +602,8 @@ impl IpcModuleComponent {
                 fiber: self.manifest.name.clone(),
             });
         }
-        let handles = ctx
-            .replace_component_async(self.component(), replacement.component())
-            .await?;
-        if !Arc::ptr_eq(&self.lease, &replacement.lease) {
-            replacement
-                .lease
-                .fibers
-                .adopt_from(&self.lease.fibers, &handles);
-        }
-        for handle in &handles {
-            let _ = handle.settled().await;
-        }
-        Ok(handles)
+        ctx.replace_component_async(self.component(), replacement.component())
+            .await
     }
 }
 

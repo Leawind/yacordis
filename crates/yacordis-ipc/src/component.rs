@@ -19,6 +19,7 @@ pub(crate) struct IpcComponent {
     name: Option<String>,
     inject: Inject,
     provides: Vec<String>,
+    owner: yacordis::ComponentOwner,
     session: Mutex<Option<Arc<IpcSession>>>,
     /// `None` for the root component (id 0 is owned by the guest module);
     /// `Some(GuestCallback)` for child components so dropping the adapter
@@ -35,17 +36,17 @@ impl IpcComponent {
         session: Arc<IpcSession>,
         lease: &Arc<SessionLease>,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|weak| {
-            lease.register_adapter(weak.clone());
-            Self {
-                name,
-                inject,
-                provides,
-                session: Mutex::new(Some(session)),
-                _child_callback: None,
-                apply_callback_id: ROOT_CALLBACK_ID,
-            }
-        })
+        let adapter = Arc::new(Self {
+            name,
+            inject,
+            provides,
+            owner: lease.fibers.owner(),
+            session: Mutex::new(Some(session)),
+            _child_callback: None,
+            apply_callback_id: ROOT_CALLBACK_ID,
+        });
+        lease.register_adapter(Arc::downgrade(&adapter));
+        adapter
     }
 
     pub(crate) fn create_child(
@@ -57,17 +58,19 @@ impl IpcComponent {
         lease: Arc<SessionLease>,
     ) -> Arc<Self> {
         let callback_id = cb.id();
-        Arc::new_cyclic(|weak| {
-            lease.register_adapter(weak.clone());
-            Self {
-                name,
-                inject,
-                provides,
-                session: Mutex::new(Some(session)),
-                _child_callback: Some(cb),
-                apply_callback_id: callback_id,
-            }
-        })
+        let adapter = Arc::new(Self {
+            name,
+            inject,
+            provides,
+            owner: lease.fibers.owner(),
+            session: Mutex::new(Some(session)),
+            _child_callback: Some(cb),
+            apply_callback_id: callback_id,
+        });
+        // Weak pointers from new_cyclic still have a strong count of zero
+        // and can be pruned by a concurrent registration.
+        lease.register_adapter(Arc::downgrade(&adapter));
+        adapter
     }
 
     pub(crate) fn display_name(&self) -> String {
@@ -89,8 +92,8 @@ impl IpcComponent {
             .lock()
             .unwrap()
             .clone()
-            .filter(|session| !session.lease.is_closed())
-            .ok_or_else(|| ComponentError::new("component host is unloaded"))?;
+            .filter(|session| session.is_alive())
+            .ok_or_else(|| ComponentError::new("component host is unloaded or disconnected"))?;
         let ctx_id = session.register_execution_context(ctx.clone());
         let cleanup = session.clone();
         if let Err(err) = ctx.effect("yacordis-ipc/context-cleanup", move |_| {
@@ -132,6 +135,10 @@ impl ApplyGuard {
 }
 
 impl Component for IpcComponent {
+    fn fiber_owner(&self) -> Option<yacordis::ComponentOwner> {
+        Some(self.owner.clone())
+    }
+
     fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }

@@ -24,6 +24,246 @@ fn branch(root: &Context, tag: &'static str) -> (Context, FiberHandle) {
 }
 
 #[test]
+fn dead_process_releases_caller_callbacks_even_after_plugin_disposal() {
+    let dir = TempPluginDir::new("caller-retire");
+    let entry = dir.write(
+        "callbacks.mjs",
+        r#"
+export function apply(ctx) {
+  ctx.on('attach', async (_, caller) => {
+    const view=caller.isolate('other')
+    await view.on('later', () => 42)
+    await view.once('unused', () => 42)
+    await view.middleware('inc', (n, next) => next(n+1))
+    await view.effect(() => () => {})
+    await view.effect(() => {})
+    await view.setRpc('tenant', {ping(){return 42}})
+    return true
+  })
+}
+"#,
+    );
+    let (tx, closed) = mpsc::channel();
+    let options = NodeOptions::default().with_on_disconnect(Arc::new(move |_| {
+        let _ = tx.send(());
+    }));
+    let root = Context::new();
+    let (source, owner) = branch(&root, "owner");
+    let (peer, other) = branch(&root, "other");
+    let host = NodeLoader::load_with_options(entry, &options).unwrap();
+    let plugin = host.install(&root, Value::Null).unwrap();
+    assert_eq!(
+        block_on(source.serial("attach", &Value::Null)),
+        Some(json!(true))
+    );
+    block_on(plugin.dispose_async());
+    assert!(matches!(
+        host.unload(),
+        Err(UnloadError::CallerRegistrationsAlive { .. })
+    ));
+    assert_eq!(source.bail("later", &Value::Null), Some(json!(42)));
+    assert_eq!(source.waterfall("inc", json!(1), |x| x).unwrap(), 2);
+    let rpc = source.bind_rpc("tenant").unwrap();
+    assert_eq!(block_on(rpc.call("ping", Value::Null)).unwrap(), 42);
+    assert!(
+        host.load_module(dir.write("close.mjs", "process.exit(91)"))
+            .is_err()
+    );
+    closed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(owner.is_active());
+    assert!(!rpc.is_current());
+    assert!(!source.has("tenant"));
+    assert_eq!(*peer.get::<Value>("tenant").unwrap(), "other");
+    assert_eq!(source.bail("later", &Value::Null), None);
+    assert_eq!(source.bail("unused", &Value::Null), None);
+    assert_eq!(source.waterfall("inc", json!(1), |x| x).unwrap(), 1);
+    assert_eq!(host.resource_counts(), (0, 0));
+    host.unload().unwrap();
+    source.set("tenant", Arc::new(json!("back"))).unwrap();
+    assert_eq!(*source.get::<Value>("tenant").unwrap(), "back");
+    owner.dispose();
+    other.dispose();
+}
+
+#[test]
+fn host_drop_revokes_caller_resources_even_if_log_delivery_panics() {
+    let dir = TempPluginDir::new("caller-drop");
+    let entry = dir.write(
+        "drop.mjs",
+        r#"
+export function apply(ctx) {
+  ctx.on('attach', async (_, caller) => {
+    await caller.log('error', 'broken sink')
+    await caller.setRpc('tenant', { ping() { return 1 } })
+    await caller.on('shared', () => 2)
+    return true
+  })
+}
+"#,
+    );
+    let (tx, rx) = mpsc::channel();
+    let mut options = NodeOptions::default();
+    options.ipc.log_sink = Some(Arc::new(move |_, _, message| {
+        if message == "broken sink" {
+            let _ = tx.send(());
+            panic!("simulated sink failure");
+        }
+    }));
+    let root = Context::new();
+    let (source, owner) = branch(&root, "owner");
+    let host = NodeLoader::load_with_options(entry, &options).unwrap();
+    let plugin = host.install(&root, Value::Null).unwrap();
+    assert_eq!(source.bail("attach", &Value::Null), Some(json!(true)));
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    source.on("shared", |_, _| Some(json!(3))).unwrap();
+    block_on(plugin.dispose_async());
+    assert_eq!(source.bail("shared", &Value::Null), Some(json!(2)));
+    assert!(source.bind_rpc("tenant").is_some());
+    drop(host);
+    assert_eq!(source.bail("shared", &Value::Null), Some(json!(3)));
+    assert!(!source.has("tenant"));
+    assert!(owner.is_active());
+    owner.dispose();
+}
+
+#[test]
+fn disconnect_while_caller_rpc_is_being_published_retires_late_registration() {
+    let dir = TempPluginDir::new("caller-publish");
+    let entry = dir.write(
+        "race.mjs",
+        r#"
+export function apply(ctx) {
+  ctx.on('attach',async (_, caller) => {
+    await caller.setRpc('tenant', { ping() { return 42 } })
+    return true
+  })
+}
+"#,
+    );
+    let (tx, closed) = mpsc::channel();
+    let opts = NodeOptions::default().with_on_disconnect(Arc::new(move |_| {
+        let _ = tx.send(());
+    }));
+    let root = Context::new();
+    let (source, owner) = branch(&root, "owner");
+    let host = NodeLoader::load_with_options(entry, &opts).unwrap();
+    let plugin = host.install(&root, Value::Null).unwrap();
+    let (entered, seen) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let (withdraw, withdrawn) = mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    source
+        .service_events()
+        .once("publication", move |_, _| {
+            let _ = entered.send(());
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            None
+        })
+        .unwrap();
+    source
+        .service_events()
+        .on("publication", move |ctx, _| {
+            if !ctx.has("tenant") {
+                let _ = withdraw.send(());
+            }
+            None
+        })
+        .unwrap();
+    std::thread::scope(|scope| {
+        let op = scope.spawn(|| source.bail("attach", &Value::Null));
+        seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(source.bind_rpc("tenant").is_some());
+        assert!(
+            host.load_module(dir.write("close.mjs", "process.exit(92)"))
+                .is_err()
+        );
+        assert!(!host.is_alive());
+        // Withdrawal must not wait for the original publication observer.
+        withdrawn.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(source.bind_rpc("tenant").is_none());
+        release.send(()).unwrap();
+        assert_eq!(op.join().unwrap(), None);
+    });
+    closed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(plugin.is_disposed());
+    assert!(owner.is_active());
+    assert!(!source.has("tenant"));
+    assert_eq!(host.resource_counts(), (0, 0));
+    host.unload().unwrap();
+    owner.dispose();
+}
+
+#[test]
+fn dead_session_with_a_pending_call_cannot_revoke_a_successor_with_identical_metadata() {
+    let dir = TempPluginDir::new("caller-successor");
+    let entry = dir.write(
+        "rpc.mjs",
+        r#"
+export function apply(ctx, version) {
+  ctx.on(version, async (_, caller) => {
+    await caller.setRpc('tenant', {
+      version() { return version },
+      async hang() {
+        await ctx.emit('entered')
+        return new Promise(() => {})
+      }
+    }, { event: 'rpc/shared' })
+    return true
+  })
+}
+"#,
+    );
+    let root = Context::new();
+    let (source, owner) = branch(&root, "owner");
+    let (enter, entered) = mpsc::channel();
+    root.on("entered", move |_, _| {
+        let _ = enter.send(());
+        None
+    })
+    .unwrap();
+    let (notify, closed) = mpsc::channel();
+    let opts = NodeOptions::default()
+        .with_call_timeout(Duration::from_secs(10))
+        .with_on_disconnect(Arc::new(move |_| {
+            let _ = notify.send(());
+        }));
+    let old = NodeLoader::load_with_options(&entry, &opts).unwrap();
+    let new = NodeLoader::load_with_options(entry, &NodeOptions::default()).unwrap();
+    let first = old.install(&root, json!("old")).unwrap();
+    let second = new.install(&root, json!("new")).unwrap();
+    assert_eq!(source.bail("old", &Value::Null), Some(json!(true)));
+    let rpc = source.bind_rpc("tenant").unwrap();
+    let metadata = source.get::<Value>("tenant").unwrap();
+    let successor = std::thread::scope(|scope| {
+        let blocked = scope.spawn(|| rpc.call_blocking("hang", Value::Null));
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(source.bail("new", &Value::Null), Some(json!(true)));
+        assert_eq!(source.get::<Value>("tenant").unwrap(), metadata);
+        let successor = source.bind_rpc("tenant").unwrap();
+        assert!(!rpc.is_current());
+        assert!(
+            old.load_module(dir.write("close.mjs", "process.exit(93)"))
+                .is_err()
+        );
+        assert!(blocked.join().unwrap().is_err());
+        successor
+    });
+    closed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(first.is_disposed());
+    assert_eq!(old.resource_counts(), (0, 0));
+    old.unload().unwrap();
+    assert!(second.is_active());
+    assert_eq!(
+        successor.call_blocking("version", Value::Null).unwrap(),
+        "new"
+    );
+    drop(new);
+    assert!(owner.is_active());
+    assert!(!source.has("tenant"));
+    owner.dispose();
+}
+
+#[test]
 fn registration_and_dispatch_views_survive_nested_and_concurrent_frames() {
     let dir = TempPluginDir::new("event-views");
     let entry = dir.write("views.mjs", r#"

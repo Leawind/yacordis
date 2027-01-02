@@ -25,6 +25,6 @@ pub use protocol::{
     write_frame,
 };
 pub use schema::parse_schema;
-pub use session::{DisconnectCallback, LogSink, log_level};
+pub use session::{DisconnectCallback, DisconnectInfo, LogSink, log_level};
 pub use transport::TransportKind;
 pub use yacordis_loader::{ComponentManifest, UnloadError};

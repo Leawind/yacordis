@@ -28,6 +28,30 @@ fn frame_round_trip_with_json_and_binary() {
 }
 
 #[test]
+fn only_eof_on_a_frame_boundary_is_clean() {
+    let mut wire = Vec::new();
+    write_frame(
+        &mut wire,
+        &json!({"type": "host_reply", "data": "🦀"}),
+        b"payload",
+    )
+    .unwrap();
+    assert!(
+        read_frame(&mut &wire[..0], MAX_FRAME_BYTES)
+            .unwrap()
+            .is_none()
+    );
+    for cut in 1..wire.len() {
+        let err = read_frame(&mut &wire[..cut], MAX_FRAME_BYTES).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "cut at byte {cut}"
+        );
+    }
+}
+
+#[test]
 fn frame_rejects_oversized_and_inconsistent_lengths() {
     let mut wire = Vec::new();
     write_frame(&mut wire, &json!({ "ok": true }), b"payload").expect("write");

@@ -4,8 +4,7 @@
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::Child;
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -167,13 +166,12 @@ impl Listener {
     }
 
     /// Wait for the child to connect, failing fast if the child exits early.
-    /// Reaps the child and joins `stderr_thread` on every error path.
+    /// Reaps the child and collects diagnostic output on every error path.
     pub(crate) fn accept_for_child(
         &self,
         child: &mut Child,
         deadline: Instant,
-        stderr_buf: &Arc<Mutex<String>>,
-        stderr_thread: &mut Option<JoinHandle<()>>,
+        output: &crate::session::GuestOutput,
     ) -> Result<DuplexStream, IpcError> {
         loop {
             match self.try_accept() {
@@ -182,18 +180,14 @@ impl Listener {
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(t) = stderr_thread.take() {
-                        let _ = t.join();
-                    }
+                    output.finish();
                     return Err(IpcError::Transport(err));
                 }
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    if let Some(t) = stderr_thread.take() {
-                        let _ = t.join();
-                    }
-                    let stderr = stderr_buf.lock().unwrap().clone();
+                    output.finish();
+                    let stderr = output.stderr_tail();
                     return Err(IpcError::ProcessExited {
                         status: status.code(),
                         stderr,
@@ -203,19 +197,15 @@ impl Listener {
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(t) = stderr_thread.take() {
-                        let _ = t.join();
-                    }
+                    output.finish();
                     return Err(IpcError::Transport(err));
                 }
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(t) = stderr_thread.take() {
-                    let _ = t.join();
-                }
-                let stderr = stderr_buf.lock().unwrap().clone();
+                output.finish();
+                let stderr = output.stderr_tail();
                 return Err(IpcError::StartupTimeout { stderr });
             }
             std::thread::sleep(Duration::from_millis(5));

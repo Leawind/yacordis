@@ -6,7 +6,7 @@ use std::future::Future;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::pin::Pin;
-use std::process::{Child, ChildStderr, ChildStdout};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -29,11 +29,36 @@ use crate::protocol::{Frame, inject_of, parse_inject, parse_manifest, read_frame
 use crate::schema::parse_schema;
 
 /// Optional sink receiving guest `log` calls and forwarded stdout/stderr lines.
+/// Long lines are forwarded in chunks of up to 64 KiB of input. A panic in
+/// the sink does not abort a guest call or stop draining the process pipes.
 pub type LogSink = Arc<dyn Fn(i32, &str, &str) + Send + Sync>;
+
+fn deliver_log(sink: &LogSink, level: i32, target: &str, message: &str) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sink(level, target, message);
+    }));
+}
 
 /// Optional callback invoked when a guest subprocess disconnects unexpectedly
 /// (for example on crash or OOM) rather than through an intentional `unload`.
 pub type DisconnectCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Evidence captured when a live guest unexpectedly loses its transport.
+/// Guest output is diagnostic data, not a trustworthy exit classification.
+#[derive(Clone, Debug)]
+pub struct DisconnectInfo {
+    /// Operating system process ID assigned at spawn.
+    pub pid: u32,
+    /// Exit status, if available. The host terminates unresponsive guests.
+    pub status: Option<std::process::ExitStatus>,
+    /// Transport error or unexpected termination reported by the reader.
+    pub reason: String,
+    /// Last 64 KiB of guest standard error, on a best-effort basis.
+    pub stderr_tail: String,
+    /// A fatal allocation failure was reported by the guest. A system
+    /// memory kill can leave no such diagnostic.
+    pub suspected_oom: bool,
+}
 
 /// Log levels matching `yacordis-component-api::abi::log_level`.
 pub mod log_level {
@@ -48,6 +73,7 @@ pub mod log_level {
 }
 
 const MAX_STDERR_TAIL_BYTES: usize = 64 * 1024;
+const MAX_LOG_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct ContextEntry {
@@ -90,6 +116,9 @@ struct Resources {
     // lazily instead of retaining an entry for every short-lived label.
     isolate_namespace: Option<IsolateNamespace>,
     handles: HashMap<u64, (u64, LifecycleHandle)>,
+    // Unlike listeners and middleware, an RPC publication has no guest
+    // lifecycle handle. Keep its weak revoker until the callback retires.
+    caller_rpcs: HashMap<u64, Disposer>,
 }
 
 impl Resources {
@@ -121,14 +150,20 @@ impl Resources {
         );
     }
 
-    fn retain_caller(&mut self, ctx_id: u64) -> Option<u64> {
-        let root = self.contexts.get(&ctx_id)?.root_ctx_id;
-        let execution = self.executions.get_mut(&root)?;
+    // A caller may expire between context resolution and registration.
+    // Only a known apply context can skip retaining a caller lease.
+    fn retain_caller(&mut self, ctx_id: u64) -> Result<Option<u64>, String> {
+        let root = self
+            .contexts
+            .get(&ctx_id)
+            .ok_or_else(|| format!("unknown or disposed context id `{ctx_id}`"))?
+            .root_ctx_id;
+        let execution = self.executions.get_mut(&root).unwrap();
         if execution.caller_leases == 0 {
-            return None;
+            return Ok(None);
         }
         execution.caller_leases += 1;
-        Some(root)
+        Ok(Some(root))
     }
 
     fn derive(&mut self, ctx_id: u64, new_id: u64, ctx: Context) -> Result<(), String> {
@@ -275,30 +310,36 @@ struct TimeoutWheel {
     entries: Mutex<BTreeMap<Deadline, Weak<AsyncFrameChannel>>>,
     cv: Condvar,
     next_id: AtomicU64,
+    worker: OnceLock<JoinHandle<()>>,
 }
 
 impl TimeoutWheel {
     fn global() -> &'static Self {
         static WHEEL: OnceLock<TimeoutWheel> = OnceLock::new();
-        WHEEL.get_or_init(|| {
-            let wheel = TimeoutWheel {
-                entries: Mutex::new(BTreeMap::new()),
-                cv: Condvar::new(),
-                next_id: AtomicU64::new(1),
-            };
-            std::thread::Builder::new()
-                .name("yacordis-ipc-timeout".to_owned())
-                .spawn(timeout_wheel_loop)
-                .expect("spawn IPC timeout worker");
-            wheel
+        WHEEL.get_or_init(|| TimeoutWheel {
+            entries: Mutex::new(BTreeMap::new()),
+            cv: Condvar::new(),
+            next_id: AtomicU64::new(1),
+            worker: OnceLock::new(),
         })
     }
 
-    fn schedule(deadline: Instant, channel: Weak<AsyncFrameChannel>) -> TimeoutRegistration {
+    fn schedule(
+        deadline: Instant,
+        channel: Weak<AsyncFrameChannel>,
+    ) -> io::Result<TimeoutRegistration> {
         let wheel = Self::global();
         let id = wheel.next_id.fetch_add(1, Ordering::Relaxed);
         let key = (deadline, id);
         let mut entries = wheel.entries.lock().unwrap();
+        // Serialize first use with insertion. A failed spawn leaves the
+        // table empty and later invocations can retry.
+        if wheel.worker.get().is_none() {
+            let worker = std::thread::Builder::new()
+                .name("yacordis-ipc-timeout".to_owned())
+                .spawn(timeout_wheel_loop)?;
+            let _ = wheel.worker.set(worker);
+        }
         entries.insert(key, channel);
         if entries
             .first_key_value()
@@ -306,7 +347,7 @@ impl TimeoutWheel {
         {
             wheel.cv.notify_one();
         }
-        TimeoutRegistration(key)
+        Ok(TimeoutRegistration(key))
     }
 }
 
@@ -500,12 +541,21 @@ fn block_on_sync<F: Future>(fut: F) -> F::Output {
 struct CallerContextGuard {
     session: Arc<IpcSession>,
     ctx_id: u64,
-    _registration: Option<Arc<()>>,
+    registration: Option<(u64, Arc<()>)>,
 }
 
 impl Drop for CallerContextGuard {
     fn drop(&mut self) {
-        self.session.release_execution(self.ctx_id);
+        let mut resources = self.session.resources.lock().unwrap();
+        // Replaced RPCs release their receipts immediately. Callback IDs
+        // are unique for the lifetime of the guest session.
+        let receipt = self
+            .registration
+            .as_ref()
+            .and_then(|(id, _)| resources.caller_rpcs.remove(id));
+        let released = resources.release(self.ctx_id);
+        drop(resources);
+        drop((receipt, released));
     }
 }
 
@@ -525,17 +575,19 @@ impl GuestCallback {
         }
     }
 
-    fn registered(session: &Arc<IpcSession>, callback_id: u64, ctx_id: u64) -> Self {
-        let root = session.resources.lock().unwrap().retain_caller(ctx_id);
-        Self {
+    fn registered(
+        session: &Arc<IpcSession>,
+        callback_id: u64,
+        ctx_id: u64,
+    ) -> Result<Self, String> {
+        let mut callback = Self::new(session.clone(), callback_id);
+        let root = session.resources.lock().unwrap().retain_caller(ctx_id)?;
+        callback.caller = root.map(|ctx_id| CallerContextGuard {
             session: session.clone(),
-            callback_id,
-            caller: root.map(|ctx_id| CallerContextGuard {
-                session: session.clone(),
-                ctx_id,
-                _registration: Some(session.lease.retain_caller_registration()),
-            }),
-        }
+            ctx_id,
+            registration: Some((callback_id, session.lease.retain_caller_registration())),
+        });
+        Ok(callback)
     }
 
     // Even an empty effect has a live early-disposal handle. Keep the lease
@@ -593,6 +645,59 @@ struct Transfers {
 
 type LoadModuleReplySender = mpsc::Sender<Result<(u64, ComponentManifest), String>>;
 
+/// Drain both pipes before the handshake. A module can log more than a
+/// pipe's capacity during import, before the IPC reader exists.
+#[derive(Default)]
+pub(crate) struct GuestOutput {
+    stderr: Arc<Mutex<String>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl GuestOutput {
+    pub(crate) fn start(child: &mut Child, sink: Option<LogSink>) -> io::Result<Self> {
+        let mut output = Self::default();
+        let threads = output.threads.get_mut().unwrap();
+        if let Some(stderr) = child.stderr.take() {
+            let tail = output.stderr.clone();
+            let sink = sink.clone();
+            threads.push(
+                std::thread::Builder::new()
+                    .name("yacordis-ipc-stderr".into())
+                    .spawn(move || {
+                        drain_output_stream(stderr, log_level::WARN, "stderr", sink, Some(tail))
+                    })?,
+            );
+        }
+        if let Some(stdout) = child.stdout.take() {
+            threads.push(
+                std::thread::Builder::new()
+                    .name("yacordis-ipc-stdout".into())
+                    .spawn(move || {
+                        drain_output_stream(stdout, log_level::INFO, "stdout", sink, None)
+                    })?,
+            );
+        }
+        Ok(output)
+    }
+
+    /// After reaping, collect trailing diagnostics without waiting forever
+    /// for a blocked user sink or an inherited pipe held by a descendant.
+    pub(crate) fn finish(&self) {
+        let mut threads = self.threads.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline && threads.iter().any(|t| !t.is_finished()) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for thread in threads.drain(..).filter(JoinHandle::is_finished) {
+            let _ = thread.join();
+        }
+    }
+
+    pub(crate) fn stderr_tail(&self) -> String {
+        self.stderr.lock().unwrap().clone()
+    }
+}
+
 pub(crate) struct IpcSession {
     pub(crate) lease: Arc<SessionLease>,
     writer: Mutex<Box<dyn Write + Send>>,
@@ -616,7 +721,9 @@ pub(crate) struct IpcSession {
     shutdown_cv: Condvar,
     threads: Mutex<Vec<JoinHandle<()>>>,
     child: Mutex<Option<Child>>,
-    stderr_tail: Arc<Mutex<String>>,
+    pid: u32,
+    exit_status: OnceLock<Option<std::process::ExitStatus>>,
+    output: GuestOutput,
 }
 
 impl IpcSession {
@@ -627,15 +734,13 @@ impl IpcSession {
         writer: Box<dyn Write + Send>,
         closer: Arc<dyn Fn() + Send + Sync>,
         child: Child,
-        stdout: Option<ChildStdout>,
-        stderr: Option<ChildStderr>,
-        stderr_tail: Arc<Mutex<String>>,
+        output: GuestOutput,
         max_frame_bytes: usize,
         call_timeout: Option<Duration>,
         disposer_timeout: Duration,
         log_sink: Option<LogSink>,
         on_disconnect: Option<DisconnectCallback>,
-    ) -> Arc<Self> {
+    ) -> io::Result<Arc<Self>> {
         let session = Arc::new(Self {
             lease,
             writer: Mutex::new(writer),
@@ -660,77 +765,36 @@ impl IpcSession {
             }),
             shutdown_cv: Condvar::new(),
             threads: Mutex::new(Vec::new()),
+            pid: child.id(),
+            exit_status: OnceLock::new(),
             child: Mutex::new(Some(child)),
-            stderr_tail,
+            output,
         });
 
-        let (bg_tx, bg_rx) = mpsc::channel::<BackgroundHostCall>();
-
-        let bg_session = Arc::clone(&session);
-        let bg_thread = std::thread::Builder::new()
-            .name("yacordis-ipc-bg".to_owned())
-            .spawn(move || bg_worker_loop(bg_session, bg_rx))
-            .expect("spawn yacordis-ipc background worker");
-
-        let reader_session = Arc::clone(&session);
-        let reader_thread = std::thread::Builder::new()
-            .name("yacordis-ipc-reader".to_owned())
-            .spawn(move || reader_loop(reader_session, reader, bg_tx, max_frame_bytes))
-            .expect("spawn yacordis-ipc reader");
-
-        let mut threads = session.threads.lock().unwrap();
-        threads.push(reader_thread);
-        threads.push(bg_thread);
-
-        if let Some(out) = stdout {
-            let sink = session.log_sink.clone();
-            if let Ok(handle) = std::thread::Builder::new()
-                .name("yacordis-ipc-stdout".to_owned())
-                .spawn(move || drain_output_stream(out, log_level::INFO, "stdout", sink, None))
-            {
-                threads.push(handle);
-            }
+        let launch = || -> io::Result<()> {
+            let mut threads = session.threads.lock().unwrap();
+            let (bg_tx, bg_rx) = mpsc::channel::<BackgroundHostCall>();
+            let bg_session = Arc::clone(&session);
+            threads.push(
+                std::thread::Builder::new()
+                    .name("yacordis-ipc-bg".to_owned())
+                    .spawn(move || bg_worker_loop(bg_session, bg_rx))?,
+            );
+            let reader_session = Arc::clone(&session);
+            threads.push(
+                std::thread::Builder::new()
+                    .name("yacordis-ipc-reader".to_owned())
+                    .spawn(move || reader_loop(reader_session, reader, bg_tx, max_frame_bytes))?,
+            );
+            Ok(())
+        };
+        if let Err(err) = launch() {
+            // No reader exists to observe a graceful shutdown.
+            session.dead.store(true, Ordering::Release);
+            session.shutdown(Duration::ZERO);
+            return Err(err);
         }
-        if let Some(err) = stderr {
-            let sink = session.log_sink.clone();
-            let tail = Arc::clone(&session.stderr_tail);
-            if let Ok(handle) = std::thread::Builder::new()
-                .name("yacordis-ipc-stderr".to_owned())
-                .spawn(move || {
-                    drain_output_stream(err, log_level::WARN, "stderr", sink, Some(tail))
-                })
-            {
-                threads.push(handle);
-            }
-        }
-        drop(threads);
-
-        session
-    }
-
-    /// Spawn a stderr drainer before the IPC handshake completes.
-    pub(crate) fn spawn_stderr_drainer(
-        stderr: ChildStderr,
-        stderr_tail: Arc<Mutex<String>>,
-        log_sink: Option<LogSink>,
-    ) -> Option<JoinHandle<()>> {
-        std::thread::Builder::new()
-            .name("yacordis-ipc-stderr".to_owned())
-            .spawn(move || {
-                drain_output_stream(
-                    stderr,
-                    log_level::WARN,
-                    "stderr",
-                    log_sink,
-                    Some(stderr_tail),
-                )
-            })
-            .ok()
-    }
-
-    /// Register an already-spawned stderr drainer so shutdown joins it cleanly.
-    pub(crate) fn adopt_thread(&self, handle: JoinHandle<()>) {
-        self.threads.lock().unwrap().push(handle);
+        Ok(session)
     }
 
     /// Allocate a fresh odd context id and record it as the root of an `apply`
@@ -749,7 +813,7 @@ impl IpcSession {
             CallerContextGuard {
                 session: Arc::clone(self),
                 ctx_id,
-                _registration: None,
+                registration: None,
             },
         )
     }
@@ -758,6 +822,58 @@ impl IpcSession {
         // Drop staged buffers and release any read pins outside the table lock.
         let released = self.resources.lock().unwrap().release(ctx_id);
         drop(released);
+    }
+
+    // Serialize insertion with the disconnect sweep. A callback may have
+    // entered setup before disconnect but finished after the sweep.
+    fn track_effect(&self, ctx_id: u64, handle_id: u64, effect: EffectHandle) {
+        let mut resources = self.resources.lock().unwrap();
+        if self.dead.load(Ordering::Acquire) || !resources.contexts.contains_key(&ctx_id) {
+            drop(resources);
+            effect.dispose();
+            return;
+        }
+        resources.insert_handle(ctx_id, handle_id, LifecycleHandle::Effect(effect));
+    }
+
+    fn track_caller_rpc(&self, callback_id: u64, revoke: Disposer) {
+        let mut resources = self.resources.lock().unwrap();
+        if self.dead.load(Ordering::Acquire) {
+            drop(resources);
+            revoke();
+            return;
+        }
+        resources.caller_rpcs.insert(callback_id, revoke);
+    }
+
+    /// Release only callbacks backed by this guest. The caller owns its
+    /// independent values. Child fibers use the regular fiber ownership path.
+    /// Called after marking the session dead, never while holding a gate.
+    pub(crate) fn revoke_caller_registrations(&self) {
+        let (mut effects, rpcs) = {
+            let mut resources = self.resources.lock().unwrap();
+            let effects: Vec<_> = resources
+                .handles
+                .iter()
+                .filter_map(|(&id, (root, handle))| match handle {
+                    LifecycleHandle::Effect(effect)
+                        if resources.executions.get(root)?.caller_leases > 0 =>
+                    {
+                        Some((id, effect.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (effects, std::mem::take(&mut resources.caller_rpcs))
+        };
+        // Dropping callbacks can release caller executions recursively.
+        effects.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+        for (_, effect) in effects {
+            effect.dispose();
+        }
+        for revoke in rpcs.into_values() {
+            revoke();
+        }
     }
 
     fn context_entry(&self, ctx_id: u64) -> Option<ContextEntry> {
@@ -780,7 +896,7 @@ impl IpcSession {
 
     fn emit_log(&self, level: i32, target: &str, message: &str) {
         if let Some(sink) = &self.log_sink {
-            sink(level, target, message);
+            deliver_log(sink, level, target, message);
         } else {
             let label = match level {
                 log_level::DEBUG => "DEBUG",
@@ -788,7 +904,7 @@ impl IpcSession {
                 log_level::WARN => "WARN",
                 _ => "ERROR",
             };
-            eprintln!("[{label}] [{target}] {message}");
+            let _ = writeln!(io::stderr(), "[{label}] [{target}] {message}");
         }
     }
 
@@ -854,9 +970,6 @@ impl IpcSession {
         &self,
         entry_path: &Path,
     ) -> Result<(u64, ComponentManifest), IpcError> {
-        let Some(_gate) = self.lease.enter("load_module") else {
-            return Err(IpcError::Protocol("component host is unloaded".to_owned()));
-        };
         if self.dead.load(Ordering::Acquire) {
             return Err(IpcError::Protocol(
                 "component process disconnected".to_owned(),
@@ -995,10 +1108,14 @@ impl IpcSession {
                         let disposers = result
                             .disposers
                             .into_iter()
-                            .map(|disposer_id| {
-                                let cb = GuestCallback::registered(self, disposer_id, ctx_id);
+                            .filter_map(|disposer_id| {
+                                let cb =
+                                    GuestCallback::registered(self, disposer_id, ctx_id).ok()?;
                                 let session = Arc::clone(self);
-                                Box::new(move || {
+                                Some(Box::new(move || {
+                                    if session.dead.load(Ordering::Acquire) {
+                                        return;
+                                    }
                                     if let Invocation::Failed(err) = session.invoke(
                                         "disposer",
                                         cb.id(),
@@ -1012,7 +1129,7 @@ impl IpcSession {
                                             &format!("disposer failed: {err}"),
                                         );
                                     }
-                                }) as Disposer
+                                }) as Disposer)
                             })
                             .collect();
                         return Invocation::Disposers(disposers);
@@ -1096,18 +1213,27 @@ impl IpcSession {
             if let Some(cid) = caller_ctx_id {
                 request["caller_ctx_id"] = Value::from(cid);
             }
-            if let Err(err) = session.send_frame(&request, &[]) {
-                guard.disarm();
-                return AsyncInvocation::Failed(format!("failed to send invoke frame: {err}"));
-            }
-
             let timeout = if kind == "disposer" {
                 Some(session.disposer_timeout)
             } else {
                 session.call_timeout
             };
-            let _deadline =
-                timeout.map(|t| TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch)));
+            let _deadline = match timeout
+                .map(|t| TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch)))
+                .transpose()
+            {
+                Ok(registration) => registration,
+                Err(err) => {
+                    guard.disarm();
+                    return AsyncInvocation::Failed(format!(
+                        "failed to schedule IPC timeout: {err}"
+                    ));
+                }
+            };
+            if let Err(err) = session.send_frame(&request, &[]) {
+                guard.disarm();
+                return AsyncInvocation::Failed(format!("failed to send invoke frame: {err}"));
+            }
 
             loop {
                 match ch.recv().await {
@@ -1134,17 +1260,19 @@ impl IpcSession {
                             let disposers = result
                                 .disposers
                                 .into_iter()
-                                .map(|disposer_id| {
-                                    let cb = Arc::new(GuestCallback::registered(
-                                        &session,
-                                        disposer_id,
-                                        ctx_id,
-                                    ));
+                                .filter_map(|disposer_id| {
+                                    let cb = Arc::new(
+                                        GuestCallback::registered(&session, disposer_id, ctx_id)
+                                            .ok()?,
+                                    );
                                     let disp_session = Arc::clone(&session);
-                                    Box::new(move || {
+                                    Some(Box::new(move || {
                                         let cb = Arc::clone(&cb);
                                         let disp_session = Arc::clone(&disp_session);
                                         Box::pin(async move {
+                                            if disp_session.dead.load(Ordering::Acquire) {
+                                                return;
+                                            }
                                             if let AsyncInvocation::Failed(err) = disp_session
                                                 .invoke_async(
                                                     "disposer",
@@ -1164,7 +1292,7 @@ impl IpcSession {
                                             }
                                         })
                                             as BoxFuture<'static, ()>
-                                    }) as AsyncDisposer
+                                    }) as AsyncDisposer)
                                 })
                                 .collect();
                             return AsyncInvocation::Disposers(disposers);
@@ -1252,16 +1380,20 @@ impl IpcSession {
                 "caller_ctx_id": caller_ctx_id,
                 "args": value,
             });
+            let _deadline = session
+                .call_timeout
+                .map(|t| TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch)))
+                .transpose()
+                .map_err(|err| {
+                    guard.disarm();
+                    ComponentError::new(format!("failed to schedule IPC timeout: {err}"))
+                })?;
             if let Err(err) = session.send_frame(&request, &[]) {
                 guard.disarm();
                 return Err(CordisError::ComponentError(ComponentError::new(format!(
                     "failed to send middleware invoke frame: {err}"
                 ))));
             }
-
-            let _deadline = session
-                .call_timeout
-                .map(|t| TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch)));
 
             let mut next_slot = Some(next);
             loop {
@@ -1487,6 +1619,9 @@ impl IpcSession {
         call: HostCall,
         ctx_override: Option<(u64, Context)>,
     ) -> Result<(Value, Vec<u8>), String> {
+        if self.dead.load(Ordering::Acquire) {
+            return Err("component process disconnected".to_owned());
+        }
         let op = call.op.as_str();
 
         match op {
@@ -1618,7 +1753,7 @@ impl IpcSession {
                 let handle_id = call.params["handle_id"]
                     .as_u64()
                     .ok_or_else(|| "effect requires numeric `handle_id`".to_owned())?;
-                let cb = GuestCallback::registered(self, callback_id, call.ctx_id);
+                let cb = GuestCallback::registered(self, callback_id, call.ctx_id)?;
                 let session = Arc::clone(self);
                 let effect_ctx_id = call.ctx_id;
                 let handle = ctx
@@ -1643,11 +1778,7 @@ impl IpcSession {
                     })
                     .await
                     .map_err(|err| err.to_string())?;
-                self.resources.lock().unwrap().insert_handle(
-                    call.ctx_id,
-                    handle_id,
-                    LifecycleHandle::Effect(handle),
-                );
+                self.track_effect(call.ctx_id, handle_id, handle);
                 return Ok((Value::Null, Vec::new()));
             }
             "component" => {
@@ -1669,15 +1800,12 @@ impl IpcSession {
                     inject_of(&manifest),
                     manifest.provides.clone(),
                     Arc::clone(self),
-                    GuestCallback::registered(self, callback_id, call.ctx_id),
+                    GuestCallback::registered(self, callback_id, call.ctx_id)?,
                     Arc::clone(&self.lease),
                 );
                 let handle = ctx
                     .component_dyn(child, config)
                     .map_err(|err| err.to_string())?;
-                self.lease
-                    .fibers
-                    .register(handle.clone(), handle.name().or(manifest.name));
                 let snapshot = handle.settled().await;
                 let fiber_id = handle.id();
                 let state = snapshot.state.as_str();
@@ -1714,6 +1842,9 @@ impl IpcSession {
         call: HostCall,
         ctx_override: Option<&(u64, Context)>,
     ) -> Result<(Value, Vec<u8>), String> {
+        if self.dead.load(Ordering::Acquire) {
+            return Err("component process disconnected".to_owned());
+        }
         let op = call.op.as_str();
 
         if op == "log" {
@@ -1901,7 +2032,8 @@ impl IpcSession {
                 let callback_id = call.params[callback_key]
                     .as_u64()
                     .ok_or_else(|| format!("{op} requires numeric `{callback_key}`"))?;
-                let cb = Arc::new(GuestCallback::registered(self, callback_id, call.ctx_id));
+                let cb = Arc::new(GuestCallback::registered(self, callback_id, call.ctx_id)?);
+                let caller_rpc = cb.caller.is_some();
                 let cb_sync = Arc::clone(&cb);
                 let cb_async = cb;
                 let session_sync = Arc::clone(self);
@@ -1975,8 +2107,16 @@ impl IpcSession {
                     }
                 };
                 if op == "set" {
-                    ctx.set_rpc_event(&name, call.params["value"].clone(), sync_fn, async_fn)
+                    let metadata = call.params["value"].clone();
+                    if caller_rpc {
+                        ctx.set_revocable_rpc_event(&name, metadata, sync_fn, async_fn, |revoke| {
+                            self.track_caller_rpc(callback_id, revoke)
+                        })
                         .map_err(|err| err.to_string())?;
+                    } else {
+                        ctx.set_rpc_event(&name, metadata, sync_fn, async_fn)
+                            .map_err(|err| err.to_string())?;
+                    }
                     return Ok((Value::Null, Vec::new()));
                 }
                 let handle_id = call.params["handle_id"]
@@ -1993,11 +2133,7 @@ impl IpcSession {
                     ctx.on_dual(name, sync_fn, async_fn)
                         .map_err(|err| err.to_string())?
                 };
-                self.resources.lock().unwrap().insert_handle(
-                    call.ctx_id,
-                    handle_id,
-                    LifecycleHandle::Effect(handle),
-                );
+                self.track_effect(call.ctx_id, handle_id, handle);
                 Ok((Value::Null, Vec::new()))
             }
             "emit" => {
@@ -2039,7 +2175,7 @@ impl IpcSession {
                     .as_u64()
                     .ok_or_else(|| "middleware requires numeric `handle_id`".to_owned())?;
                 let prepend = call.params["prepend"].as_bool().unwrap_or(false);
-                let cb = Arc::new(GuestCallback::registered(self, callback_id, call.ctx_id));
+                let cb = Arc::new(GuestCallback::registered(self, callback_id, call.ctx_id)?);
                 let cb_sync = Arc::clone(&cb);
                 let cb_async = cb;
                 let session_sync = Arc::clone(self);
@@ -2094,11 +2230,7 @@ impl IpcSession {
                     ctx.middleware_dual(name, sync_mw, async_mw)
                         .map_err(|err| err.to_string())?
                 };
-                self.resources.lock().unwrap().insert_handle(
-                    call.ctx_id,
-                    handle_id,
-                    LifecycleHandle::Effect(handle),
-                );
+                self.track_effect(call.ctx_id, handle_id, handle);
                 Ok((Value::Null, Vec::new()))
             }
             "waterfall" => {
@@ -2137,7 +2269,7 @@ impl IpcSession {
                 let handle_id = call.params["handle_id"]
                     .as_u64()
                     .ok_or_else(|| "effect requires numeric `handle_id`".to_owned())?;
-                let cb = GuestCallback::registered(self, callback_id, call.ctx_id);
+                let cb = GuestCallback::registered(self, callback_id, call.ctx_id)?;
                 let session = Arc::clone(self);
                 let effect_ctx_id = call.ctx_id;
                 let handle = ctx
@@ -2149,11 +2281,7 @@ impl IpcSession {
                         }
                     })
                     .map_err(|err| err.to_string())?;
-                self.resources.lock().unwrap().insert_handle(
-                    call.ctx_id,
-                    handle_id,
-                    LifecycleHandle::Effect(handle),
-                );
+                self.track_effect(call.ctx_id, handle_id, handle);
                 Ok((Value::Null, Vec::new()))
             }
             "component" => {
@@ -2174,7 +2302,7 @@ impl IpcSession {
                     inject_of(&manifest),
                     manifest.provides.clone(),
                     Arc::clone(self),
-                    GuestCallback::registered(self, callback_id, call.ctx_id),
+                    GuestCallback::registered(self, callback_id, call.ctx_id)?,
                     Arc::clone(&self.lease),
                 );
                 let handle = ctx
@@ -2182,9 +2310,6 @@ impl IpcSession {
                     .map_err(|err| err.to_string())?;
                 let fiber_id = handle.id();
                 let state = handle.state().as_str();
-                self.lease
-                    .fibers
-                    .register(handle.clone(), handle.name().or(manifest.name));
                 self.resources.lock().unwrap().insert_handle(
                     call.ctx_id,
                     handle_id,
@@ -2365,19 +2490,20 @@ impl IpcSession {
     }
 
     fn mark_disconnected(&self, reason: String) {
+        // Once sealed, neither direct Context installs nor replacement
+        // commits can add a binding after the disconnect snapshot.
+        self.lease.fibers.seal();
         let was_dead = self.dead.swap(true, Ordering::AcqRel);
-        let senders: Vec<FrameSink> = {
-            let mut active = self.active_frames.lock().unwrap();
-            active.drain().map(|(_, tx)| tx).collect()
-        };
-        for tx in senders {
+        let unexpected = !was_dead && !self.shutting_down.load(Ordering::Acquire);
+        (self.closer)();
+        // Take the tables without allocating a second list of every
+        // waiter. A wake can synchronously re-enter the host.
+        let senders = std::mem::take(&mut *self.active_frames.lock().unwrap());
+        let load_waiters = std::mem::take(&mut *self.pending_load_modules.lock().unwrap());
+        for tx in senders.into_values() {
             let _ = tx.send(FrameEvent::Disconnected(reason.clone()));
         }
-        let load_waiters: Vec<LoadModuleReplySender> = {
-            let mut pending = self.pending_load_modules.lock().unwrap();
-            pending.drain().map(|(_, tx)| tx).collect()
-        };
-        for tx in load_waiters {
+        for tx in load_waiters.into_values() {
             let _ = tx.send(Err(reason.clone()));
         }
         let mut state = self.shutdown_state.lock().unwrap();
@@ -2385,27 +2511,69 @@ impl IpcSession {
         self.shutdown_cv.notify_all();
         drop(state);
 
-        // Unexpected crash/OOM: immediately dispose live fibers so zombie
-        // services vanish from `Context`, then notify `on_disconnect`.
-        if !was_dead && !self.shutting_down.load(Ordering::Acquire) {
-            let live_fibers = self.lease.fibers.snapshot();
-            let cb = self.on_disconnect.clone();
-            if !live_fibers.is_empty() || cb.is_some() {
-                if let Ok(handle) = std::thread::Builder::new()
-                    .name("yacordis-ipc-crash-cleanup".to_owned())
-                    .spawn(move || {
-                        for fiber in live_fibers {
-                            fiber.dispose();
-                        }
-                        if let Some(cb) = cb {
-                            cb(&reason);
-                        }
-                    })
-                {
-                    self.threads.lock().unwrap().push(handle);
-                }
+        if !unexpected {
+            return;
+        }
+
+        // The transport is closed and all waiters have been notified. Reuse
+        // this reader rather than requiring an extra thread under memory pressure.
+        self.retire_guest();
+        let status = self.reap();
+        self.output.finish();
+        let stderr_tail = self.output.stderr_tail();
+        let suspected_oom = stderr_tail.lines().any(|line| {
+            line.contains("FATAL ERROR")
+                && (line.contains("out of memory") || line.contains("Allocation failed"))
+        });
+        let _ = self.lease.disconnect.set(DisconnectInfo {
+            pid: self.pid,
+            status,
+            reason: reason.clone(),
+            stderr_tail,
+            suspected_oom,
+        });
+        if let Some(cb) = &self.on_disconnect {
+            // All transport and cleanup work is complete. A callback may
+            // itself await unload_async, whose worker must not join us.
+            let me = std::thread::current().id();
+            self.threads
+                .lock()
+                .unwrap()
+                .retain(|t| t.thread().id() != me);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(&reason)));
+        }
+    }
+
+    fn retire_guest(&self) {
+        let bindings = self.lease.fibers.snapshot();
+        self.revoke_caller_registrations();
+        for binding in &bindings {
+            binding.dispose();
+        }
+        // A request during load or update can defer its actual cleanup.
+        // Never wait on an unrelated replacement, or on our own lifecycle.
+        if !yacordis::executing_lifecycle_op() {
+            let deadline = Instant::now() + self.disposer_timeout;
+            for binding in &bindings {
+                binding.settle(deadline.saturating_duration_since(Instant::now()));
             }
         }
+    }
+
+    fn reap(&self) -> Option<std::process::ExitStatus> {
+        *self.exit_status.get_or_init(|| {
+            let mut child = self.child.lock().unwrap().take()?;
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(status)) => return Some(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+            let _ = child.kill();
+            child.wait().ok()
+        })
     }
 
     /// The worker owns teardown through child reaping and the final sweep,
@@ -2476,29 +2644,18 @@ impl IpcSession {
             }
         }
 
+        self.lease.fibers.seal();
         self.dead.store(true, Ordering::Release);
         (self.closer)();
-
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    exited = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if !exited {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        // Drop can force-close a live host without a verified unload.
+        self.retire_guest();
+        self.reap();
 
         let resources = std::mem::take(&mut *self.resources.lock().unwrap());
         drop(resources);
 
-        let threads: Vec<JoinHandle<()>> = self.threads.lock().unwrap().drain(..).collect();
+        self.output.finish();
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap());
         let me = std::thread::current().id();
         for handle in threads {
             if handle.thread().id() != me {
@@ -2617,6 +2774,8 @@ fn reader_loop(
             }
         }
     };
+    drop(reader);
+    drop(bg_tx);
     session.mark_disconnected(reason);
 }
 
@@ -2668,14 +2827,14 @@ fn dispatch_frame(
                     .contexts
                     .get(&call.ctx_id)
                     .map(|entry| (call.ctx_id, entry.ctx.clone()));
-                let caller =
-                    resources
-                        .retain_caller(call.ctx_id)
-                        .map(|ctx_id| CallerContextGuard {
-                            session: session.clone(),
-                            ctx_id,
-                            _registration: None,
-                        });
+                let caller = ctx_override
+                    .as_ref()
+                    .and_then(|_| resources.retain_caller(call.ctx_id).unwrap())
+                    .map(|ctx_id| CallerContextGuard {
+                        session: session.clone(),
+                        ctx_id,
+                        registration: None,
+                    });
                 BackgroundHostCall {
                     call,
                     ctx_override,
@@ -2754,6 +2913,19 @@ fn dispatch_frame(
     }
 }
 
+// Leave a partial UTF-8 character or CR from a split CRLF for the next read.
+// At most three trailing bytes can begin an incomplete UTF-8 character.
+fn log_chunk_end(buf: &[u8]) -> usize {
+    if buf.last() == Some(&b'\r') {
+        return buf.len() - 1;
+    }
+    (buf.len().saturating_sub(3)..buf.len())
+        .find(|&i| {
+            buf[i] >= 0xc2 && std::str::from_utf8(&buf[i..]).is_err_and(|e| e.error_len().is_none())
+        })
+        .unwrap_or(buf.len())
+}
+
 fn drain_output_stream<R: Read>(
     stream: R,
     level: i32,
@@ -2763,19 +2935,27 @@ fn drain_output_stream<R: Read>(
 ) {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::new();
+    let mut continuation = false;
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        // Guest output need not contain a newline. Bound the input *before*
+        // decoding so that a single line cannot exhaust the host's memory.
+        let remaining = MAX_LOG_CHUNK_BYTES - buf.len();
+        let mut bounded = reader.by_ref().take(remaining as u64);
+        let _ = bounded.read_until(b'\n', &mut buf);
+        if buf.is_empty() {
+            break;
         }
-        while matches!(buf.last(), Some(b'\n' | b'\r')) {
-            buf.pop();
+        let full = buf.len() == MAX_LOG_CHUNK_BYTES && !buf.ends_with(b"\n");
+        if !full {
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
         }
-        let line = String::from_utf8_lossy(&buf);
+        let end = if full { log_chunk_end(&buf) } else { buf.len() };
+        let line = String::from_utf8_lossy(&buf[..end]);
         if let Some(ref buf) = tail {
             let mut s = buf.lock().unwrap();
-            if !s.is_empty() {
+            if !continuation && !s.is_empty() {
                 s.push('\n');
             }
             s.push_str(&line);
@@ -2787,11 +2967,15 @@ fn drain_output_stream<R: Read>(
                 s.drain(..cut);
             }
         }
-        if let Some(ref f) = sink {
-            f(level, target, &line);
-        } else {
-            eprintln!("[{target}] {line}");
+        if !continuation || !line.is_empty() {
+            if let Some(ref f) = sink {
+                deliver_log(f, level, target, &line);
+            } else {
+                let _ = writeln!(io::stderr(), "[{target}] {line}");
+            }
         }
+        buf.drain(..end);
+        continuation = full;
     }
 }
 
@@ -2833,7 +3017,7 @@ mod tests {
         let waker = Waker::from(Arc::new(SyncThreadWaker(std::thread::current())));
         let mut cx = TaskContext::from_waker(&waker);
         assert!(recv.as_mut().poll(&mut cx).is_pending());
-        let _registration = TimeoutWheel::schedule(Instant::now(), Arc::downgrade(&ch));
+        let _registration = TimeoutWheel::schedule(Instant::now(), Arc::downgrade(&ch)).unwrap();
         let end = Instant::now() + Duration::from_secs(2);
         loop {
             if let Poll::Ready(event) = recv.as_mut().poll(&mut cx) {
@@ -2853,7 +3037,8 @@ mod tests {
         let registration = TimeoutWheel::schedule(
             Instant::now() + Duration::from_secs(3600),
             Arc::downgrade(&ch),
-        );
+        )
+        .unwrap();
         let key = registration.0;
         drop(registration);
         assert!(
@@ -2927,8 +3112,8 @@ mod tests {
         let ctx = Context::new();
         resources.register(1, ctx.clone(), true);
         resources.derive(1, 2, ctx.isolate("local")).unwrap();
-        assert_eq!(resources.retain_caller(2), Some(1));
-        assert_eq!(resources.retain_caller(1), Some(1));
+        assert_eq!(resources.retain_caller(2).unwrap(), Some(1));
+        assert_eq!(resources.retain_caller(1).unwrap(), Some(1));
         let off = ctx.on("ping", |_, _| None).unwrap();
         resources.insert_handle(2, 7, LifecycleHandle::Effect(off));
         assert!(resources.release(1).is_none());
@@ -2942,6 +3127,9 @@ mod tests {
         assert!(resources.contexts.is_empty());
         assert!(resources.handles.is_empty());
         assert!(resources.executions.is_empty());
+        assert!(resources.retain_caller(2).is_err());
+        resources.register(3, ctx, false);
+        assert_eq!(resources.retain_caller(3).unwrap(), None);
     }
 
     #[test]
@@ -2967,12 +3155,47 @@ mod tests {
     }
 
     #[test]
-    fn mock_tcp_session_covers_ended_frame_zero_cb_and_async_blob_settlement() {
+    fn bounded_output_preserves_utf8_and_diagnostics_after_a_sink_panics() {
+        let prefix = "x".repeat(MAX_LOG_CHUNK_BYTES - 1);
+        let long = format!(
+            "{prefix}界{}FATAL ERROR: out of memory",
+            "y".repeat(MAX_LOG_CHUNK_BYTES - 6)
+        );
+        let input = format!("panic\n{prefix}\r\n{long}");
+        let (tx, rx) = mpsc::channel();
+        let tail = Arc::new(Mutex::new(String::new()));
+        drain_output_stream(
+            input.as_bytes(),
+            log_level::ERROR,
+            "stderr",
+            Some(Arc::new(move |_, _, line| {
+                assert_ne!(line, "panic", "simulated broken log sink");
+                tx.send(line.to_string()).unwrap();
+            })),
+            Some(Arc::clone(&tail)),
+        );
+        let lines: Vec<_> = rx.try_iter().collect();
+        assert_eq!(lines[0], prefix);
+        assert!(
+            lines
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= MAX_LOG_CHUNK_BYTES)
+        );
+        assert_eq!(lines[1..].concat(), long);
+        let tail = tail.lock().unwrap();
+        assert!(tail.len() <= MAX_STDERR_TAIL_BYTES);
+        assert!(tail.ends_with("FATAL ERROR: out of memory"));
+        assert!(long.ends_with(tail.as_str()));
+    }
+
+    fn mock_tcp_session(
+        callback: Option<DisconnectCallback>,
+    ) -> (Arc<IpcSession>, std::net::TcpStream) {
         use std::net::{TcpListener, TcpStream};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut guest = TcpStream::connect(addr).unwrap();
+        let guest = TcpStream::connect(addr).unwrap();
         let (server, _) = listener.accept().unwrap();
         guest.set_nodelay(true).unwrap();
         server.set_nodelay(true).unwrap();
@@ -2996,16 +3219,66 @@ mod tests {
                 let _ = closer_stream.shutdown(std::net::Shutdown::Both);
             }),
             dummy_child,
-            None,
-            None,
-            Arc::new(Mutex::new(String::new())),
+            GuestOutput::default(),
             1024 * 1024,
             Some(Duration::from_secs(2)),
             Duration::from_secs(2),
             None,
-            None,
-        );
+            callback,
+        )
+        .unwrap();
+        (session, guest)
+    }
 
+    #[test]
+    fn truncated_invocation_reply_releases_waiters_and_retires_pending_components() {
+        let (tx, rx) = mpsc::channel();
+        let (session, mut guest) = mock_tcp_session(Some(Arc::new(move |why| {
+            tx.send(why.to_owned()).unwrap();
+        })));
+        let ctx = Context::new();
+        let adapter = IpcComponent::create_root(
+            None,
+            Inject::required(&["absent"]),
+            vec![],
+            session.clone(),
+            &session.lease,
+        );
+        let pending = ctx.component_dyn(adapter, Value::Null).unwrap();
+        let ctx_id = session.register_execution_context(ctx);
+        let sender = std::thread::spawn(move || {
+            guest
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let invoke = read_frame(&mut guest, 1024 * 1024).unwrap().unwrap();
+            let mut reply = Vec::new();
+            write_frame(
+                &mut reply,
+                &json!({
+                    "type": "invoke_result", "frame_id": invoke.header["frame_id"],
+                    "ok": true, "bailed": true, "value": true,
+                }),
+                b"binary",
+            )
+            .unwrap();
+            guest.write_all(&reply[..reply.len() - 1]).unwrap();
+            guest.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        let result =
+            block_on_sync(session.invoke_async("listener", 1, ctx_id, None, Value::Null, None));
+        sender.join().unwrap();
+        let reason = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(reason.contains("IPC read failed"), "{reason}");
+        assert!(matches!(result, AsyncInvocation::Failed(msg) if msg.contains(&reason)));
+        assert!(session.active_frames.lock().unwrap().is_empty());
+        assert_eq!(pending.state(), FiberState::Disposed);
+        assert!(session.lease.fibers.snapshot().is_empty());
+        session.shutdown(Duration::from_millis(200));
+    }
+
+    #[test]
+    fn mock_tcp_session_covers_ended_frame_zero_cb_and_async_blob_settlement() {
+        let (session, mut guest) = mock_tcp_session(None);
         let mut guest_reader = BufReader::new(guest.try_clone().unwrap());
 
         // 1. Ended frame_id != 0 replies with an error instead of hitting bg_worker.

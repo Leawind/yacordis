@@ -2541,6 +2541,9 @@ export async function apply(ctx) {
 
 #[test]
 fn async_listener_blob_and_background_write_blob_survive_frame_exit() {
+    let _blob_guard = BLOB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // The guest timer may fire before install() returns.
+    let base = yacordis_loader::live_blobs();
     let dir = TempPluginDir::new("async-blobs");
     let entry = dir.write(
         "blob_async.mjs",
@@ -2563,28 +2566,24 @@ export function apply(ctx) {
     );
 
     let ctx = Context::new();
-    let bg_ref = Arc::new(Mutex::new(None::<Value>));
-    let bg_ref_c = Arc::clone(&bg_ref);
+    let (ready, bg_ref) = std::sync::mpsc::channel();
     ctx.on("blob/bg-ready", move |_, args| {
-        *bg_ref_c.lock().unwrap() = Some(args["bg"].clone());
+        ready.send(args["bg"].clone()).unwrap();
         None
     })
     .unwrap();
 
     let host = NodeLoader::load_file(&entry).expect("load blob_async");
     let fiber = host.install(&ctx, json!({})).expect("install blob_async");
-    let base = yacordis_loader::live_blobs();
 
     let reply = block_on(ctx.serial("blob/async-make", &json!({ "tag": "ok" }))).expect("reply");
     assert_eq!(reply["tag"], "ok");
     let adopted = blobs::take(&reply["keep"]).expect("returned async blob must survive");
     assert_eq!(adopted.as_slice(), &[1, 2, 3, 4]);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while bg_ref.lock().unwrap().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let bg = bg_ref.lock().unwrap().take().expect("bg blob event");
+    let bg = bg_ref
+        .recv_timeout(Duration::from_secs(3))
+        .expect("bg blob event");
     let bg_bytes = blobs::take(&bg).expect("background writeBlob must survive");
     assert_eq!(bg_bytes.as_slice(), &[5, 6, 7]);
     assert_eq!(yacordis_loader::live_blobs(), base);
