@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use serde_json::{Value, json};
 
-use crate::async_rt::{AsyncSignal, BoxFuture, MaybeAsync};
+use crate::async_rt::{AsyncSignal, BoxFuture, MaybeAsync, catch_future_panic};
 use crate::component::{Component, Inject};
 use crate::context::{Context, Core};
 use crate::deps::{CommittedMap, DependencyState};
@@ -1337,34 +1337,21 @@ fn resolve_component_config_async(
     component: &Arc<dyn Component>,
     raw: &Value,
 ) -> MaybeAsync<'static, Result<crate::component::ResolvedConfig, String>> {
-    match catch_unwind(AssertUnwindSafe(|| component.resolve_config_async(raw))) {
-        Ok(MaybeAsync::Ready(res)) => MaybeAsync::Ready(res),
-        Ok(MaybeAsync::Pending(fut)) => MaybeAsync::Pending(Box::pin(async move {
-            match CatchAsyncPoll(fut).await {
-                Ok(res) => res,
-                Err(panic_msg) => Err(format!("config validation panicked: {panic_msg}")),
-            }
-        })),
-        Err(payload) => MaybeAsync::Ready(Err(format!(
+    let failed = |payload| {
+        Err(format!(
             "config validation panicked: {}",
             panic_message(&payload)
-        ))),
-    }
-}
-
-struct CatchAsyncPoll<F>(F);
-
-impl<F: Future> Future for CatchAsyncPoll<F> {
-    type Output = Result<F::Output, String>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        // SAFETY: `CatchAsyncPoll` never moves its inner future and has no Drop.
-        let inner = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
-        match catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
-            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(payload) => Poll::Ready(Err(panic_message(&payload))),
+        ))
+    };
+    match catch_unwind(AssertUnwindSafe(|| component.resolve_config_async(raw))) {
+        Ok(MaybeAsync::Ready(res)) => MaybeAsync::Ready(res),
+        Ok(MaybeAsync::Pending(fut)) => {
+            let guarded = catch_future_panic(fut);
+            MaybeAsync::Pending(Box::pin(async move {
+                guarded.await.unwrap_or_else(|err| failed(err.payload))
+            }))
         }
+        Err(payload) => MaybeAsync::Ready(failed(payload)),
     }
 }
 
@@ -1908,7 +1895,6 @@ impl Fiber {
         revision: u64,
         resolved: Value,
         parsed: Option<Arc<dyn Any + Send + Sync>>,
-        clear_error: bool,
     ) -> bool {
         let mut inner = self.lock_inner();
         if inner.is_disposing() || inner.config_revision != revision {
@@ -1917,9 +1903,7 @@ impl Fiber {
         inner.resolved_config = Some(resolved);
         inner.parsed_config = parsed;
         inner.config_error = None;
-        if clear_error {
-            inner.error = None;
-        }
+        inner.error = None;
         true
     }
 
@@ -1941,8 +1925,7 @@ impl Fiber {
         if needs_unload {
             self.unload(core, true);
         }
-        let mut deferred = Vec::new();
-        let old_state = {
+        let (old_state, old_staged) = {
             let mut inner = self.lock_inner();
             if inner.is_disposing() {
                 return false;
@@ -1956,19 +1939,15 @@ impl Fiber {
             inner.parsed_config = None;
             inner.config_error = Some(ComponentError::new(full));
             inner.epoch = None;
-            deferred.push(std::mem::take(&mut inner.deps.staged));
-            let old = inner.state;
-            if old == FiberState::Failed {
-                None
-            } else {
-                inner.state = FiberState::Failed;
-                Some(old)
-            }
+            let old = inner.effective_state();
+            inner.validating = false;
+            inner.state = FiberState::Failed;
+            (old, std::mem::take(&mut inner.deps.staged))
         };
-        drop(deferred);
-        if let Some(old) = old_state {
+        drop(old_staged);
+        if old_state != FiberState::Failed {
             self.notify_waiters();
-            events::emit_status(core, self, old);
+            events::emit_status(core, self, old_state);
         }
         self.clear_rechecking();
         true
@@ -2168,7 +2147,7 @@ impl Fiber {
         if let Some(component) = component {
             match resolve_component_config_async(&component, &raw) {
                 MaybeAsync::Ready(Ok((resolved, parsed))) => {
-                    if !self.record_config_valid(revision, resolved, parsed, true) {
+                    if !self.record_config_valid(revision, resolved, parsed) {
                         return;
                     }
                 }
@@ -2183,14 +2162,7 @@ impl Fiber {
                 }
             }
         }
-        let names: Vec<String> = self
-            .inject_names()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        let _ = self.stage_services(core, &names);
-        let ops = self.refresh();
-        drive_ops(ops);
+        self.reconcile_after_unload(core);
         // Wait only for synchronous cross-thread lifecycle ops — never block
         // implicitly on unrelated in-flight async component loads.
         core.quiesce_sync_only();
@@ -2212,6 +2184,11 @@ impl Fiber {
                 return;
             }
             let old_state = inner.effective_state();
+            // A replacement cleared the old errors. Its validator may
+            // succeed while dependencies or reservations are still missing.
+            if inner.state == FiberState::Failed {
+                inner.state = FiberState::Pending;
+            }
             inner.validating = true;
             let prev = inner.in_flight_validation.replace(InFlightTask {
                 id: task_id,
@@ -2228,6 +2205,9 @@ impl Fiber {
         if old_state != FiberState::Validating {
             events::emit_status(core, self, old_state);
         }
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
 
         let fiber = self.strong();
         let core_clone = Arc::clone(core);
@@ -2238,80 +2218,68 @@ impl Fiber {
             cancelled,
             Box::pin(PendingOpFuture {
                 fut: Box::pin(async move {
-                    let result = CatchAsyncPoll(fut).await;
+                    // resolve_component_config_async has already isolated the validator.
+                    let result = fut.await;
                     if task_cancelled.load(Ordering::Acquire) {
                         return;
                     }
                     let core_for_mail = Arc::clone(&core_clone);
                     core_clone.mailbox.submit(Box::new(move || {
-                        let old_state = {
-                            let mut inner = fiber.lock_inner();
-                            if inner.config_revision != revision || inner.is_disposing() {
-                                if inner
-                                    .in_flight_validation
-                                    .as_ref()
-                                    .is_some_and(|t| t.id == task_id)
-                                {
-                                    inner.in_flight_validation = None;
-                                    inner.validating = false;
-                                }
-                                return;
-                            }
-                            inner.in_flight_validation = None;
-                            inner.validating = false;
-                            // Keep `is_settled() == false` across the handoff into
-                            // `refresh()` / `drive_ops()` so `settled()` does not
-                            // return a transient `Pending` snapshot before `Loading`.
-                            inner.rechecking = true;
-                            FiberState::Validating
-                        };
-                        match result {
-                            Ok(Ok((resolved, parsed))) => {
-                                if !fiber.record_config_valid(revision, resolved, parsed, true) {
-                                    fiber.clear_rechecking();
-                                    return;
-                                }
-                                if old_state != fiber.state() {
-                                    events::emit_status(&core_for_mail, &fiber, old_state);
-                                }
-                                let names: Vec<String> = fiber
-                                    .inject_names()
-                                    .into_iter()
-                                    .map(|(name, _)| name)
-                                    .collect();
-                                let _ = fiber.stage_services(&core_for_mail, &names);
-                                let ops = fiber.refresh();
-                                drive_ops(ops);
-                                fiber.clear_rechecking();
-                                crate::diagnose::report_cycles(&core_for_mail);
-                            }
-                            Ok(Err(message)) => {
-                                fiber.reject_config(&core_for_mail, revision, &message);
-                            }
-                            Err(panic_msg) => {
-                                fiber.reject_config(
-                                    &core_for_mail,
-                                    revision,
-                                    &format!("config validation panicked: {panic_msg}"),
-                                );
-                            }
-                        }
+                        fiber.finish_validation(&core_for_mail, revision, task_id, result);
                     }));
                 }),
                 _pending: pending,
             }),
         );
         if let Err(err) = spawn_res {
-            {
-                let mut inner = self.lock_inner();
-                inner.validating = false;
-                inner.in_flight_validation = None;
-            }
-            self.reject_config(
+            self.finish_validation(
                 core,
                 revision,
-                &format!("validation executor failed: {err}"),
+                task_id,
+                Err(format!("validation executor failed: {err}")),
             );
+        }
+    }
+
+    fn finish_validation(
+        &self,
+        core: &Arc<Core>,
+        revision: u64,
+        task_id: u64,
+        result: Result<crate::component::ResolvedConfig, String>,
+    ) {
+        // Both the executor's submission hook and the mailbox can outlive
+        // the binding that started this validation.
+        {
+            let mut inner = self.lock_inner();
+            if inner.config_revision != revision
+                || inner.is_disposing()
+                || inner.in_flight_validation.as_ref().map(|t| t.id) != Some(task_id)
+            {
+                return;
+            }
+            inner.in_flight_validation = None;
+            // A rejection transitions directly from Validating to Failed.
+            // Keep that state visible across the error callbacks in reject_config.
+            if result.is_ok() {
+                inner.validating = false;
+                inner.rechecking = true;
+            }
+        }
+        match result {
+            Ok((resolved, parsed)) => {
+                if !self.record_config_valid(revision, resolved, parsed) {
+                    self.clear_rechecking();
+                    return;
+                }
+                events::emit_status(core, self, FiberState::Validating);
+                self.reconcile_after_unload(core);
+                self.clear_rechecking();
+                crate::diagnose::report_cycles(core);
+            }
+            Err(message) => {
+                self.reject_config(core, revision, &message);
+            }
         }
     }
 
@@ -2422,6 +2390,7 @@ impl Fiber {
         let exec = core.work.executor();
         let task_id = core.work.next_work_id();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let fut = catch_future_panic(fut);
         {
             let mut inner = self.lock_inner();
             if !stamp.current(&inner) {
@@ -2449,9 +2418,12 @@ impl Fiber {
             cancelled,
             Box::pin(PendingOpFuture {
                 fut: Box::pin(async move {
-                    let result = match CatchAsyncPoll(fut).await {
+                    let result = match fut.await {
                         Ok(res) => res,
-                        Err(msg) => Err(ComponentError::new(format!("component panicked: {msg}"))),
+                        Err(failure) => Err(ComponentError::new(format!(
+                            "component panicked: {}",
+                            panic_message(&failure.payload)
+                        ))),
                     };
                     let batch = guard.batch.take().expect("load completes only once");
                     guard
@@ -3701,7 +3673,7 @@ impl Fiber {
         // schema; resolved defaults from the old schema are never reused.
         match resolve_component_config_async(&component, &raw) {
             MaybeAsync::Ready(Ok((resolved, parsed))) => {
-                if !self.record_config_valid(revision, resolved, parsed, true) {
+                if !self.record_config_valid(revision, resolved, parsed) {
                     if self.lifecycle_blocked() {
                         return Err(CordisError::InactiveContext {
                             action: "replace a disposed fiber",

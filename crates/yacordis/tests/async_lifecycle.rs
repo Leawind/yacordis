@@ -2,6 +2,8 @@
 //! cancellation, `Service` + `caller` attribution, `Schema::merge`, and
 //! `#[track_caller]` component stacks.
 
+mod support;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -482,6 +484,132 @@ fn replacement_retires_a_suspended_validator_or_load() {
         h.dispose();
         block_on(ctx.quiesce_async());
     }
+}
+
+struct ValidatedConsumer;
+
+impl AsyncComponent for ValidatedConsumer {
+    fn inject(&self) -> Inject {
+        Inject::required(&["db"])
+    }
+    fn validate_async(&self, raw: Value) -> MaybeAsync<'static, Result<Value, String>> {
+        MaybeAsync::Pending(Box::pin(async move { Ok(raw) }))
+    }
+    fn apply(&self, _: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn async_replacement_of_a_failed_body_waits_for_its_own_dependencies() {
+    let root = Context::new();
+    let original = Arc::new(|_: &Context, _: &Value| Err(ComponentError::new("old failure")));
+    let handle = root.component_dyn(original.clone(), Value::Null).unwrap();
+    assert_eq!(handle.state(), FiberState::Failed);
+    root.replace_component(original, Arc::new(AsyncAdapter::new(ValidatedConsumer)))
+        .unwrap();
+    let snapshot = handle.settle(Duration::from_secs(3));
+    assert_eq!(snapshot.state, FiberState::Pending);
+    assert_eq!(snapshot.missing, ["db"]);
+    assert!(snapshot.reason.is_none());
+    root.provide(&["db"], |_| Ok(())).unwrap();
+    assert_eq!(
+        handle.settle(Duration::from_secs(3)).state,
+        FiberState::Active
+    );
+    root.dispose_all();
+}
+
+struct Refuse;
+impl WorkExecutor for Refuse {
+    fn spawn_blocking(&self, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        unreachable!()
+    }
+    fn spawn_future(
+        &self,
+        _: u64,
+        _: Arc<AtomicBool>,
+        _: BoxFuture<'static, ()>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::other("executor unavailable"))
+    }
+}
+
+#[test]
+fn refused_validation_reports_the_actual_previous_state() {
+    let root = Context::with_executor(Arc::new(Refuse));
+    let (tx, rx) = std::sync::mpsc::channel();
+    root.on("internal/status", move |_, args| {
+        tx.send(json!([args[1], args[0]["state"]])).unwrap();
+        None
+    })
+    .unwrap();
+    let handle = root
+        .component_async_impl(ValidatedConsumer, Value::Null)
+        .unwrap();
+    let snapshot = handle.snapshot();
+    assert_eq!(snapshot.state, FiberState::Failed);
+    assert!(snapshot.is_settled());
+    assert!(snapshot.reason.unwrap().contains("executor unavailable"));
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [
+            json!(["pending", "validating"]),
+            json!(["validating", "failed"])
+        ]
+    );
+    handle.dispose();
+}
+
+#[test]
+fn rejected_submission_cannot_clear_the_replacement_validator() {
+    struct Executor {
+        replace: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        submitted: std::sync::mpsc::Sender<BoxFuture<'static, ()>>,
+    }
+    impl WorkExecutor for Executor {
+        fn spawn_blocking(&self, _: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn spawn_future(
+            &self,
+            _: u64,
+            _: Arc<AtomicBool>,
+            future: BoxFuture<'static, ()>,
+        ) -> std::io::Result<()> {
+            let replace = self.replace.lock().unwrap().take();
+            if let Some(replace) = replace {
+                replace();
+                return Err(std::io::Error::other("old submission failed"));
+            }
+            self.submitted.send(future).unwrap();
+            Ok(())
+        }
+    }
+
+    let (submitted, tasks) = std::sync::mpsc::channel();
+    let executor = Arc::new(Executor {
+        replace: Mutex::new(None),
+        submitted,
+    });
+    let root = Context::with_executor(executor.clone());
+    let source = Arc::new(AsyncAdapter::new(ValidatedConsumer));
+    let old = source.clone();
+    let host = root.clone();
+    *executor.replace.lock().unwrap() = Some(Box::new(move || {
+        host.replace_component(old, Arc::new(AsyncAdapter::new(ValidatedConsumer)))
+            .unwrap();
+    }));
+    let handle = root.component_dyn(source, Value::Null).unwrap();
+    assert_eq!(handle.state(), FiberState::Validating);
+    let mut settled = handle.settled();
+    assert!(poll_once(settled.as_mut()).is_pending());
+    block_on(tasks.try_recv().unwrap());
+    let snapshot = block_on(settled);
+    assert_eq!(snapshot.state, FiberState::Pending);
+    assert_eq!(snapshot.missing, ["db"]);
+    assert!(snapshot.reason.is_none());
+    handle.dispose();
 }
 
 #[test]
@@ -1067,6 +1195,237 @@ fn async_component_loading_settled_and_rollback_on_cancel() {
         sync_handle.dispose();
         block_on(ctx.quiesce_async());
     }
+}
+
+fn finish_transition<F: Future + Send + 'static>(future: F) -> F::Output
+where
+    F::Output: Send + 'static,
+{
+    let (send, result) = std::sync::mpsc::channel();
+    thread::spawn(move || send.send(block_on(future)).unwrap());
+    result
+        .recv_timeout(Duration::from_secs(3))
+        .expect("transition must complete")
+}
+
+#[test]
+fn validation_drop_panic_rejects_update_without_replacing_committed_service() {
+    use std::sync::mpsc;
+
+    type Resolved = (Value, Option<Arc<dyn std::any::Any + Send + Sync>>);
+    struct Validator(Gate, mpsc::Sender<&'static str>);
+    impl Component for Validator {
+        fn provides(&self) -> Vec<String> {
+            vec!["revision".into()]
+        }
+
+        fn resolve_config_async(
+            &self,
+            raw: &Value,
+        ) -> MaybeAsync<'static, Result<Resolved, String>> {
+            if raw != "rejected" {
+                return MaybeAsync::Ready(Ok((raw.clone(), None)));
+            }
+            let raw = raw.clone();
+            let mut gate = self.0.wait();
+            MaybeAsync::Pending(Box::pin(PanicOnDrop {
+                inner: std::future::poll_fn(move |cx| {
+                    std::task::ready!(Pin::new(&mut gate).poll(cx));
+                    Poll::Ready(Ok((raw.clone(), None)))
+                }),
+                trace: self.1.clone(),
+            }))
+        }
+
+        fn apply(&self, ctx: &Context, config: &Value) -> ComponentResult {
+            ctx.set("revision", Arc::new(config.clone()))?;
+            Ok(())
+        }
+    }
+
+    let root = Context::new();
+    let release = Gate::new();
+    let (trace, steps) = mpsc::channel();
+    let owner = root
+        .component(Validator(release.clone(), trace), json!("old"))
+        .unwrap();
+    let original = root.get::<Value>("revision").unwrap();
+    let mut update = owner.update_async(json!("rejected"));
+    assert!(poll_once(update.as_mut()).is_pending());
+    let mut settled = owner.settled();
+    assert!(poll_once(settled.as_mut()).is_pending());
+    assert_eq!(owner.state(), FiberState::Updating);
+    release.open();
+
+    let (result, state) = finish_transition(async move { (update.await, settled.await.state) });
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("config validation panicked: future drop failed"),
+        "{error}"
+    );
+    assert_eq!(state, FiberState::Active);
+    assert_eq!(steps.try_iter().collect::<Vec<_>>(), ["drop"]);
+    assert_eq!(owner.config(), Some(json!("old")));
+    assert_eq!(*original, "old");
+    assert!(Arc::ptr_eq(
+        &original,
+        &root.get::<Value>("revision").unwrap()
+    ));
+
+    finish_transition(owner.update_async(json!("new"))).unwrap();
+    assert_eq!(owner.config(), Some(json!("new")));
+    assert_eq!(*root.get::<Value>("revision").unwrap(), "new");
+    assert!(owner.is_active());
+    owner.dispose();
+}
+
+#[test]
+fn async_adapter_validation_panics_fail_once_without_running_apply() {
+    use std::sync::mpsc;
+
+    if !support::in_panic_subprocess(
+        "async_adapter_validation_panics_fail_once_without_running_apply",
+    ) {
+        return;
+    }
+
+    struct Validator(mpsc::Sender<&'static str>);
+    impl AsyncComponent for Validator {
+        fn validate_async(&self, raw: Value) -> MaybeAsync<'static, Result<Value, String>> {
+            MaybeAsync::Pending(Box::pin(PanicOnDrop {
+                inner: std::future::poll_fn(move |_| {
+                    if raw == "both" {
+                        panic!("validation poll failed");
+                    }
+                    Poll::Ready(Ok(raw.clone()))
+                }),
+                trace: self.0.clone(),
+            }))
+        }
+
+        fn apply(&self, _: Context, _: Value) -> BoxFuture<'static, ComponentResult> {
+            self.0.send("apply").unwrap();
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    for (input, cause) in [
+        ("ready", "future drop failed"),
+        ("both", "validation poll failed"),
+    ] {
+        let root = Context::new();
+        let (trace, steps) = mpsc::channel();
+        let (report, errors) = mpsc::channel();
+        root.on_component_error(move |_, _, error| report.send(error.to_owned()).unwrap())
+            .unwrap();
+        let owner = root
+            .component_async_impl(Validator(trace), json!(input))
+            .unwrap();
+        assert_eq!(
+            owner.settle(Duration::from_secs(3)).state,
+            FiberState::Failed
+        );
+        assert_eq!(steps.try_iter().collect::<Vec<_>>(), ["drop"]);
+        let message = errors.try_recv().unwrap();
+        assert!(
+            message.contains(&format!("config validation panicked: {cause}")),
+            "{message}"
+        );
+        assert!(errors.try_recv().is_err());
+        owner.dispose();
+    }
+}
+
+struct FragileBody(std::sync::mpsc::Sender<&'static str>);
+impl AsyncComponent for FragileBody {
+    fn provides(&self) -> Vec<String> {
+        vec!["resource".into()]
+    }
+
+    fn apply(&self, ctx: Context, config: Value) -> BoxFuture<'static, ComponentResult> {
+        ctx.set("resource", Arc::new(config.clone())).unwrap();
+        if config != "broken" {
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        let trace = self.0.clone();
+        ctx.effect("temporary", |_| {
+            Ok(Box::new(move || trace.send("rollback").unwrap()) as Disposer)
+        })
+        .unwrap();
+        let trace = self.0.clone();
+        Box::pin(PanicOnDrop {
+            inner: std::future::poll_fn(move |_| {
+                trace.send("poll").unwrap();
+                Poll::Ready(Ok(()))
+            }),
+            trace: self.0.clone(),
+        })
+    }
+}
+
+#[test]
+fn rejected_async_apply_drops_unpolled_body_and_rolls_back() {
+    let root = Context::with_executor(Arc::new(Refuse));
+    let (trace, steps) = std::sync::mpsc::channel();
+    let owner = root
+        .component_async_impl(FragileBody(trace), json!("broken"))
+        .unwrap();
+    assert_eq!(owner.state(), FiberState::Failed);
+    assert!(owner.error().unwrap().contains("executor unavailable"));
+    assert_eq!(steps.try_iter().collect::<Vec<_>>(), ["drop", "rollback"]);
+    assert!(!root.has("resource"));
+    owner.dispose();
+}
+
+#[test]
+fn async_apply_drop_panic_rolls_back_before_reporting_failure_and_can_recover() {
+    use std::sync::mpsc;
+
+    let root = Context::new();
+    let (report, errors) = mpsc::channel();
+    let (trace, steps) = mpsc::channel();
+    let log = trace.clone();
+    root.on_component_error(move |_, owner, message| {
+        log.send("error").unwrap();
+        report.send((owner.id(), message.to_owned())).unwrap();
+    })
+    .unwrap();
+    let owner = root
+        .component_async_impl(FragileBody(trace), json!("original"))
+        .unwrap();
+    assert_eq!(
+        owner.settle(Duration::from_secs(3)).state,
+        FiberState::Active
+    );
+    assert_eq!(*root.get::<Value>("resource").unwrap(), "original");
+    let err = finish_transition(owner.update_async(json!("broken"))).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("component panicked: future drop failed"),
+        "{err}"
+    );
+    assert_eq!(owner.state(), FiberState::Failed);
+    assert_eq!(owner.config(), Some(json!("broken")));
+    assert!(!root.has("resource"));
+    assert_eq!(
+        steps.try_iter().collect::<Vec<_>>(),
+        ["poll", "drop", "rollback", "error"]
+    );
+    let (id, message) = errors.try_recv().unwrap();
+    assert_eq!(id, owner.id());
+    assert!(
+        message.contains("component panicked: future drop failed"),
+        "{message}"
+    );
+    assert!(errors.try_recv().is_err());
+
+    finish_transition(owner.update_async(json!("recovered"))).unwrap();
+    assert!(owner.is_active());
+    assert_eq!(*root.get::<Value>("resource").unwrap(), "recovered");
+    finish_transition(owner.dispose_async());
+    assert!(steps.try_recv().is_err());
 }
 
 #[test]

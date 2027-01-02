@@ -485,9 +485,16 @@ impl<C: AsyncComponent> Component for AsyncAdapter<C> {
         &self,
         raw: &Value,
     ) -> MaybeAsync<'static, Result<ResolvedConfig, String>> {
-        self.inner
-            .validate_async(raw.clone())
-            .map(|res| res.map(|v| (v, None)))
+        match self.inner.validate_async(raw.clone()) {
+            MaybeAsync::Ready(result) => MaybeAsync::Ready(result.map(|v| (v, None))),
+            // Poll by reference so a panicking validator stays owned by the
+            // adapter until the fiber can drop it outside the poll's unwind.
+            MaybeAsync::Pending(mut future) => {
+                MaybeAsync::Pending(Box::pin(std::future::poll_fn(move |cx| {
+                    future.as_mut().poll(cx).map_ok(|v| (v, None))
+                })))
+            }
+        }
     }
 
     fn apply_async(
