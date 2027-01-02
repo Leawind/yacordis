@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::thread::{self, ThreadId};
 
-use crate::async_rt::{AsyncSignal, BoxFuture, MaybeAsync, block_on_local};
+use crate::async_rt::{AsyncSignal, BoxFuture, MaybeAsync, block_on_local, catch_future_panic};
 use crate::context::Context;
 use crate::error::{ComponentError, CordisError};
 use crate::fiber::Fiber;
@@ -137,22 +137,6 @@ impl EffectOutcome {
     }
 }
 
-struct CatchUnwindPoll<F>(F);
-
-impl<F: Future> Future for CatchUnwindPoll<F> {
-    type Output = Result<F::Output, String>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        // SAFETY: `CatchUnwindPoll` never moves its inner future and has no Drop.
-        let inner = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
-        match catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
-            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(payload) => Poll::Ready(Err(panic_message(&payload))),
-        }
-    }
-}
-
 thread_local! {
     /// Active effect disposals currently executing on this thread so re-entrant
     /// `dispose()` / `dispose_async()` inside an async disposer never deadlocks.
@@ -258,38 +242,29 @@ async fn drain_async_disposers(
     mut remaining: Vec<DisposerKind>,
     mut errors: Vec<String>,
 ) -> Vec<String> {
-    if let Err(msg) = CatchUnwindPoll(first).await {
-        errors.push(msg);
+    async fn run(future: BoxFuture<'static, ()>) -> thread::Result<()> {
+        catch_future_panic(future).await.map_err(|err| err.payload)
+    }
+
+    if let Err(payload) = run(first).await {
+        errors.push(panic_message(&payload));
     }
     while let Some(item) = remaining.pop() {
-        match item {
-            DisposerKind::Sync(disposer) => {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(disposer)) {
-                    errors.push(panic_message(&payload));
-                }
-            }
-            DisposerKind::Child(child) => {
-                if let Err(msg) = CatchUnwindPoll(child.dispose_async()).await {
-                    errors.push(msg);
-                }
-            }
+        let result = match item {
+            DisposerKind::Sync(disposer) => catch_unwind(AssertUnwindSafe(disposer)),
+            DisposerKind::Child(child) => run(child.dispose_async()).await,
             DisposerKind::MaybeAsync(f) => match catch_unwind(AssertUnwindSafe(f)) {
-                Ok(MaybeAsync::Ready(())) => {}
-                Ok(MaybeAsync::Pending(fut)) => {
-                    if let Err(msg) = CatchUnwindPoll(fut).await {
-                        errors.push(msg);
-                    }
-                }
-                Err(payload) => errors.push(panic_message(&payload)),
+                Ok(MaybeAsync::Ready(())) => Ok(()),
+                Ok(MaybeAsync::Pending(fut)) => run(fut).await,
+                Err(payload) => Err(payload),
             },
             DisposerKind::Async(f) => match catch_unwind(AssertUnwindSafe(f)) {
-                Ok(fut) => {
-                    if let Err(msg) = CatchUnwindPoll(fut).await {
-                        errors.push(msg);
-                    }
-                }
-                Err(payload) => errors.push(panic_message(&payload)),
+                Ok(fut) => run(fut).await,
+                Err(payload) => Err(payload),
             },
+        };
+        if let Err(payload) = result {
+            errors.push(panic_message(&payload));
         }
     }
     errors
@@ -869,7 +844,7 @@ impl Context {
             handle: Some(handle.clone()),
         };
 
-        let outcome = CatchUnwindPoll(setup(inner_ctx)).await;
+        let outcome = catch_future_panic(setup(inner_ctx)).await;
         match outcome {
             Ok(Ok(effect)) => {
                 let finished = handle.finish_setup(&fiber, effect.into());
@@ -888,7 +863,15 @@ impl Context {
                 handle.dispose_async().await;
                 Err(CordisError::ComponentError(ComponentError(err)))
             }
-            Err(msg) => {
+            Err(failure) => {
+                let msg = panic_message(&failure.payload);
+                // Drop can fail after setup returned its final disposer. It
+                // belongs at the head of this scope's rollback, even then.
+                if let Some(Ok(effect)) = failure.output {
+                    if let Err(late) = handle.finish_setup(&fiber, effect.into()) {
+                        late.dispose_async().await;
+                    }
+                }
                 let _ = cancel_guard.handle.take();
                 handle.dispose_async().await;
                 Err(CordisError::ComponentError(ComponentError::new(format!(

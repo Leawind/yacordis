@@ -12,15 +12,13 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::task::{Context as TaskContext, Poll};
 
 use serde_json::{Value, json};
 
-use crate::async_rt::{BoxFuture, JoinAll, MaybeAsync};
+use crate::async_rt::{BoxFuture, JoinAll, MaybeAsync, catch_future_panic};
 use crate::context::{Context, Core, WeakContext};
 use crate::cow_map::CowMap;
 use crate::effect::{EffectHandle, attach_effect, attach_effect_ctx};
@@ -357,11 +355,25 @@ impl OwnedEventPayload {
 pub(crate) type Listener =
     Arc<dyn for<'a> Fn(&Context, &EventPayload<'a>) -> Option<EventReturn> + Send + Sync>;
 
-pub(crate) type AsyncListener = Arc<
-    dyn Fn(Context, Arc<OwnedEventPayload>) -> BoxFuture<'static, Option<EventReturn>>
-        + Send
-        + Sync,
->;
+type ListenerFuture = BoxFuture<'static, Result<Option<EventReturn>, String>>;
+
+pub(crate) type AsyncListener =
+    Arc<dyn Fn(Context, Arc<OwnedEventPayload>) -> ListenerFuture + Send + Sync>;
+
+fn listener_future<T>(
+    future: impl Future<Output = Option<T>> + Send + 'static,
+    convert: impl FnOnce(T) -> EventReturn + Send + 'static,
+) -> ListenerFuture {
+    // Guard the user future before the adapter owns it. Awaiting it directly
+    // would drop it during unwinding if its poll panicked.
+    let guarded = catch_future_panic(future);
+    Box::pin(async move {
+        let value = guarded
+            .await
+            .map_err(|err| crate::effect::panic_message(&err.payload))?;
+        Ok(value.map(convert))
+    })
+}
 
 pub(crate) enum HookFn {
     Sync(Listener),
@@ -400,13 +412,12 @@ where
 {
     Arc::new(move |ctx, payload| {
         if !accepts(&ctx) {
-            return Box::pin(async { None });
+            return Box::pin(async { Ok(None) });
         }
         let Some(args) = payload.as_json(&ctx.core, &ctx).cloned() else {
-            return Box::pin(async { None });
+            return Box::pin(async { Ok(None) });
         };
-        let fut = listener(ctx, args);
-        Box::pin(async move { fut.await.map(EventReturn::Json) })
+        listener_future(listener(ctx, args), EventReturn::Json)
     })
 }
 
@@ -713,22 +724,6 @@ fn report_hook_panic(owner: &Weak<Fiber>, message: String) {
     }
 }
 
-struct CatchHookPanic<F>(F);
-
-impl<F: Future> Future for CatchHookPanic<F> {
-    type Output = Result<F::Output, String>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        // SAFETY: `CatchHookPanic` never moves its inner future and has no Drop.
-        let inner = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
-        match catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
-            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(payload) => Poll::Ready(Err(crate::effect::panic_message(&payload))),
-        }
-    }
-}
-
 // An async listener can panic before it returns its future. Guard construction
 // just like a synchronous listener, independently of how the future is polled.
 fn invoke_hook<T>(hook: &Hook, f: impl FnOnce() -> T) -> Option<T> {
@@ -741,11 +736,8 @@ fn invoke_hook<T>(hook: &Hook, f: impl FnOnce() -> T) -> Option<T> {
     }
 }
 
-async fn poll_listener(
-    owner: &Weak<Fiber>,
-    future: BoxFuture<'static, Option<EventReturn>>,
-) -> Option<EventReturn> {
-    match CatchHookPanic(future).await {
+async fn poll_listener(owner: &Weak<Fiber>, future: ListenerFuture) -> Option<EventReturn> {
+    match future.await {
         Ok(value) => value,
         Err(message) => {
             report_hook_panic(owner, message);
@@ -1352,7 +1344,7 @@ fn run_chain_async(
                             )));
                         }
                     };
-                match CatchHookPanic(fut).await {
+                match catch_future_panic(fut).await {
                     Ok(Ok(val)) => Ok(val),
                     Ok(Err(error)) => {
                         if report_returned_errors {
@@ -1371,7 +1363,8 @@ fn run_chain_async(
                         }
                         Err(error)
                     }
-                    Err(message) => {
+                    Err(failure) => {
+                        let message = crate::effect::panic_message(&failure.payload);
                         report_middleware_failure(
                             &core,
                             &ctx,
@@ -2042,10 +2035,9 @@ where
 {
     Arc::new(move |ctx, payload| {
         let Some(args) = payload.decode_arc::<E::Args>(&ctx.core, &ctx) else {
-            return Box::pin(async { None });
+            return Box::pin(async { Ok(None) });
         };
-        let fut = listener(ctx, args);
-        Box::pin(async move { fut.await.map(EventReturn::from_typed) })
+        listener_future(listener(ctx, args), EventReturn::from_typed)
     })
 }
 
@@ -2066,10 +2058,9 @@ where
 {
     Arc::new(move |ctx, payload| {
         let Some(args) = payload.decode_native_arc::<E::Args>() else {
-            return Box::pin(async { None });
+            return Box::pin(async { Ok(None) });
         };
-        let fut = listener(ctx, args);
-        Box::pin(async move { fut.await.map(EventReturn::from_native) })
+        listener_future(listener(ctx, args), EventReturn::from_native)
     })
 }
 

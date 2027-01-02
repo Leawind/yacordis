@@ -2,7 +2,10 @@
 //! listeners, mid-dispatch removal, `waterfall_async`, and async `update`
 //! middleware).
 
+mod support;
+
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
@@ -441,6 +444,142 @@ fn serial_respects_mid_dispatch_removal_and_parallel_runs_all() {
 
     block_on(ctx.parallel("par", &json!(null)));
     assert_eq!(p_hits.load(Ordering::SeqCst), 2);
+}
+
+struct PanicOnDrop<T> {
+    poll: fn() -> Poll<T>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl<T> Future for PanicOnDrop<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        (self.poll)()
+    }
+}
+
+impl<T> Drop for PanicOnDrop<T> {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+        panic!("future drop failed");
+    }
+}
+
+fn check_listener_failure(poll: fn() -> Poll<Option<Value>>, expected: &str) {
+    let root = Context::new();
+    let (tx, errors) = std::sync::mpsc::channel();
+    root.on_component_error(move |_, fiber, message| {
+        tx.send((fiber.id(), message.to_owned())).unwrap();
+    })
+    .unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let counter = drops.clone();
+    let owner = root
+        .inject(Inject::none(), move |ctx| {
+            let drops = counter.clone();
+            ctx.on_async("event", move |_, _| PanicOnDrop {
+                poll,
+                drops: drops.clone(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    root.on_async("event", move |_, _| {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Some(json!("next"))
+        }
+    })
+    .unwrap();
+
+    let check_dispatch = |count| {
+        assert_eq!(hits.load(Ordering::SeqCst), count);
+        assert_eq!(drops.load(Ordering::SeqCst), count);
+        let (id, message) = errors.try_recv().unwrap();
+        assert_eq!(id, owner.id());
+        assert!(message.contains(expected), "{message}");
+        assert!(errors.try_recv().is_err(), "duplicate component error");
+    };
+    assert_eq!(
+        block_on(root.serial("event", &Value::Null)),
+        Some(json!("next"))
+    );
+    check_dispatch(1);
+    block_on(root.parallel("event", &Value::Null));
+    check_dispatch(2);
+}
+
+#[test]
+fn ready_listener_drop_panic_is_reported_and_dispatch_continues() {
+    check_listener_failure(
+        || Poll::Ready(Some(json!("discarded"))),
+        "listener panicked: future drop failed",
+    );
+}
+
+#[test]
+fn listener_poll_and_drop_panics_report_only_the_poll_failure() {
+    if support::in_panic_subprocess("listener_poll_and_drop_panics_report_only_the_poll_failure") {
+        check_listener_failure(|| panic!("poll failed"), "listener panicked: poll failed");
+    }
+}
+
+#[test]
+fn cancelling_dispatch_contains_pending_listener_drop_panics() {
+    if !support::in_panic_subprocess("cancelling_dispatch_contains_pending_listener_drop_panics") {
+        return;
+    }
+    let ctx = Context::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    for _ in 0..2 {
+        let drops = drops.clone();
+        ctx.on_async("pending", move |_, _| PanicOnDrop {
+            poll: || Poll::Pending,
+            drops: drops.clone(),
+        })
+        .unwrap();
+    }
+
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    let mut serial = Box::pin(ctx.serial("pending", &Value::Null));
+    assert!(serial.as_mut().poll(&mut cx).is_pending());
+    drop(serial);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut parallel = std::pin::pin!(ctx.parallel("pending", &Value::Null));
+        assert!(parallel.as_mut().poll(&mut cx).is_pending());
+        panic!("caller failed");
+    }))
+    .unwrap_err();
+    assert_eq!(outer.downcast_ref::<&str>(), Some(&"caller failed"));
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn ready_middleware_drop_panic_is_returned_and_reported_once() {
+    let ctx = Context::new();
+    let (tx, errors) = std::sync::mpsc::channel();
+    ctx.on_component_error(move |_, _, message| tx.send(message.to_owned()).unwrap())
+        .unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let counter = drops.clone();
+    ctx.middleware_async("pipe", move |_, _, _| PanicOnDrop {
+        poll: || Poll::Ready(Ok(Value::Null)),
+        drops: counter.clone(),
+    })
+    .unwrap();
+
+    let error = block_on(ctx.waterfall_async("pipe", Value::Null, |v| v)).unwrap_err();
+    let expected = "middleware panicked: future drop failed";
+    assert!(error.to_string().contains(expected), "{error}");
+    assert!(errors.try_recv().unwrap().contains(expected));
+    assert!(errors.try_recv().is_err());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]

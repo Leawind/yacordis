@@ -5,6 +5,7 @@
 //! seamlessly with Tokio or any host-supplied [`crate::WorkExecutor`].
 
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{self, Arc};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
@@ -16,6 +17,64 @@ pub(crate) use signal::AsyncSignal;
 /// Heap-allocated, pinned, `Send` future used across erased trait boundaries
 /// (`Component`, `EventBus`, `Service`, `WorkExecutor`).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub(crate) struct FuturePanic<T> {
+    pub payload: Box<dyn std::any::Any + Send>,
+    // A successful setup may already have handed us resources to roll back
+    // by the time its destructor fails.
+    pub output: Option<T>,
+}
+
+/// Isolate a user future's poll and destructor separately. Construct the
+/// guard before handing the future to any adapter that awaits it.
+pub(crate) fn catch_future_panic<F: Future>(
+    future: F,
+) -> impl Future<Output = Result<F::Output, FuturePanic<F::Output>>> {
+    CatchFuturePanic(Some(future))
+}
+
+struct CatchFuturePanic<F>(Option<F>);
+
+impl<F: Future> Future for CatchFuturePanic<F> {
+    type Output = Result<F::Output, FuturePanic<F::Output>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: both completion and cancellation drop the future in place.
+        // Neither path moves it out of the pinned option.
+        let mut slot = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
+        let inner = slot.as_mut().as_pin_mut().expect("polled after completion");
+        let result = match catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(Poll::Pending) => return Poll::Pending,
+            Ok(Poll::Ready(value)) => Ok(value),
+            Err(payload) => Err(payload),
+        };
+
+        // End the poll's unwind before running user Drop. Report only the
+        // original panic if both operations fail.
+        let cleanup = catch_unwind(AssertUnwindSafe(|| slot.set(None)));
+        Poll::Ready(match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(value), Err(payload)) => Err(FuturePanic {
+                payload,
+                output: Some(value),
+            }),
+            (Err(payload), _) => Err(FuturePanic {
+                payload,
+                output: None,
+            }),
+        })
+    }
+}
+
+impl<F> Drop for CatchFuturePanic<F> {
+    fn drop(&mut self) {
+        // Cancellation can itself happen during unwinding, including before
+        // the first poll. Do not run error callbacks from this destructor.
+        if self.0.is_some() {
+            let _ = catch_unwind(AssertUnwindSafe(|| self.0 = None));
+        }
+    }
+}
 
 /// Result of an operation that may complete synchronously with zero heap
 /// allocation or suspend asynchronously as a [`BoxFuture`].

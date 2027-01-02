@@ -503,6 +503,197 @@ fn rejected_config_restart_async_returns_the_cached_error_without_relocking() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
 }
 
+struct PanicOnDrop<F> {
+    inner: F,
+    trace: std::sync::mpsc::Sender<&'static str>,
+}
+
+impl<F: Future + Unpin> Future for PanicOnDrop<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.inner).poll(cx)
+    }
+}
+
+impl<F> Drop for PanicOnDrop<F> {
+    fn drop(&mut self) {
+        let _ = self.trace.send("drop");
+        panic!("future drop failed");
+    }
+}
+
+#[test]
+fn async_disposer_drop_panic_preserves_rollback_and_dispose_waiters() {
+    use std::sync::mpsc;
+
+    let root = Context::new();
+    let (report, errors) = mpsc::channel();
+    root.on_component_error(move |_, owner, message| {
+        report.send((owner.id(), message.to_owned())).unwrap();
+    })
+    .unwrap();
+    let release = Gate::new();
+    let finish = Gate::new();
+    let (trace, steps) = mpsc::channel();
+    let (send, contexts) = mpsc::channel();
+    let owner = root
+        .inject(Inject::none(), move |ctx| {
+            send.send(ctx.clone()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    // Attach after setup so a parent effect cannot catch the escaping panic
+    // and mask a stuck fiber transition.
+    let ctx = contexts.try_recv().unwrap();
+    let ready = release.wait();
+    let wait = finish.wait();
+    let effect = ctx
+        .effect("fragile cleanup", move |_| {
+            let log = trace.clone();
+            let head: AsyncDisposer = Box::new(move || {
+                Box::pin(PanicOnDrop {
+                    inner: ready,
+                    trace: log,
+                })
+            });
+            let tail: AsyncDisposer = Box::new(move || {
+                Box::pin(async move {
+                    trace.send("tail started").unwrap();
+                    wait.await;
+                    trace.send("tail finished").unwrap();
+                })
+            });
+            Ok(EffectOutcome::AsyncMany(vec![tail, head]))
+        })
+        .unwrap();
+    let mut primary = owner.dispose_async();
+    assert!(poll_once(primary.as_mut()).is_pending());
+    let mut repeat = owner.dispose_async();
+    let mut rollback = effect.dispose_async();
+    let mut settled = owner.settled();
+    assert!(poll_once(repeat.as_mut()).is_pending());
+    assert!(poll_once(rollback.as_mut()).is_pending());
+    assert!(poll_once(settled.as_mut()).is_pending());
+    assert_eq!(owner.state(), FiberState::Unloading);
+
+    release.open();
+    let timeout = Duration::from_secs(3);
+    assert_eq!(steps.recv_timeout(timeout), Ok("drop"));
+    assert_eq!(steps.recv_timeout(timeout), Ok("tail started"));
+    assert!(poll_once(primary.as_mut()).is_pending());
+    assert!(poll_once(repeat.as_mut()).is_pending());
+    assert!(poll_once(rollback.as_mut()).is_pending());
+    assert!(poll_once(settled.as_mut()).is_pending());
+    assert!(errors.try_recv().is_err());
+
+    finish.open();
+    let (send, done) = mpsc::channel();
+    thread::spawn(move || {
+        let result = (block_on(primary), block_on(repeat));
+        block_on(rollback);
+        let state = block_on(settled).state;
+        block_on(root.quiesce_async());
+        send.send((result, state)).unwrap();
+    });
+    assert_eq!(
+        done.recv_timeout(timeout),
+        Ok(((true, false), FiberState::Disposed))
+    );
+    effect.dispose();
+    assert_eq!(steps.try_iter().collect::<Vec<_>>(), ["tail finished"]);
+    let (id, error) = errors.try_recv().unwrap();
+    assert_eq!(id, owner.id());
+    assert!(
+        error.contains("disposers of effect `fragile cleanup` failed: future drop failed"),
+        "{error}"
+    );
+    assert!(errors.try_recv().is_err());
+}
+
+#[test]
+fn nested_async_disposer_failures_are_aggregated_in_rollback_order() {
+    use std::sync::mpsc;
+
+    let root = Context::new();
+    let (report, errors) = mpsc::channel();
+    root.on_component_error(move |_, _, message| report.send(message.to_owned()).unwrap())
+        .unwrap();
+    let (trace, steps) = mpsc::channel();
+    let outer = root
+        .effect("outer", |ctx| {
+            ctx.effect("inner", |ctx| {
+                let tail = trace.clone();
+                ctx.effect("tail", |_| {
+                    Ok(EffectOutcome::from_maybe_async(move || {
+                        MaybeAsync::Pending(Box::pin(async move { tail.send("tail").unwrap() }))
+                    }))
+                })?;
+                let log = trace.clone();
+                let drop_failure: AsyncDisposer = Box::new(move || {
+                    Box::pin(PanicOnDrop {
+                        inner: std::future::ready(()),
+                        trace: log,
+                    })
+                });
+                let poll_failure: AsyncDisposer = Box::new(move || {
+                    Box::pin(PanicOnDrop {
+                        inner: std::future::poll_fn(|_| panic!("poll failed")),
+                        trace,
+                    })
+                });
+                Ok(EffectOutcome::AsyncMany(vec![drop_failure, poll_failure]))
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    outer.dispose();
+    assert_eq!(
+        steps.try_iter().collect::<Vec<_>>(),
+        ["drop", "drop", "tail"]
+    );
+    let error = errors.try_recv().unwrap();
+    assert!(
+        error.contains(
+            "disposers of effect `inner` failed: 2 disposers panicked: poll failed; future drop failed"
+        ),
+        "{error}"
+    );
+    assert!(errors.try_recv().is_err());
+}
+
+#[test]
+fn async_setup_drop_panic_rolls_back_returned_and_registered_cleanup() {
+    let root = Context::new();
+    let (trace, steps) = std::sync::mpsc::channel();
+    let result = block_on(root.effect_async("setup", move |ctx| {
+        let log = trace.clone();
+        ctx.effect("registered", |_| {
+            Ok(Box::new(move || log.send("registered").unwrap()) as Disposer)
+        })
+        .unwrap();
+        let log = trace.clone();
+        let returned: AsyncDisposer =
+            Box::new(move || Box::pin(async move { log.send("returned").unwrap() }));
+        PanicOnDrop {
+            inner: std::future::ready(Ok(returned)),
+            trace,
+        }
+    }));
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("async effect panicked: future drop failed"),
+        "{error}"
+    );
+    assert_eq!(
+        steps.try_iter().collect::<Vec<_>>(),
+        ["drop", "returned", "registered"]
+    );
+}
+
 #[test]
 fn abandoning_an_effect_waiter_does_not_abandon_rollback() {
     let ctx = Context::new();
