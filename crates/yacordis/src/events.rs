@@ -13,7 +13,7 @@ use std::future::Future;
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::{Value, json};
@@ -21,14 +21,10 @@ use serde_json::{Value, json};
 use crate::async_rt::{BoxFuture, JoinAll, MaybeAsync, catch_future_panic};
 use crate::context::{Context, Core, WeakContext};
 use crate::cow_map::CowMap;
-use crate::effect::{EffectHandle, attach_effect, attach_effect_ctx};
+use crate::effect::{EffectHandle, EffectRegistration, attach_effect, attach_effect_ctx};
 use crate::error::CordisError;
 use crate::fiber::Fiber;
 use crate::isolate::{IsolateMap, ServiceKey};
-
-const HOOK_LIVE: u8 = 0;
-const HOOK_ONCE_ARMED: u8 = 1;
-const HOOK_DEAD: u8 = 2;
 
 /// A typed argument view valid for the duration of a single synchronous dispatch.
 pub(crate) enum BorrowedOrRc<'a, T: 'static> {
@@ -518,8 +514,8 @@ impl HookPayloadKind {
 
 pub(crate) struct Hook {
     pub id: u64,
-    /// Inline atomic state: `HOOK_LIVE`, `HOOK_ONCE_ARMED`, or `HOOK_DEAD`.
-    pub state: AtomicU8,
+    live: AtomicBool,
+    once: Option<EffectRegistration>,
     pub owner: Weak<Fiber>,
     /// The subscription belongs to a publication rather than a direct
     /// listener registration on the fiber.
@@ -602,7 +598,7 @@ impl EventBus {
             let Some(index) = list.iter().position(|hook| hook.id == id) else {
                 return;
             };
-            list[index].state.store(HOOK_DEAD, Ordering::Release);
+            list[index].live.store(false, Ordering::Release);
             if list.len() == 1 {
                 map.remove(name);
             } else {
@@ -694,27 +690,17 @@ pub(crate) fn route<'a>(core: &'a Arc<Core>, name: &'a str) -> (&'a Arc<EventBus
     }
 }
 
-fn claim_hook(bus: &Arc<EventBus>, name: &str, hook: &Hook) -> bool {
-    match hook.state.load(Ordering::Acquire) {
-        HOOK_DEAD => false,
-        HOOK_ONCE_ARMED => {
-            if hook
-                .state
-                .compare_exchange(
-                    HOOK_ONCE_ARMED,
-                    HOOK_DEAD,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                return false;
-            }
-            bus.remove_hook(name, hook.id);
-            true
-        }
-        _ => true,
+fn claim_hook(hook: &Hook) -> bool {
+    let Some(registration) = &hook.once else {
+        return hook.live.load(Ordering::Acquire);
+    };
+    if !hook.live.swap(false, Ordering::AcqRel) {
+        return false;
     }
+    // The dispatch snapshot keeps the callback alive while disposing its
+    // subscription. A nested dispatch must already see it as consumed.
+    registration.retire();
+    true
 }
 
 fn report_hook_panic(owner: &Weak<Fiber>, message: String) {
@@ -747,7 +733,6 @@ async fn poll_listener(owner: &Weak<Fiber>, future: ListenerFuture) -> Option<Ev
 }
 
 fn call_hook(
-    bus: &Arc<EventBus>,
     name: &str,
     hook: &Hook,
     ctx: &Context,
@@ -760,7 +745,7 @@ fn call_hook(
     {
         return None;
     }
-    if !claim_hook(bus, name, hook) {
+    if !claim_hook(hook) {
         return None;
     }
     match &hook.listener {
@@ -817,7 +802,7 @@ async fn serial_bus(
         if !hook.payload_kind.accepts_owned(&payload) {
             continue;
         }
-        if !claim_hook(bus, name, hook) {
+        if !claim_hook(hook) {
             continue;
         }
         if let Some(value) = invoke_async_hook(hook, ctx, &payload).await {
@@ -841,7 +826,7 @@ async fn parallel_bus(
         if !hook.payload_kind.accepts_owned(&payload) {
             continue;
         }
-        if !claim_hook(bus, name, hook) {
+        if !claim_hook(hook) {
             continue;
         }
         match &hook.listener {
@@ -906,7 +891,7 @@ fn emit_bus(bus: &Arc<EventBus>, ctx: &Context, name: &str, args: &EventPayload<
         return;
     };
     for hook in hooks.iter() {
-        let _ = call_hook(bus, name, hook, ctx, args);
+        let _ = call_hook(name, hook, ctx, args);
     }
 }
 
@@ -918,7 +903,7 @@ fn bail_bus(
 ) -> Option<EventReturn> {
     let hooks = bus.snapshot(name)?;
     for hook in hooks.iter() {
-        if let Some(value) = call_hook(bus, name, hook, ctx, args) {
+        if let Some(value) = call_hook(name, hook, ctx, args) {
             return Some(value);
         }
     }
@@ -932,7 +917,7 @@ pub(crate) fn emit(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) {
     };
     let payload = EventPayload::from_json(args);
     for hook in hooks.iter() {
-        let _ = call_hook(bus, name, hook, ctx, &payload);
+        let _ = call_hook(name, hook, ctx, &payload);
     }
 }
 
@@ -941,7 +926,7 @@ pub(crate) fn bail(core: &Arc<Core>, ctx: &Context, name: &str, args: &Value) ->
     let hooks = bus.snapshot(name)?;
     let payload = EventPayload::from_json(args);
     for hook in hooks.iter() {
-        if let Some(value) = call_hook(bus, name, hook, ctx, &payload) {
+        if let Some(value) = call_hook(name, hook, ctx, &payload) {
             return Some(value.into_json());
         }
     }
@@ -985,7 +970,7 @@ pub(crate) fn bail_on(
             return None;
         }
         if accepts(&hook.isolate) {
-            if let Some(value) = call_hook(bus, event, hook, ctx, &payload) {
+            if let Some(value) = call_hook(event, hook, ctx, &payload) {
                 return Some(value.into_json());
             }
         }
@@ -1482,8 +1467,7 @@ fn report_middleware_failure(
 enum HookMode {
     Append,
     Prepend,
-    Once,
-    RpcEndpoint,
+    Once(HookPayloadKind),
 }
 
 struct Subscription {
@@ -1542,14 +1526,22 @@ pub(crate) fn rpc_subscription(
     // RPC subscriptions always attach to the global event source so a
     // `$rpc.event` matching an internal alias cannot hook registry/service buses.
     let bus = &ctx.core.events;
-    let (subscription, hook) = insert_hook(
-        bus,
-        &ListenerOwner::from_ctx(fiber.clone(), ctx),
-        event,
-        ctx.core.next_hook_id(),
-        handler,
-        HookMode::RpcEndpoint,
-    );
+    let subscription = Subscription {
+        bus: bus.clone(),
+        name: Arc::from(event),
+        id: ctx.core.next_hook_id(),
+    };
+    let hook = Arc::new(Hook {
+        id: subscription.id,
+        live: AtomicBool::new(true),
+        once: None,
+        owner: Arc::downgrade(fiber),
+        rpc_endpoint: true,
+        payload_kind: HookPayloadKind::Any,
+        listener: handler,
+        isolate: ctx.isolate.clone(),
+    });
+    insert_hook(bus, &subscription.name, &hook, false, None);
     RpcEndpoint {
         _subscription: subscription,
         hook,
@@ -1565,72 +1557,68 @@ fn register_hook(
     listener: HookFn,
     mode: HookMode,
 ) -> EffectHandle {
-    let (subscription, _) = insert_hook(bus, owner, &name, id, listener, mode);
     let handle = EffectHandle::new(format!("{label}.on({name})"), &owner.fiber);
-    handle.push(Box::new(move || drop(subscription)));
-    attach_effect(owner.scope.as_ref(), &owner.fiber, handle.clone());
-    handle
-}
-
-fn insert_hook(
-    bus: &Arc<EventBus>,
-    owner: &ListenerOwner,
-    name: &str,
-    id: u64,
-    listener: HookFn,
-    mode: HookMode,
-) -> (Subscription, Arc<Hook>) {
-    insert_hook_with_kind(bus, owner, name, id, listener, mode, HookPayloadKind::Any)
-}
-
-fn insert_hook_with_kind(
-    bus: &Arc<EventBus>,
-    owner: &ListenerOwner,
-    name: &str,
-    id: u64,
-    listener: HookFn,
-    mode: HookMode,
-    payload_kind: HookPayloadKind,
-) -> (Subscription, Arc<Hook>) {
-    let name_arc: Arc<str> = Arc::from(name);
-    let initial_state = match mode {
-        HookMode::Once => HOOK_ONCE_ARMED,
-        HookMode::Append | HookMode::Prepend | HookMode::RpcEndpoint => HOOK_LIVE,
+    let name: Arc<str> = Arc::from(name);
+    let subscription = Subscription {
+        bus: bus.clone(),
+        name: name.clone(),
+        id,
     };
-    let prepend = matches!(mode, HookMode::Prepend);
+    handle.push(Box::new(move || drop(subscription)));
+    // A concurrent dispatch can claim a one-shot as soon as it appears in
+    // the snapshot. Install its disposer and ownership link first.
+    let parent = attach_effect(owner.scope.as_ref(), &owner.fiber, handle.clone());
+    let (once, payload_kind) = match mode {
+        HookMode::Once(kind) => (
+            Some(EffectRegistration::new(&handle, parent.as_ref())),
+            kind,
+        ),
+        _ => (None, HookPayloadKind::Any),
+    };
     let hook = Arc::new(Hook {
         id,
-        state: AtomicU8::new(initial_state),
+        live: AtomicBool::new(true),
+        once,
         owner: Arc::downgrade(&owner.fiber),
-        rpc_endpoint: matches!(mode, HookMode::RpcEndpoint),
+        rpc_endpoint: false,
         payload_kind,
         listener,
         isolate: owner.isolate.clone(),
     });
+    insert_hook(
+        bus,
+        &name,
+        &hook,
+        matches!(mode, HookMode::Prepend),
+        Some(&handle),
+    );
+    handle
+}
+
+fn insert_hook(
+    bus: &EventBus,
+    name: &Arc<str>,
+    hook: &Arc<Hook>,
+    prepend: bool,
+    effect: Option<&EffectHandle>,
+) {
     bus.hooks.update(|map| {
-        let mut next = match map.get(&name_arc) {
-            Some(existing) => Vec::with_capacity(existing.len() + 1),
-            None => Vec::with_capacity(1),
-        };
+        // Removal uses the same write lock. A teardown that has already
+        // run must not be followed by a late publication.
+        if effect.is_some_and(|handle| !handle.is_alive()) {
+            return;
+        }
+        let existing = map.get(name).map_or(&[][..], |list| list.as_ref());
+        let mut next = Vec::with_capacity(existing.len() + 1);
         if prepend {
             next.push(hook.clone());
-            if let Some(existing) = map.get(&name_arc) {
-                next.extend(existing.iter().cloned());
-            }
-        } else {
-            if let Some(existing) = map.get(&name_arc) {
-                next.extend(existing.iter().cloned());
-            }
+        }
+        next.extend_from_slice(existing);
+        if !prepend {
             next.push(hook.clone());
         }
-        map.insert(name_arc.clone(), Arc::from(next));
+        map.insert(name.clone(), Arc::from(next));
     });
-    let subscription = Subscription {
-        bus: bus.clone(),
-        name: name_arc,
-        id,
-    };
-    (subscription, hook)
 }
 
 fn on_bus(
@@ -1660,7 +1648,15 @@ fn once_bus(
     listener: HookFn,
 ) -> EffectHandle {
     let id = core.next_hook_id();
-    register_hook(bus, owner, name, id, label, listener, HookMode::Once)
+    register_hook(
+        bus,
+        owner,
+        name,
+        id,
+        label,
+        listener,
+        HookMode::Once(HookPayloadKind::Any),
+    )
 }
 
 pub(crate) fn on(
@@ -1731,19 +1727,15 @@ pub(crate) fn once_bus_with_kind(
     payload_kind: HookPayloadKind,
 ) -> EffectHandle {
     let id = core.next_hook_id();
-    let (subscription, _) = insert_hook_with_kind(
+    register_hook(
         bus,
         owner,
-        &name,
+        name,
         id,
+        label,
         listener,
-        HookMode::Once,
-        payload_kind,
-    );
-    let handle = EffectHandle::new(format!("{label}.on({name})"), &owner.fiber);
-    handle.push(Box::new(move || drop(subscription)));
-    attach_effect(owner.scope.as_ref(), &owner.fiber, handle.clone());
-    handle
+        HookMode::Once(payload_kind),
+    )
 }
 
 pub(crate) fn once_with_kind(
@@ -2281,7 +2273,7 @@ impl EventEmitter {
         if let Some(ctx) = self.context() {
             let payload = EventPayload::from_json(args);
             for hook in hooks.iter() {
-                let _ = call_hook(&self.bus, name, hook, &ctx, &payload);
+                let _ = call_hook(name, hook, &ctx, &payload);
             }
         }
     }
@@ -2292,7 +2284,7 @@ impl EventEmitter {
         let ctx = self.context()?;
         let payload = EventPayload::from_json(args);
         for hook in hooks.iter() {
-            if let Some(value) = call_hook(&self.bus, name, hook, &ctx, &payload) {
+            if let Some(value) = call_hook(name, hook, &ctx, &payload) {
                 return Some(value.into_json());
             }
         }
@@ -2421,7 +2413,7 @@ impl EventEmitter {
         if let Some(ctx) = self.context() {
             let payload = EventPayload::from_typed(args);
             for hook in hooks.iter() {
-                let _ = call_hook(&self.bus, E::NAME, hook, &ctx, &payload);
+                let _ = call_hook(E::NAME, hook, &ctx, &payload);
             }
         }
     }
@@ -2432,7 +2424,7 @@ impl EventEmitter {
         let ctx = self.context()?;
         let payload = EventPayload::from_typed(args);
         for hook in hooks.iter() {
-            if let Some(value) = call_hook(&self.bus, E::NAME, hook, &ctx, &payload) {
+            if let Some(value) = call_hook(E::NAME, hook, &ctx, &payload) {
                 return value.into_typed();
             }
         }
@@ -2533,7 +2525,7 @@ impl EventEmitter {
         if let Some(ctx) = self.context() {
             let payload = EventPayload::from_native(args);
             for hook in hooks.iter() {
-                let _ = call_hook(&self.bus, E::NAME, hook, &ctx, &payload);
+                let _ = call_hook(E::NAME, hook, &ctx, &payload);
             }
         }
     }
@@ -2544,7 +2536,7 @@ impl EventEmitter {
         let ctx = self.context()?;
         let payload = EventPayload::from_native(args);
         for hook in hooks.iter() {
-            if let Some(value) = call_hook(&self.bus, E::NAME, hook, &ctx, &payload) {
+            if let Some(value) = call_hook(E::NAME, hook, &ctx, &payload) {
                 return value.into_native();
             }
         }
@@ -2974,7 +2966,7 @@ fn emit_service_event(
     let payload = EventPayload::from_json(&args);
     for hook in hooks.iter() {
         if hook.isolate.label(name) == label {
-            let _ = call_hook(bus, event, hook, &ctx, &payload);
+            let _ = call_hook(event, hook, &ctx, &payload);
         }
     }
 }

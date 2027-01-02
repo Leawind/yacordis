@@ -286,6 +286,20 @@ struct EffectData {
     owner: Option<ThreadId>,
 }
 
+impl EffectData {
+    fn remove_child(&mut self, id: u64) -> bool {
+        let Some(index) = self
+            .disposers
+            .iter()
+            .rposition(|item| matches!(item, DisposerKind::Child(child) if child.id() == id))
+        else {
+            return false;
+        };
+        self.disposers.remove(index);
+        true
+    }
+}
+
 struct EffectInner {
     id: u64,
     data: Mutex<EffectData>,
@@ -467,11 +481,7 @@ impl EffectHandle {
         if data.started {
             return false;
         }
-        if let Some(pos) = data.disposers.iter().position(|item| match item {
-            DisposerKind::Child(child) => child.id() == target_id,
-            _ => false,
-        }) {
-            data.disposers.remove(pos);
+        if data.remove_child(target_id) {
             return true;
         }
         let children: Vec<EffectHandle> = data
@@ -671,7 +681,7 @@ thread_local! {
 
 /// All registrations use the same innermost collecting scope.
 pub(crate) fn attach_effect_ctx(ctx: &Context, fiber: &Arc<Fiber>, handle: EffectHandle) {
-    attach_effect(ctx.scope.as_ref(), fiber, handle);
+    let _ = attach_effect(ctx.scope.as_ref(), fiber, handle);
 }
 
 /// An explicit scope survives suspension. A synchronous nested effect may
@@ -698,14 +708,50 @@ pub(crate) fn collecting_scope(
     })
 }
 
+/// Return the actual enclosing batch, including a nested thread-local scope.
 pub(crate) fn attach_effect(
     scope: Option<&EffectHandle>,
     fiber: &Arc<Fiber>,
     handle: EffectHandle,
-) {
-    match collecting_scope(scope, fiber) {
+) -> Option<EffectHandle> {
+    let parent = collecting_scope(scope, fiber);
+    match &parent {
         Some(enclosing) => enclosing.push_child(handle),
         None => fiber.push_effect_batch(handle),
+    }
+    parent
+}
+
+/// A self-retiring registration must not keep its own disposer or parent
+/// alive. The parent can stop collecting before the registration fires.
+pub(crate) struct EffectRegistration {
+    effect: Weak<EffectInner>,
+    parent: Option<Weak<EffectInner>>,
+}
+
+impl EffectRegistration {
+    pub(crate) fn new(handle: &EffectHandle, parent: Option<&EffectHandle>) -> Self {
+        Self {
+            effect: Arc::downgrade(&handle.inner),
+            parent: parent.map(|scope| Arc::downgrade(&scope.inner)),
+        }
+    }
+
+    pub(crate) fn retire(&self) {
+        let Some(inner) = self.effect.upgrade() else {
+            return;
+        };
+        let effect = EffectHandle { inner };
+        effect.dispose();
+        // Disposal runs outside both locks. Teardown may already have
+        // taken the batch, in which case it owns the remaining handle.
+        if let Some(parent) = &self.parent {
+            if let Some(parent) = parent.upgrade() {
+                parent.data.lock().unwrap().remove_child(effect.id());
+            }
+        } else if let Some(fiber) = effect.inner.fiber.upgrade() {
+            fiber.prune_finished_batches();
+        }
     }
 }
 
@@ -879,5 +925,40 @@ impl Context {
                 ))))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn consumed_once_listeners_release_child_effects_before_the_parent() {
+        let ctx = Context::new();
+        let mut children = Vec::new();
+        let parent = ctx
+            .effect("long-lived", |scope| {
+                for _ in 0..32 {
+                    // The captured context still registers under the collecting
+                    // parent. Each listener fires while that parent is open.
+                    let child = ctx.once("tick", |_, _| None)?;
+                    children.push(Arc::downgrade(&child.inner));
+                    scope.emit("tick", &Value::Null);
+                }
+                let late = scope.once("later", |_, _| None)?;
+                children.push(Arc::downgrade(&late.inner));
+                Ok(())
+            })
+            .unwrap();
+        ctx.emit("later", &Value::Null);
+        assert!(parent.is_alive());
+        assert_eq!(
+            children
+                .iter()
+                .filter(|weak| weak.upgrade().is_some())
+                .count(),
+            0
+        );
     }
 }

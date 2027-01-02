@@ -529,6 +529,42 @@ fn listener_poll_and_drop_panics_report_only_the_poll_failure() {
 }
 
 #[test]
+fn async_once_retires_before_suspending_and_tolerates_manual_disposal() {
+    let ctx = Context::new();
+    let baseline = yacordis::test_support::effect_batches(&ctx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    for parallel in [false, true] {
+        let handle = ctx
+            .once_async("once", {
+                let calls = calls.clone();
+                move |_, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending()
+                }
+            })
+            .unwrap();
+        let mut dispatch = Box::pin(async {
+            if parallel {
+                ctx.parallel("once", &Value::Null).await;
+            } else {
+                ctx.serial("once", &Value::Null).await;
+            }
+        });
+        assert!(dispatch.as_mut().poll(&mut cx).is_pending());
+        assert!(!handle.is_alive());
+        assert_eq!(yacordis::test_support::effect_batches(&ctx), baseline);
+        thread::scope(|s| {
+            s.spawn(|| handle.dispose());
+            let mut nested = std::pin::pin!(ctx.serial("once", &Value::Null));
+            assert_eq!(nested.as_mut().poll(&mut cx), Poll::Ready(None));
+        });
+        drop(dispatch);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn cancelling_dispatch_contains_pending_listener_drop_panics() {
     if !support::in_panic_subprocess("cancelling_dispatch_contains_pending_listener_drop_panics") {
         return;

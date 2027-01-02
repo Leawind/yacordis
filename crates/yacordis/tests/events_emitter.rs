@@ -209,6 +209,59 @@ fn listener_panic_is_reported_to_its_owner_fiber() {
 }
 
 #[test]
+fn consumed_once_listeners_retire_their_batches_on_a_live_fiber() {
+    let ctx = Context::new();
+    let emitter = EventEmitter::new(&ctx);
+    let persistent = ctx.on("tick", |_, _| None).unwrap();
+    let baseline = yacordis::test_support::effect_batches(&ctx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    for _ in 0..64 {
+        let calls = calls.clone();
+        ctx.once("tick", move |_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            None
+        })
+        .unwrap();
+        emitter.once("tick", |_, _| Some(json!(true))).unwrap();
+        ctx.emit("tick", &Value::Null);
+        assert_eq!(emitter.bail("tick", &Value::Null), Some(json!(true)));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 64);
+    assert_eq!(yacordis::test_support::effect_batches(&ctx), baseline);
+    assert!(persistent.is_alive());
+}
+
+#[test]
+fn unloading_after_one_shot_dispatch_releases_the_unfired_listener() {
+    let ctx = Context::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = ctx
+        .component(
+            move |scope: &Context, _: &Value| -> ComponentResult {
+                scope.once("fired", |_, _| Some(Value::Bool(true)))?;
+                let capture = Arc::new(());
+                let weak = Arc::downgrade(&capture);
+                let pending = scope.once("pending", move |_, _| {
+                    let _ = &capture;
+                    Some(Value::Bool(true))
+                })?;
+                tx.send((pending, weak)).unwrap();
+                Ok(())
+            },
+            Value::Null,
+        )
+        .unwrap();
+    let (pending, weak) = rx.try_recv().unwrap();
+    assert_eq!(ctx.bail("fired", &Value::Null), Some(Value::Bool(true)));
+    assert!(pending.is_alive());
+    assert!(weak.upgrade().is_some());
+    assert!(owner.dispose());
+    assert!(!pending.is_alive());
+    assert!(weak.upgrade().is_none());
+    assert_eq!(ctx.bail("pending", &Value::Null), None);
+}
+
+#[test]
 fn unfired_once_listener_releases_its_captures_with_the_runtime() {
     let token = Arc::new(());
     let weak = Arc::downgrade(&token);
@@ -306,6 +359,7 @@ fn once_fires_once_across_reentrant_and_concurrent_dispatch() {
         })
         .expect("gate listener");
     let race_calls = Arc::new(AtomicUsize::new(0));
+    let baseline = yacordis::test_support::effect_batches(&ctx);
     for _ in 0..64 {
         emitter
             .once("race", {
@@ -324,6 +378,7 @@ fn once_fires_once_across_reentrant_and_concurrent_dispatch() {
         }
     });
     assert_eq!(race_calls.load(Ordering::SeqCst), 64);
+    assert_eq!(yacordis::test_support::effect_batches(&ctx), baseline);
     gate.dispose();
     emitter.emit("race", &json!(null));
     assert_eq!(race_calls.load(Ordering::SeqCst), 64);
@@ -872,11 +927,12 @@ fn once_listener_panic_and_reentrant_removal_stay_consistent() {
     let sibling_hits = Arc::new(AtomicUsize::new(0));
     let ph = panic_hits.clone();
     let sh = sibling_hits.clone();
-    ctx.once("once/panic", move |_, _| {
-        ph.fetch_add(1, Ordering::SeqCst);
-        panic!("once boom");
-    })
-    .expect("once panic");
+    let panicking = ctx
+        .once("once/panic", move |_, _| {
+            ph.fetch_add(1, Ordering::SeqCst);
+            panic!("once boom");
+        })
+        .expect("once panic");
     ctx.on("once/panic", move |_, _| {
         sh.fetch_add(1, Ordering::SeqCst);
         None
@@ -884,6 +940,7 @@ fn once_listener_panic_and_reentrant_removal_stay_consistent() {
     .expect("sibling");
     ctx.emit("once/panic", &json!(null));
     ctx.emit("once/panic", &json!(null));
+    assert!(!panicking.is_alive());
     assert_eq!(panic_hits.load(Ordering::SeqCst), 1);
     assert_eq!(sibling_hits.load(Ordering::SeqCst), 2);
 
@@ -897,7 +954,7 @@ fn once_listener_panic_and_reentrant_removal_stay_consistent() {
     let dh_cap = down_handle.clone();
     let rs = ran_self.clone();
     let h_self = ctx
-        .once("once/reentrant", move |_, _| {
+        .once("once/reentrant", move |ctx, _| {
             rs.fetch_add(1, Ordering::SeqCst);
             if let Some(h) = sh_cap.lock().unwrap().take() {
                 h.dispose();
@@ -905,6 +962,7 @@ fn once_listener_panic_and_reentrant_removal_stay_consistent() {
             if let Some(h) = dh_cap.lock().unwrap().take() {
                 h.dispose();
             }
+            ctx.emit("once/reentrant", &Value::Null);
             None
         })
         .expect("once self");
