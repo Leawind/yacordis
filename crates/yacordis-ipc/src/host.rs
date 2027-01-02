@@ -4,13 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use yacordis::{Component, Context, CordisError, FiberHandle};
 use yacordis_loader::{ComponentManifest, UnloadError, blobs};
 
 use crate::component::IpcComponent;
+use crate::deadline_after;
 use crate::error::IpcError;
 use crate::lease::SessionLease;
 use crate::protocol::{
@@ -22,6 +23,9 @@ use crate::transport::{Listener, TransportKind};
 
 /// Options controlling how an [`IpcComponentHost`] spawns and supervises a
 /// guest component process.
+///
+/// A zero timeout leaves no time to wait. Durations beyond the platform's
+/// [`Instant`] range (including [`Duration::MAX`]) impose no deadline.
 #[derive(Clone)]
 pub struct IpcOptions {
     /// Local transport mechanism (`Auto`, `Tcp`, or `Unix` on Unix).
@@ -31,7 +35,8 @@ pub struct IpcOptions {
     /// Maximum time to wait for graceful shutdown after sending `shutdown`.
     pub shutdown_timeout: Duration,
     /// Optional per-call timeout applied to guest `apply`, listener, and
-    /// middleware invocations (`None` disables the timeout).
+    /// middleware invocations (`None` disables the timeout). Module imports
+    /// use this timeout when set and otherwise default to 30 seconds.
     pub call_timeout: Option<Duration>,
     /// Maximum time to wait for each guest disposer during fiber teardown.
     pub disposer_timeout: Duration,
@@ -184,7 +189,7 @@ impl IpcComponentHost {
                 return Err(IpcError::Transport(err));
             }
         };
-        let deadline = std::time::Instant::now() + options.startup_timeout;
+        let deadline = deadline_after(options.startup_timeout);
         let mut stream = listener.accept_for_child(&mut child, deadline, &output)?;
         let cleanup_fail = |mut child: std::process::Child| {
             let _ = child.kill();
@@ -192,13 +197,13 @@ impl IpcComponentHost {
             output.finish();
         };
 
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
+        let remaining = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+        if remaining == Some(Duration::ZERO) {
             cleanup_fail(child);
             let stderr = output.stderr_tail();
             return Err(IpcError::StartupTimeout { stderr });
         }
-        if let Err(err) = stream.set_read_timeout(Some(remaining)) {
+        if let Err(err) = stream.set_read_timeout(remaining) {
             cleanup_fail(child);
             return Err(IpcError::Transport(err));
         }
@@ -734,5 +739,29 @@ impl Drop for IpcComponentHost {
         if let Some(session) = self.detach_session() {
             session.shutdown(Duration::from_millis(200));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_startup_timeout_still_reports_early_child_exit() {
+        // A short-lived child with no IPC handshake, even if spawn unwinds.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--list", "--exact", "no-such-test"]);
+        let options = IpcOptions {
+            startup_timeout: Duration::MAX,
+            log_sink: Some(Arc::new(|_, _, _| {})),
+            ..IpcOptions::default()
+        };
+        assert!(matches!(
+            IpcComponentHost::spawn(&mut command, &options),
+            Err(IpcError::ProcessExited {
+                status: Some(0),
+                ..
+            })
+        ));
     }
 }

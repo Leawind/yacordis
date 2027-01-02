@@ -170,7 +170,7 @@ impl Listener {
     pub(crate) fn accept_for_child(
         &self,
         child: &mut Child,
-        deadline: Instant,
+        deadline: Option<Instant>,
         output: &crate::session::GuestOutput,
     ) -> Result<DuplexStream, IpcError> {
         loop {
@@ -201,7 +201,7 @@ impl Listener {
                     return Err(IpcError::Transport(err));
                 }
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|at| Instant::now() >= at) {
                 let _ = child.kill();
                 let _ = child.wait();
                 output.finish();

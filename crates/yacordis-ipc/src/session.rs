@@ -23,6 +23,7 @@ use yacordis_loader::ComponentManifest;
 use yacordis_loader::blobs::{self, BlobFrame};
 
 use crate::component::IpcComponent;
+use crate::deadline_after;
 use crate::error::IpcError;
 use crate::lease::SessionLease;
 use crate::protocol::{Frame, inject_of, parse_inject, parse_manifest, read_frame, write_frame};
@@ -326,6 +327,27 @@ enum FrameEvent {
     TimedOut,
 }
 
+// Native wait primitives can have a narrower time range than Instant.
+// Bound each individual wait and recheck the original deadline on wake.
+const MAX_WAIT_SLICE: Duration = Duration::from_secs(3600);
+
+fn recv_until<T>(rx: &Receiver<T>, deadline: Option<Instant>) -> Result<T, RecvTimeoutError> {
+    let Some(deadline) = deadline else {
+        return rx.recv().map_err(|_| RecvTimeoutError::Disconnected);
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // Stop even if the guest keeps sending nested host calls.
+        if remaining.is_zero() {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        match rx.recv_timeout(remaining.min(MAX_WAIT_SLICE)) {
+            Err(RecvTimeoutError::Timeout) if remaining > MAX_WAIT_SLICE => continue,
+            event => return event,
+        }
+    }
+}
+
 type Deadline = (Instant, u64);
 
 struct TimeoutRegistration(Deadline);
@@ -358,9 +380,12 @@ impl TimeoutWheel {
     }
 
     fn schedule(
-        deadline: Instant,
-        channel: Weak<AsyncFrameChannel>,
-    ) -> io::Result<TimeoutRegistration> {
+        timeout: Option<Duration>,
+        channel: &Arc<AsyncFrameChannel>,
+    ) -> io::Result<Option<TimeoutRegistration>> {
+        let Some(deadline) = timeout.and_then(deadline_after) else {
+            return Ok(None);
+        };
         let wheel = Self::global();
         let id = wheel.next_id.fetch_add(1, Ordering::Relaxed);
         let key = (deadline, id);
@@ -373,14 +398,14 @@ impl TimeoutWheel {
                 .spawn(timeout_wheel_loop)?;
             let _ = wheel.worker.set(worker);
         }
-        entries.insert(key, channel);
+        entries.insert(key, Arc::downgrade(channel));
         if entries
             .first_key_value()
             .is_some_and(|(first, _)| *first == key)
         {
             wheel.cv.notify_one();
         }
-        Ok(TimeoutRegistration(key))
+        Ok(Some(TimeoutRegistration(key)))
     }
 }
 
@@ -399,7 +424,8 @@ fn timeout_wheel_loop() {
                     // Deliver the last expiry before sleeping on an empty queue.
                     break entries.pop_first().unwrap().1;
                 }
-                entries = wheel.cv.wait_timeout(entries, deadline - now).unwrap().0;
+                let wait = (deadline - now).min(MAX_WAIT_SLICE);
+                entries = wheel.cv.wait_timeout(entries, wait).unwrap().0;
             }
         };
         if let Some(ch) = expired.upgrade() {
@@ -1088,7 +1114,13 @@ impl IpcSession {
         }
 
         let timeout = self.call_timeout.unwrap_or(Duration::from_secs(30));
-        match rx.recv_timeout(timeout) {
+        // A zero module timeout still accepts a reply already in the queue.
+        let reply = if timeout.is_zero() {
+            rx.recv_timeout(Duration::ZERO)
+        } else {
+            recv_until(&rx, deadline_after(timeout))
+        };
+        match reply {
             Ok(Ok(pair)) => Ok(pair),
             Ok(Err(message)) => Err(IpcError::Protocol(message)),
             Err(RecvTimeoutError::Timeout) => {
@@ -1170,20 +1202,10 @@ impl IpcSession {
         } else {
             self.call_timeout
         };
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let deadline = timeout.and_then(deadline_after);
 
         loop {
-            let received = match deadline {
-                Some(dl) => {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        Err(RecvTimeoutError::Timeout)
-                    } else {
-                        rx.recv_timeout(rem)
-                    }
-                }
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
+            let received = recv_until(&rx, deadline);
             match received {
                 Ok(FrameEvent::HostCall(call)) => {
                     self.handle_host_call(call, deadline);
@@ -1309,10 +1331,7 @@ impl IpcSession {
             } else {
                 session.call_timeout
             };
-            let _deadline = match timeout
-                .map(|t| TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch)))
-                .transpose()
-            {
+            let _deadline = match TimeoutWheel::schedule(timeout, &ch) {
                 Ok(registration) => registration,
                 Err(err) => {
                     guard.disarm();
@@ -1470,14 +1489,10 @@ impl IpcSession {
                 "caller_ctx_id": caller_ctx_id,
                 "args": value,
             });
-            let _deadline = session
-                .call_timeout
-                .map(|t| TimeoutWheel::schedule(Instant::now() + t, Arc::downgrade(&ch)))
-                .transpose()
-                .map_err(|err| {
-                    guard.disarm();
-                    ComponentError::new(format!("failed to schedule IPC timeout: {err}"))
-                })?;
+            let _deadline = TimeoutWheel::schedule(session.call_timeout, &ch).map_err(|err| {
+                guard.disarm();
+                ComponentError::new(format!("failed to schedule IPC timeout: {err}"))
+            })?;
             if let Err(err) = session.send_frame(&request, &[]) {
                 guard.disarm();
                 return Err(CordisError::ComponentError(ComponentError::new(format!(
@@ -1616,20 +1631,10 @@ impl IpcSession {
             ))));
         }
 
-        let deadline = self.call_timeout.map(|t| Instant::now() + t);
+        let deadline = self.call_timeout.and_then(deadline_after);
         let mut next_slot = Some(next);
         loop {
-            let received = match deadline {
-                Some(dl) => {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        Err(RecvTimeoutError::Timeout)
-                    } else {
-                        rx.recv_timeout(rem)
-                    }
-                }
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
+            let received = recv_until(&rx, deadline);
             match received {
                 Ok(FrameEvent::HostCall(call)) if call.op == "middleware_next" => {
                     let req_id = call.req_id;
@@ -1970,7 +1975,7 @@ impl IpcSession {
                 if remaining.is_zero() {
                     return Err("IPC invocation timed out".into());
                 }
-                std::thread::park_timeout(remaining);
+                std::thread::park_timeout(remaining.min(MAX_WAIT_SLICE));
             } else {
                 std::thread::park();
             }
@@ -2702,9 +2707,12 @@ impl IpcSession {
         // A request during load or update can defer its actual cleanup.
         // Never wait on an unrelated replacement, or on our own lifecycle.
         if !yacordis::executing_lifecycle_op() {
-            let deadline = Instant::now() + self.disposer_timeout;
+            let deadline = deadline_after(self.disposer_timeout);
             for binding in &bindings {
-                binding.settle(deadline.saturating_duration_since(Instant::now()));
+                let remaining = deadline.map_or(Duration::MAX, |at| {
+                    at.saturating_duration_since(Instant::now())
+                });
+                binding.settle(remaining);
             }
         }
     }
@@ -2776,20 +2784,22 @@ impl IpcSession {
         self.shutting_down.store(true, Ordering::Release);
         if !self.dead.load(Ordering::Acquire) {
             let _ = self.send_frame(&json!({ "type": "shutdown" }), &[]);
-            let deadline = Instant::now() + timeout;
+            let deadline = deadline_after(timeout);
             let mut state = self.shutdown_state.lock().unwrap();
             while !state.bye_received && !state.reader_done {
-                let now = Instant::now();
-                if now >= deadline {
+                let Some(deadline) = deadline else {
+                    state = self.shutdown_cv.wait(state).unwrap();
+                    continue;
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     break;
                 }
-                let remaining = deadline - now;
-                let (next_state, wait_res) =
-                    self.shutdown_cv.wait_timeout(state, remaining).unwrap();
-                state = next_state;
-                if wait_res.timed_out() {
-                    break;
-                }
+                state = self
+                    .shutdown_cv
+                    .wait_timeout(state, remaining.min(MAX_WAIT_SLICE))
+                    .unwrap()
+                    .0;
             }
         }
 
@@ -3226,7 +3236,7 @@ mod tests {
         let waker = Waker::from(Arc::new(SyncThreadWaker(std::thread::current())));
         let mut cx = TaskContext::from_waker(&waker);
         assert!(recv.as_mut().poll(&mut cx).is_pending());
-        let _registration = TimeoutWheel::schedule(Instant::now(), Arc::downgrade(&ch)).unwrap();
+        let _registration = TimeoutWheel::schedule(Some(Duration::ZERO), &ch).unwrap();
         let end = Instant::now() + Duration::from_secs(2);
         loop {
             if let Poll::Ready(event) = recv.as_mut().poll(&mut cx) {
@@ -3243,11 +3253,9 @@ mod tests {
     #[test]
     fn dropping_a_completed_frame_retires_its_deadline() {
         let ch = AsyncFrameChannel::new();
-        let registration = TimeoutWheel::schedule(
-            Instant::now() + Duration::from_secs(3600),
-            Arc::downgrade(&ch),
-        )
-        .unwrap();
+        let registration = TimeoutWheel::schedule(Some(MAX_WAIT_SLICE * 2), &ch)
+            .unwrap()
+            .unwrap();
         let key = registration.0;
         drop(registration);
         assert!(
@@ -3257,6 +3265,18 @@ mod tests {
                 .unwrap()
                 .contains_key(&key)
         );
+    }
+
+    #[test]
+    fn unrepresentable_timeouts_do_not_register_async_timers() {
+        let ch = AsyncFrameChannel::new();
+        for timeout in [Duration::MAX, Duration::from_secs(u64::MAX - 1)] {
+            assert!(
+                TimeoutWheel::schedule(Some(timeout), &ch)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -3400,6 +3420,13 @@ mod tests {
     fn mock_tcp_session(
         callback: Option<DisconnectCallback>,
     ) -> (Arc<IpcSession>, std::net::TcpStream) {
+        mock_tcp_session_with_timeout(callback, Duration::from_secs(2))
+    }
+
+    fn mock_tcp_session_with_timeout(
+        callback: Option<DisconnectCallback>,
+        timeout: Duration,
+    ) -> (Arc<IpcSession>, std::net::TcpStream) {
         use std::net::{TcpListener, TcpStream};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3407,6 +3434,9 @@ mod tests {
         let guest = TcpStream::connect(addr).unwrap();
         let (server, _) = listener.accept().unwrap();
         guest.set_nodelay(true).unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         server.set_nodelay(true).unwrap();
         let reader_stream = server.try_clone().unwrap();
         let closer_stream = server.try_clone().unwrap();
@@ -3430,13 +3460,138 @@ mod tests {
             dummy_child,
             GuestOutput::default(),
             1024 * 1024,
-            Some(Duration::from_secs(2)),
-            Duration::from_secs(2),
+            Some(timeout),
+            timeout,
             None,
             callback,
         )
         .unwrap();
         (session, guest)
+    }
+
+    fn expect_request(guest: &mut std::net::TcpStream, kind: &str) -> Value {
+        let request = read_frame(guest, 1024).unwrap().unwrap();
+        assert_eq!(request.header["type"], kind);
+        request.header
+    }
+
+    fn expect_shutdown(mut guest: std::net::TcpStream, reply: bool) {
+        expect_request(&mut guest, "shutdown");
+        if reply {
+            write_frame(&mut guest, &json!({"type": "bye"}), &[]).unwrap();
+        }
+        // The mock socket lives outside the dummy child. Keep it open until
+        // the host closes its side, then release any outstanding reader.
+        assert!(read_frame(&mut guest, 1024).unwrap().is_none());
+    }
+
+    fn install_pending(session: &Arc<IpcSession>, ctx: &Context) -> FiberHandle {
+        let adapter = IpcComponent::create_root(
+            None,
+            Inject::required(&["absent"]),
+            vec![],
+            session.clone(),
+            &session.lease,
+        );
+        ctx.component_dyn(adapter, Value::Null).unwrap()
+    }
+
+    #[test]
+    fn oversized_timeouts_allow_disconnect_to_release_waiters_and_reap_the_child() {
+        let (tx, rx) = mpsc::channel();
+        let (session, mut guest) = mock_tcp_session_with_timeout(
+            Some(Arc::new(move |why| tx.send(why.to_owned()).unwrap())),
+            Duration::MAX,
+        );
+        let ctx = Context::new();
+        let pending = install_pending(&session, &ctx);
+        let importer = session.clone();
+        let import = std::thread::spawn(move || importer.load_module(Path::new("pending")));
+        expect_request(&mut guest, "load_module");
+        let caller = session.clone();
+        let call = std::thread::spawn(move || caller.invoke("listener", 1, 1, None, &Value::Null));
+        expect_request(&mut guest, "invoke");
+        assert_eq!(session.pending_load_modules.lock().unwrap().len(), 1);
+        assert_eq!(session.active_frames.lock().unwrap().len(), 1);
+        drop(guest);
+
+        let reason = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(call.join().unwrap(), Invocation::Failed(msg) if msg == reason));
+        assert!(matches!(import.join().unwrap(), Err(IpcError::Protocol(msg)) if msg == reason));
+        assert!(session.pending_load_modules.lock().unwrap().is_empty());
+        assert!(session.active_frames.lock().unwrap().is_empty());
+        assert_eq!(pending.state(), FiberState::Disposed);
+        assert!(session.lease.fibers.snapshot().is_empty());
+        assert!(session.child.lock().unwrap().is_none());
+        assert!(session.lease.disconnect.get().unwrap().status.is_some());
+        session.shutdown(Duration::ZERO);
+    }
+
+    #[test]
+    fn oversized_async_timeout_allows_cancelling_a_pending_frame() {
+        let (session, mut guest) = mock_tcp_session_with_timeout(None, Duration::MAX);
+        let mut call = session.invoke_async("listener", 1, 1, None, Value::Null, None);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        let request = expect_request(&mut guest, "invoke");
+        assert_eq!(session.active_frames.lock().unwrap().len(), 1);
+        drop(call);
+        let cancel = expect_request(&mut guest, "cancel");
+        assert_eq!(cancel["frame_id"], request["frame_id"]);
+        assert!(session.active_frames.lock().unwrap().is_empty());
+        let peer = std::thread::spawn(move || expect_shutdown(guest, true));
+        session.shutdown(Duration::from_secs(2));
+        peer.join().unwrap();
+        assert!(session.child.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_shutdown_timeout_still_finishes_on_bye() {
+        for asynchronous in [false, true] {
+            let (session, guest) = mock_tcp_session(None);
+            let peer = std::thread::spawn(move || expect_shutdown(guest, true));
+            if asynchronous {
+                block_on_sync(session.clone().shutdown_async(Duration::MAX));
+            } else {
+                session.shutdown(Duration::MAX);
+            }
+            peer.join().unwrap();
+            assert!(session.shutdown_state.lock().unwrap().bye_received);
+            assert!(session.child.lock().unwrap().is_none());
+            assert!(session.threads.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn zero_timeouts_cancel_unanswered_calls_and_skip_waiting_for_bye() {
+        let (session, mut guest) = mock_tcp_session_with_timeout(None, Duration::ZERO);
+        let peer = std::thread::spawn(move || {
+            expect_request(&mut guest, "load_module");
+            for kind in ["listener", "disposer"] {
+                let request = expect_request(&mut guest, "invoke");
+                assert_eq!(request["kind"], kind);
+                let cancel = expect_request(&mut guest, "cancel");
+                assert_eq!(cancel["frame_id"], request["frame_id"]);
+            }
+            expect_shutdown(guest, false);
+        });
+        assert!(matches!(
+            session.load_module(Path::new("pending")),
+            Err(IpcError::Protocol(msg)) if msg.contains("timed out")
+        ));
+        assert!(session.pending_load_modules.lock().unwrap().is_empty());
+        assert!(matches!(
+            session.invoke("listener", 1, 1, None, &Value::Null),
+            Invocation::Failed(msg) if msg.contains("timed out")
+        ));
+        assert!(matches!(
+            block_on_sync(session.invoke_async("disposer", 2, 1, None, Value::Null, None)),
+            AsyncInvocation::Failed(msg) if msg.contains("timed out")
+        ));
+        assert!(session.active_frames.lock().unwrap().is_empty());
+        session.shutdown(Duration::ZERO);
+        peer.join().unwrap();
+        assert!(session.child.lock().unwrap().is_none());
     }
 
     #[test]
@@ -3446,19 +3601,9 @@ mod tests {
             tx.send(why.to_owned()).unwrap();
         })));
         let ctx = Context::new();
-        let adapter = IpcComponent::create_root(
-            None,
-            Inject::required(&["absent"]),
-            vec![],
-            session.clone(),
-            &session.lease,
-        );
-        let pending = ctx.component_dyn(adapter, Value::Null).unwrap();
+        let pending = install_pending(&session, &ctx);
         let ctx_id = session.register_execution_context(ctx);
         let sender = std::thread::spawn(move || {
-            guest
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
             let invoke = read_frame(&mut guest, 1024 * 1024).unwrap().unwrap();
             let mut reply = Vec::new();
             write_frame(
@@ -3488,9 +3633,6 @@ mod tests {
     #[test]
     fn module_replies_release_callbacks_on_timeout_rejection_and_abandonment() {
         let (session, mut guest) = mock_tcp_session(None);
-        guest
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         let mut reader = BufReader::new(guest.try_clone().unwrap());
         let pending = |id| {
             let (tx, rx) = mpsc::channel();
@@ -3546,9 +3688,6 @@ mod tests {
     #[test]
     fn abandoned_invoke_results_release_their_disposers() {
         let (session, mut guest) = mock_tcp_session(None);
-        guest
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         let mut reader = BufReader::new(guest.try_clone().unwrap());
         let ch = AsyncFrameChannel::new();
         session

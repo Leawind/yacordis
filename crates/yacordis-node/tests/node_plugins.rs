@@ -920,6 +920,83 @@ export default defineComponent({
 }
 
 #[test]
+fn zero_startup_timeout_stops_the_worker_before_handshake() {
+    let mut options = NodeOptions::default();
+    options.ipc.startup_timeout = Duration::ZERO;
+    assert!(matches!(
+        NodeWorker::spawn_with_options(&options),
+        Err(IpcError::StartupTimeout { .. })
+    ));
+}
+
+#[test]
+fn oversized_ipc_timeouts_allow_sync_and_async_worker_lifecycles() {
+    let dir = TempPluginDir::new("oversized-timeouts");
+    let cleanup = dir.write("cleanup", "");
+    let entry = dir.write(
+        "timeouts.mjs",
+        r#"
+import { appendFileSync } from 'node:fs'
+export function apply(ctx, config) {
+  ctx.on('ping', value => value)
+  ctx.middleware('increment', async (value, next) => next(value + 1))
+  return () => appendFileSync(new URL('./cleanup', import.meta.url), config.tag)
+}
+"#,
+    );
+
+    // Also bound the synchronous operations if a regression loses a wake.
+    let (done, finished) = std::sync::mpsc::channel();
+    let test = std::thread::spawn(move || {
+        let mut options = NodeOptions::default()
+            .with_call_timeout(Duration::MAX)
+            .with_disposer_timeout(Duration::MAX);
+        options.ipc.startup_timeout = Duration::MAX;
+        options.ipc.shutdown_timeout = Duration::MAX;
+        let worker = NodeWorker::spawn_with_options(&options).unwrap();
+        let module = worker.load_file(entry).unwrap();
+        let ctx = Context::new();
+        let sync = module.install(&ctx, json!({"tag": "s"})).unwrap();
+        assert_eq!(sync.state(), FiberState::Active);
+        assert_eq!(ctx.bail("ping", &json!(1)), Some(json!(1)));
+        assert_eq!(
+            ctx.waterfall("increment", json!(1), |v| v).unwrap(),
+            json!(2)
+        );
+        sync.dispose();
+        ctx.quiesce();
+        assert_eq!(sync.state(), FiberState::Disposed);
+        assert_eq!(std::fs::read_to_string(&cleanup).unwrap(), "s");
+
+        block_on(async {
+            let fiber = module
+                .install_async(&ctx, json!({"tag": "a"}))
+                .await
+                .unwrap();
+            assert_eq!(fiber.state(), FiberState::Active);
+            assert_eq!(ctx.serial("ping", &json!(2)).await, Some(json!(2)));
+            assert_eq!(
+                ctx.waterfall_async("increment", json!(2), |v| v)
+                    .await
+                    .unwrap(),
+                json!(3)
+            );
+            fiber.dispose_async().await;
+            assert_eq!(std::fs::read_to_string(cleanup).unwrap(), "sa");
+            drop(module);
+            worker.unload_async().await.unwrap();
+        });
+        assert!(worker.is_unloaded());
+        assert!(worker.disconnect_info().is_none());
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("IPC lifecycle stalled");
+    test.join().unwrap();
+}
+
+#[test]
 fn subprocess_crash_before_handshake_fails_fast() {
     let dir = TempPluginDir::new("crash");
     let entry = dir.write(

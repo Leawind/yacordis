@@ -17,6 +17,8 @@ mod schema;
 mod session;
 mod transport;
 
+use std::time::{Duration, Instant};
+
 pub use error::IpcError;
 pub use host::{IpcComponentHost, IpcModuleComponent, IpcOptions};
 pub use protocol::{
@@ -28,3 +30,9 @@ pub use schema::parse_schema;
 pub use session::{DisconnectCallback, DisconnectInfo, LogSink, log_level};
 pub use transport::TransportKind;
 pub use yacordis_loader::{ComponentManifest, UnloadError};
+
+// A timeout beyond the monotonic clock's range has no reachable deadline.
+// Keep zero as an immediate deadline, distinct from an unbounded wait.
+fn deadline_after(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
+}
