@@ -732,6 +732,7 @@ pub(crate) struct GuestCallback {
     session: Arc<IpcSession>,
     callback_id: u64,
     caller: Option<CallerContextGuard>,
+    once_handle: Option<u64>,
 }
 
 impl GuestCallback {
@@ -740,6 +741,7 @@ impl GuestCallback {
             session,
             callback_id,
             caller: None,
+            once_handle: None,
         }
     }
 
@@ -774,6 +776,17 @@ impl GuestCallback {
 
 impl Drop for GuestCallback {
     fn drop(&mut self) {
+        if let Some(id) = self.once_handle {
+            // A one-shot disposes itself without a guest dispose_handle.
+            // Retire the host copy and its execution index together.
+            let mut resources = self.session.resources.lock().unwrap();
+            if matches!(resources.get(&id), Some(LifecycleHandle::Effect(effect)) if !effect.is_alive())
+            {
+                let removed = resources.take_handle(id);
+                drop(resources);
+                drop(removed);
+            }
+        }
         self.session.send_drop_callback(self.callback_id);
     }
 }
@@ -1019,7 +1032,11 @@ impl IpcSession {
             effect.dispose();
             return;
         }
-        resources.insert_handle(ctx_id, handle_id, LifecycleHandle::Effect(effect));
+        // The listener can fire and release its callback before registration
+        // returns. Check under the same lock as GuestCallback::drop.
+        if effect.is_alive() {
+            resources.insert_handle(ctx_id, handle_id, LifecycleHandle::Effect(effect));
+        }
     }
 
     fn track_caller_rpc(&self, callback_id: u64, revoke: Disposer) {
@@ -2163,7 +2180,12 @@ impl IpcSession {
                 let callback_id = call.params[callback_key]
                     .as_u64()
                     .ok_or_else(|| format!("{op} requires numeric `{callback_key}`"))?;
-                let cb = Arc::new(GuestCallback::registered(self, callback_id, call.ctx_id)?);
+                let handle_id = call.params["handle_id"].as_u64();
+                let mut cb = GuestCallback::registered(self, callback_id, call.ctx_id)?;
+                if op == "once" {
+                    cb.once_handle = handle_id;
+                }
+                let cb = Arc::new(cb);
                 let caller_rpc = cb.caller.is_some();
                 let cb_sync = Arc::clone(&cb);
                 let cb_async = cb;
@@ -2250,9 +2272,8 @@ impl IpcSession {
                     }
                     return Ok(HostReply::json(Value::Null));
                 }
-                let handle_id = call.params["handle_id"]
-                    .as_u64()
-                    .ok_or_else(|| format!("{op} requires numeric `handle_id`"))?;
+                let handle_id =
+                    handle_id.ok_or_else(|| format!("{op} requires numeric `handle_id`"))?;
                 let prepend = call.params["prepend"].as_bool().unwrap_or(false);
                 let handle = if op == "once" {
                     ctx.once_dual(name, sync_fn, async_fn)
@@ -3871,6 +3892,70 @@ mod tests {
             assert_eq!(frame.header["type"], "drop_callback");
             assert_eq!(frame.header["callback_id"], expected);
         }
+    }
+
+    #[test]
+    fn consumed_once_listeners_release_guest_handles_before_execution_ends() {
+        let (session, mut guest) = mock_tcp_session(None);
+        let ctx = Context::new();
+        let ctx_id = session.register_execution_context(ctx.clone());
+        session.track_effect(ctx_id, 1, ctx.on("sibling", |_, _| None).unwrap());
+        // Force the other ordering: dispatch wins before the guest's
+        // lifecycle handle can be indexed.
+        let early = ctx.once("early", |_, _| None).unwrap();
+        ctx.emit("early", &Value::Null);
+        session.track_effect(ctx_id, 2, early);
+        let peer = std::thread::spawn(move || {
+            for id in 1..=8 {
+                let invoke = expect_request(&mut guest, "invoke");
+                assert_eq!(invoke["callback_id"], id);
+                write_frame(
+                    &mut guest,
+                    &json!({
+                        "type": "invoke_result", "frame_id": invoke["frame_id"],
+                        "ok": true, "bailed": true, "value": id,
+                    }),
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(
+                    expect_request(&mut guest, "drop_callback")["callback_id"],
+                    id
+                );
+            }
+            expect_shutdown(guest, true);
+        });
+        for id in 1..=8 {
+            let register = HostCall {
+                req_id: id,
+                frame_id: 0,
+                ctx_id,
+                op: "once".into(),
+                params: json!({"name": "tick", "callback_id": id, "handle_id": id + 10}),
+                binary: Vec::new(),
+            };
+            block_on_sync(session.execute_host_call_async(register, None)).unwrap();
+            let value = if id % 2 == 0 {
+                block_on_sync(ctx.serial("tick", &Value::Null))
+            } else {
+                ctx.bail("tick", &Value::Null)
+            };
+            assert_eq!(value, Some(json!(id)));
+        }
+        let retained = {
+            let mut resources = session.resources.lock().unwrap();
+            let Some(LifecycleHandle::Effect(sibling)) = resources.take_handle(1) else {
+                panic!("lost the unrelated subscription");
+            };
+            assert!(sibling.is_alive());
+            (
+                resources.handles.len(),
+                resources.executions[&ctx_id].handles.len(),
+            )
+        };
+        session.shutdown(Duration::from_secs(2));
+        peer.join().unwrap();
+        assert_eq!(retained, (0, 0));
     }
 
     #[test]
